@@ -1,0 +1,131 @@
+name: Release macOS (arm64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-15
+    env:
+      HAS_SIGNING_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+      HAS_ANY_NOTARY_SECRET: ${{ secrets.APPLE_ID != '' || secrets.APPLE_TEAM_ID != '' || secrets.APPLE_APP_SPECIFIC_PASSWORD != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Lint and test
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Bundle app and DMG (unsigned / ad-hoc)
+        if: env.HAS_SIGNING_CERT != 'true'
+        run: ./scripts/build-dmg.sh --bin target/release/youtube-rune
+
+      - name: Bundle and sign app (Developer ID)
+        if: env.HAS_SIGNING_CERT == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          : "${MACOS_CERT_PASSWORD:?MACOS_CERT_PASSWORD secret is required when MACOS_CERT_P12 is set}"
+          : "${MACOS_SIGN_IDENTITY:?MACOS_SIGN_IDENTITY secret is required when MACOS_CERT_P12 is set}"
+
+          ./scripts/bundle-macos.sh --prod dist --bin target/release/youtube-rune
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$MACOS_CERT_PASSWORD" -f pkcs12 -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          rm -f "$CERT_PATH"
+
+          codesign --force --deep --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$MACOS_SIGN_IDENTITY" "dist/Muzak.app"
+          codesign --verify --deep --strict --verbose=2 "dist/Muzak.app"
+
+      - name: Package and sign DMG (Developer ID)
+        if: env.HAS_SIGNING_CERT == 'true'
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          STAGING="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muzak-dmg.XXXXXX")"
+          trap 'rm -rf "$STAGING"' EXIT
+
+          ditto "dist/Muzak.app" "$STAGING/Muzak.app"
+          ln -s /Applications "$STAGING/Applications"
+
+          mkdir -p dist
+          hdiutil create -volname "Muzak" -srcfolder "$STAGING" -ov -format UDZO dist/Muzak-arm64.dmg
+          codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$MACOS_SIGN_IDENTITY" dist/Muzak-arm64.dmg
+          codesign --verify --verbose=2 dist/Muzak-arm64.dmg
+          hdiutil verify dist/Muzak-arm64.dmg
+
+      - name: Notarize and staple DMG
+        if: env.HAS_SIGNING_CERT == 'true' && env.HAS_ANY_NOTARY_SECRET == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${APPLE_ID:?APPLE_ID secret is required when notarization secrets are configured}"
+          : "${APPLE_TEAM_ID:?APPLE_TEAM_ID secret is required when notarization secrets are configured}"
+          : "${APPLE_APP_SPECIFIC_PASSWORD:?APPLE_APP_SPECIFIC_PASSWORD secret is required when notarization secrets are configured}"
+
+          xcrun notarytool submit dist/Muzak-arm64.dmg \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+          xcrun stapler staple dist/Muzak-arm64.dmg
+          xcrun stapler validate dist/Muzak-arm64.dmg
+
+      - name: Clean up temporary signing keychain
+        if: always() && env.HAS_SIGNING_CERT == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muzak-arm64-dmg
+          path: dist/Muzak-arm64.dmg
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Muzak-arm64.dmg
+          generate_release_notes: true

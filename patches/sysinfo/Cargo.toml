@@ -1,0 +1,18 @@
+[package]
+name = "sysinfo"
+version = "0.36.1"
+edition = "2024"
+description = "Compatibility shim forwarding sysinfo 0.36 to sysinfo 0.40 on desktop and stubbing iOS without IOKit."
+
+[features]
+default = ["system"]
+system = []
+component = []
+disk = []
+network = []
+user = []
+apple-sandbox = []
+apple-app-store = ["apple-sandbox"]
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+sysinfo_upstream = { package = "sysinfo", version = "0.40", default-features = false, features = ["system"] }

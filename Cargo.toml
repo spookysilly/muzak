@@ -1,0 +1,55 @@
+[workspace]
+members = [".", "crates/muzak-core", "crates/muzak-ios-ffi"]
+resolver = "3"
+
+[package]
+name = "youtube-rune"
+version = "0.1.0"
+edition = "2024"
+description = "Native macOS YouTube Music desktop prototype built with Rust and Rune."
+
+[dependencies]
+muzak-core = { path = "crates/muzak-core" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed", default-features = false }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+opuscule = "0.2.2"
+librespot-core = { version = "0.8", default-features = false }
+librespot-playback = { version = "0.8", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-playback = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
+souvlaki = { version = "0.9", default-features = false }
+coreaudio = "0.6"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-playback = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+
+[patch.crates-io]
+sysinfo = { path = "patches/sysinfo" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

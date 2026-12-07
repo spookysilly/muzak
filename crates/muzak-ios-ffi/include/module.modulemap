@@ -1,0 +1,4 @@
+module MuzakCoreFFI {
+    header "muzak_ios_ffi.h"
+    export *
+}
