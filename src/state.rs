@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rune::{PointerPress, TextEdit, Tx, Waker};
+use rune::{PointerPress, TextEdit, Tx, WakeKey, Waker};
 use rune_kit::{ToastEffect, ToastEvent, ToastStack};
 
 use muzak_core::artist_match;
@@ -40,6 +40,8 @@ static CLI_THEME_OVERRIDES: OnceLock<(Option<String>, Option<ThemeMode>)> = Once
 
 const COLLECTION_CACHE_CAPACITY: usize = 24;
 const NAV_HISTORY_CAPACITY: usize = 32;
+pub const INLINE_NAV_HOVER_ARM_DELAY: Duration = Duration::from_millis(320);
+const INLINE_NAV_HOVER_WAKE_KEY: WakeKey = WakeKey::new(0x494E_4C49_4E45_4E41);
 
 #[derive(Clone, Debug)]
 pub struct NavSnapshot {
@@ -310,6 +312,8 @@ pub struct AppState {
     // Context menu, hover sharing & toasts
     pub context_menu: Option<ContextMenuState>,
     hovered_share_target: Option<(String, ShareTarget)>,
+    hovered_inline_nav: Option<(String, Instant)>,
+    inline_nav_armed_notified: bool,
     pub toasts: ToastStack<ToastMessage>,
 
     // Infrastructure
@@ -477,6 +481,8 @@ impl AppState {
 
             context_menu: None,
             hovered_share_target: None,
+            hovered_inline_nav: None,
+            inline_nav_armed_notified: false,
             toasts: ToastStack::default(),
 
             artwork: ArtworkManager::new(),
@@ -584,6 +590,7 @@ impl AppState {
         if shelf_idx >= self.home_shelves.len() {
             return;
         }
+        self.clear_inline_nav_hover();
         if !self.expanded_home_shelves.remove(&shelf_idx) {
             self.expanded_home_shelves.insert(shelf_idx);
         }
@@ -757,6 +764,7 @@ impl AppState {
         if self.active_provider == provider {
             return;
         }
+        self.clear_inline_nav_hover();
         self.active_provider = provider;
         self.search_liked_songs_expanded = false;
         if self.is_demo_scene {
@@ -772,6 +780,7 @@ impl AppState {
 
     pub fn open_theme_picker(&mut self, tx: &mut Tx) {
         self.context_menu = None;
+        let _ = self.clear_inline_nav_hover_with_tx(tx);
         self.compact_sidebar_open = false;
         self.eq_panel_open = false;
         self.speaker_picker_open = false;
@@ -790,6 +799,7 @@ impl AppState {
 
     pub fn open_theme_picker_demo(&mut self) {
         self.context_menu = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.accounts_modal_open = false;
         self.ytm_cookie_editor_open = false;
@@ -872,6 +882,7 @@ impl AppState {
 
     pub fn toggle_eq_panel(&mut self, tx: &mut Tx) {
         self.context_menu = None;
+        let _ = self.clear_inline_nav_hover_with_tx(tx);
         self.compact_sidebar_open = false;
         self.close_create_playlist_modal();
         self.close_add_to_playlist_modal();
@@ -897,6 +908,7 @@ impl AppState {
 
     pub fn toggle_speaker_picker(&mut self, tx: &mut Tx) {
         self.context_menu = None;
+        let _ = self.clear_inline_nav_hover_with_tx(tx);
         self.compact_sidebar_open = false;
         self.close_create_playlist_modal();
         self.close_add_to_playlist_modal();
@@ -1027,6 +1039,7 @@ impl AppState {
     #[allow(dead_code)]
     pub fn open_speaker_picker_demo(&mut self) {
         self.load_demo_home();
+        self.clear_inline_nav_hover();
         self.outputs = AudioOutputsSnapshot {
             devices: vec![
                 AudioOutputDevice {
@@ -1165,6 +1178,7 @@ impl AppState {
 
     pub fn toggle_compact_sidebar(&mut self) {
         self.context_menu = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = !self.compact_sidebar_open;
     }
 
@@ -2118,10 +2132,27 @@ impl AppState {
             changed = true;
         }
 
+        if let Some((_, started)) = &self.hovered_inline_nav {
+            let elapsed = started.elapsed();
+            if elapsed >= INLINE_NAV_HOVER_ARM_DELAY {
+                if !self.inline_nav_armed_notified {
+                    self.inline_nav_armed_notified = true;
+                    tx.instant();
+                    changed = true;
+                }
+            } else {
+                let remaining = INLINE_NAV_HOVER_ARM_DELAY
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(1));
+                tx.wake_after_key(INLINE_NAV_HOVER_WAKE_KEY, remaining);
+            }
+        }
+
         changed
     }
 
     pub fn open_context_menu(&mut self, target: ContextMenuTarget, point: PointerPress) {
+        self.clear_inline_nav_hover();
         self.context_menu = Some(ContextMenuState { target, point });
     }
 
@@ -2149,6 +2180,82 @@ impl AppState {
 
     pub fn hovered_share_target(&self) -> Option<&ShareTarget> {
         self.hovered_share_target.as_ref().map(|(_, t)| t)
+    }
+
+    pub fn set_inline_nav_hover(&mut self, key: String, is_hovered: bool) {
+        if is_hovered {
+            if self
+                .hovered_inline_nav
+                .as_ref()
+                .is_some_and(|(k, _)| k == &key)
+            {
+                return;
+            }
+            self.hovered_inline_nav = Some((key, Instant::now()));
+            self.inline_nav_armed_notified = false;
+        } else if self
+            .hovered_inline_nav
+            .as_ref()
+            .is_some_and(|(k, _)| k == &key)
+        {
+            self.hovered_inline_nav = None;
+            self.inline_nav_armed_notified = false;
+        }
+    }
+
+    pub fn is_inline_nav_armed(&self, key: &str) -> bool {
+        self.hovered_inline_nav
+            .as_ref()
+            .is_some_and(|(k, started)| k == key && started.elapsed() >= INLINE_NAV_HOVER_ARM_DELAY)
+    }
+
+    pub fn is_inline_nav_visually_armed(&self, key: &str) -> bool {
+        self.inline_nav_armed_notified && self.is_inline_nav_armed(key)
+    }
+
+    pub fn clear_inline_nav_hover(&mut self) {
+        self.hovered_inline_nav = None;
+        self.inline_nav_armed_notified = false;
+    }
+
+    pub fn handle_inline_nav_hover_change(&mut self, key: String, is_hovered: bool, tx: &mut Tx) {
+        let prev_visual_armed_key = if self.inline_nav_armed_notified {
+            self.hovered_inline_nav.as_ref().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        self.set_inline_nav_hover(key, is_hovered);
+        if let Some((_, started)) = &self.hovered_inline_nav {
+            let elapsed = started.elapsed();
+            if elapsed < INLINE_NAV_HOVER_ARM_DELAY {
+                let remaining = INLINE_NAV_HOVER_ARM_DELAY
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(1));
+                tx.wake_after_key(INLINE_NAV_HOVER_WAKE_KEY, remaining);
+            } else {
+                self.inline_nav_armed_notified = true;
+                tx.cancel_wake(INLINE_NAV_HOVER_WAKE_KEY);
+            }
+        } else {
+            tx.cancel_wake(INLINE_NAV_HOVER_WAKE_KEY);
+        }
+        let next_visual_armed_key = if self.inline_nav_armed_notified {
+            self.hovered_inline_nav.as_ref().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        if prev_visual_armed_key == next_visual_armed_key {
+            tx.live_only();
+        } else {
+            tx.instant();
+        }
+    }
+
+    pub fn clear_inline_nav_hover_with_tx(&mut self, tx: &mut Tx) -> bool {
+        let was_visually_armed = self.inline_nav_armed_notified;
+        self.clear_inline_nav_hover();
+        tx.cancel_wake(INLINE_NAV_HOVER_WAKE_KEY);
+        was_visually_armed
     }
 
     pub fn is_track_liked_for(
@@ -2360,6 +2467,7 @@ impl AppState {
         tx: &mut Tx,
     ) {
         self.context_menu = None;
+        let _ = self.clear_inline_nav_hover_with_tx(tx);
         self.compact_sidebar_open = false;
         self.close_create_playlist_modal();
         self.close_add_to_playlist_modal();
@@ -2659,6 +2767,7 @@ impl AppState {
         if let Some(playlist) = offer.playlist {
             self.context_menu = None;
             self.hovered_share_target = None;
+            let _ = self.clear_inline_nav_hover_with_tx(tx);
             self.compact_sidebar_open = false;
             self.push_nav_snapshot();
             if self.active_tab != NavTab::Collection && self.active_tab != NavTab::Queue {
@@ -2718,6 +2827,7 @@ impl AppState {
     pub fn select_tab(&mut self, tab: NavTab) {
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         if tab != NavTab::Collection && tab != NavTab::Queue {
             self.nav_history.clear();
@@ -2775,6 +2885,7 @@ impl AppState {
         } else {
             self.context_menu = None;
             self.hovered_share_target = None;
+            self.clear_inline_nav_hover();
             self.compact_sidebar_open = false;
             self.push_nav_snapshot();
             if self.active_tab != NavTab::Collection && self.active_tab != NavTab::Queue {
@@ -3056,6 +3167,7 @@ impl AppState {
         self.search_liked_songs_expanded = false;
         let query = self.search_input.text.trim().to_string();
         if query.is_empty() {
+            self.clear_inline_nav_hover();
             self.search_seq = self.search_seq.wrapping_add(1);
             for cache in [&mut self.ytm_cache, &mut self.spotify_cache] {
                 cache.search_results = None;
@@ -3127,6 +3239,7 @@ impl AppState {
         if self.search_filter == filter {
             return;
         }
+        self.clear_inline_nav_hover();
         self.search_filter = filter;
         self.search_liked_songs_expanded = false;
         if !self.search_input.text.trim().is_empty() {
@@ -3140,6 +3253,7 @@ impl AppState {
     }
 
     pub fn clear_search(&mut self) {
+        self.clear_inline_nav_hover();
         self.search_input.clear();
         self.search_seq = self.search_seq.wrapping_add(1);
         for cache in [&mut self.ytm_cache, &mut self.spotify_cache] {
@@ -3154,6 +3268,7 @@ impl AppState {
     }
 
     pub fn toggle_search_liked_songs_expanded(&mut self) {
+        self.clear_inline_nav_hover();
         self.search_liked_songs_expanded = !self.search_liked_songs_expanded;
     }
 
@@ -3291,6 +3406,7 @@ impl AppState {
     }
 
     pub fn toggle_artist_top_songs_expanded(&mut self) {
+        self.clear_inline_nav_hover();
         if self.artist_top_songs_expanded {
             self.artist_top_songs_expanded = false;
             return;
@@ -3353,6 +3469,7 @@ impl AppState {
     }
 
     pub fn toggle_artist_liked_songs_expanded(&mut self) {
+        self.clear_inline_nav_hover();
         self.artist_liked_songs_expanded = !self.artist_liked_songs_expanded;
     }
 
@@ -3371,6 +3488,7 @@ impl AppState {
     }
 
     pub fn open_browse_summary(&mut self, browse: &BrowseSummary) {
+        self.clear_inline_nav_hover();
         let hint = CollectionHint {
             title: browse.title.clone(),
             subtitle: (!browse.subtitle.trim().is_empty()).then(|| browse.subtitle.clone()),
@@ -3387,6 +3505,7 @@ impl AppState {
     }
 
     pub fn open_artist_for_track(&mut self, track: &Track) {
+        self.clear_inline_nav_hover();
         let artist_browse_id = track
             .artist_browse_id
             .as_deref()
@@ -3419,6 +3538,7 @@ impl AppState {
     }
 
     pub fn open_album_for_track(&mut self, track: &Track) {
+        self.clear_inline_nav_hover();
         let album_browse_id = track
             .album_browse_id
             .as_deref()
@@ -3479,6 +3599,7 @@ impl AppState {
         artist_name: String,
         artist_browse_id: Option<String>,
     ) {
+        self.clear_inline_nav_hover();
         let trimmed_name = artist_name.trim();
         let trimmed_id = artist_browse_id
             .as_deref()
@@ -3546,6 +3667,7 @@ impl AppState {
         };
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.collection_seq = self.collection_seq.wrapping_add(1);
         self.collection_error = None;
@@ -3647,12 +3769,14 @@ impl AppState {
         if already_viewing {
             self.context_menu = None;
             self.hovered_share_target = None;
+            self.clear_inline_nav_hover();
             self.compact_sidebar_open = false;
             return;
         }
 
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.push_nav_snapshot();
         if self.active_tab != NavTab::Collection && self.active_tab != NavTab::Queue {
@@ -3727,12 +3851,14 @@ impl AppState {
         if already_viewing {
             self.context_menu = None;
             self.hovered_share_target = None;
+            self.clear_inline_nav_hover();
             self.compact_sidebar_open = false;
             return;
         }
 
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.push_nav_snapshot();
         if self.active_tab != NavTab::Collection && self.active_tab != NavTab::Queue {
@@ -3970,6 +4096,7 @@ impl AppState {
     pub fn navigate_back(&mut self) {
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
 
         if let Some(snap) = self.nav_history.pop() {
@@ -4566,6 +4693,7 @@ impl AppState {
 
     pub fn open_create_playlist_modal(&mut self, seed_track: Option<Track>, tx: &mut Tx) {
         self.context_menu = None;
+        let _ = self.clear_inline_nav_hover_with_tx(tx);
         self.add_to_playlist_modal = None;
         self.add_to_playlist_filter_input.clear();
         self.compact_sidebar_open = false;
@@ -4827,6 +4955,7 @@ impl AppState {
 
     pub fn open_add_to_playlist_modal(&mut self, track: Track, tx: &mut Tx) {
         self.context_menu = None;
+        let _ = self.clear_inline_nav_hover_with_tx(tx);
         self.create_playlist_modal = None;
         self.create_playlist_title_input.clear();
         self.create_playlist_description_input.clear();
@@ -5289,6 +5418,7 @@ impl AppState {
 
     pub fn open_accounts_modal(&mut self) {
         self.context_menu = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.eq_panel_open = false;
         self.speaker_picker_open = false;
@@ -5360,6 +5490,7 @@ impl AppState {
     }
 
     pub fn sign_out_spotify(&mut self) {
+        self.clear_inline_nav_hover();
         if !self.is_demo_scene {
             let _ = self.spotify.sign_out_spotify();
         }
@@ -5545,6 +5676,7 @@ impl AppState {
     }
 
     pub fn sign_out(&mut self) {
+        self.clear_inline_nav_hover();
         if !self.is_demo_scene && !cfg!(test) {
             let _ = auth::clear_credentials();
         }
@@ -5692,6 +5824,7 @@ impl AppState {
     ) {
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.close_theme_picker();
         self.close_accounts_modal();
         self.close_create_playlist_modal();
@@ -5730,6 +5863,7 @@ impl AppState {
     ) {
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.close_theme_picker();
         self.close_accounts_modal();
         self.close_create_playlist_modal();
@@ -5780,6 +5914,7 @@ impl AppState {
     ) {
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         if epoch == self.provider_epoch(provider) {
             let urls = collect_shelf_artwork(&shelves);
             self.artwork.request_urls(urls);
@@ -5874,6 +6009,7 @@ impl AppState {
     ) {
         self.context_menu = None;
         self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
         self.close_theme_picker();
         self.close_accounts_modal();
         self.close_create_playlist_modal();
@@ -5971,6 +6107,7 @@ impl AppState {
 
     pub fn load_demo_home(&mut self) {
         self.is_demo_scene = true;
+        self.clear_inline_nav_hover();
         self.active_provider = MusicProvider::YouTubeMusic;
         self.active_tab = NavTab::Home;
         self.previous_tab = NavTab::Home;
@@ -6559,6 +6696,7 @@ impl AppState {
 
     pub fn open_accounts_modal_demo(&mut self) {
         self.load_demo_home();
+        self.clear_inline_nav_hover();
         self.accounts_modal_open = true;
         self.ytm_cookie_editor_open = false;
         self.audio_quality = AudioQuality::Best;
@@ -6666,6 +6804,7 @@ impl AppState {
 
     pub fn load_demo_spotify_home(&mut self) {
         self.is_demo_scene = true;
+        self.clear_inline_nav_hover();
         self.active_provider = MusicProvider::Spotify;
         self.active_tab = NavTab::Home;
         self.previous_tab = NavTab::Home;
@@ -6809,6 +6948,7 @@ impl AppState {
     pub fn open_eq_panel_demo(&mut self) {
         self.load_demo_home();
         self.context_menu = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.accounts_modal_open = false;
         self.ytm_cookie_editor_open = false;
@@ -6849,6 +6989,7 @@ impl AppState {
     pub fn open_context_menu_demo(&mut self) {
         self.load_demo_home();
         self.context_menu = None;
+        self.clear_inline_nav_hover();
         self.toasts = ToastStack::default();
         if let Some(track) = self.queue.get(1).or_else(|| self.queue.first()).cloned() {
             self.context_menu = Some(ContextMenuState {
@@ -6875,6 +7016,7 @@ impl AppState {
     pub fn open_create_playlist_modal_demo(&mut self) {
         self.load_demo_unified_home();
         self.context_menu = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.accounts_modal_open = false;
         self.ytm_cookie_editor_open = false;
@@ -6899,6 +7041,7 @@ impl AppState {
     pub fn open_add_to_playlist_modal_demo(&mut self) {
         self.load_demo_unified_home();
         self.context_menu = None;
+        self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         self.accounts_modal_open = false;
         self.ytm_cookie_editor_open = false;
@@ -9570,6 +9713,199 @@ mod tests {
         state.set_hovered_share_target("slot-b", target_b, true);
         state.select_tab(NavTab::Search);
         assert_eq!(state.hovered_share_target(), None);
+    }
+
+    #[test]
+    fn inline_nav_hover_tracks_key_preserves_timer_and_ignores_stale_leave() {
+        let mut state = test_state();
+
+        state.set_inline_nav_hover("link-a".to_string(), true);
+        assert!(
+            state
+                .hovered_inline_nav
+                .as_ref()
+                .is_some_and(|(k, _)| k == "link-a")
+        );
+        assert!(!state.is_inline_nav_armed("link-a"));
+
+        // Re-entering the same key must preserve the original Instant and notified flag.
+        let armed_started = Instant::now() - INLINE_NAV_HOVER_ARM_DELAY;
+        state.hovered_inline_nav = Some(("link-a".to_string(), armed_started));
+        state.inline_nav_armed_notified = true;
+        state.set_inline_nav_hover("link-a".to_string(), true);
+        assert!(state.is_inline_nav_armed("link-a"));
+        assert!(state.inline_nav_armed_notified);
+        assert_eq!(
+            state.hovered_inline_nav.as_ref().map(|(_, t)| *t),
+            Some(armed_started)
+        );
+
+        // Entering a new key replaces the active key and resets arm state.
+        state.set_inline_nav_hover("link-b".to_string(), true);
+        assert!(
+            state
+                .hovered_inline_nav
+                .as_ref()
+                .is_some_and(|(k, _)| k == "link-b")
+        );
+        assert!(!state.inline_nav_armed_notified);
+        assert!(!state.is_inline_nav_armed("link-a"));
+        assert!(!state.is_inline_nav_armed("link-b"));
+
+        // Stale leave for link-a must not clear link-b.
+        state.set_inline_nav_hover("link-a".to_string(), false);
+        assert!(
+            state
+                .hovered_inline_nav
+                .as_ref()
+                .is_some_and(|(k, _)| k == "link-b")
+        );
+
+        // Leaving the active key clears and disarms it.
+        state.hovered_inline_nav = Some((
+            "link-b".to_string(),
+            Instant::now() - INLINE_NAV_HOVER_ARM_DELAY,
+        ));
+        state.inline_nav_armed_notified = true;
+        assert!(state.is_inline_nav_armed("link-b"));
+        state.set_inline_nav_hover("link-b".to_string(), false);
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+        assert!(!state.is_inline_nav_armed("link-b"));
+    }
+
+    #[test]
+    fn inline_nav_hover_arm_threshold_and_poll_notification() {
+        let mut state = test_state();
+        let mut tx = Tx::default();
+
+        // Before the arm delay, is_inline_nav_armed is false and poll does not notify.
+        state.hovered_inline_nav = Some(("qp-0-0-artist".to_string(), Instant::now()));
+        state.inline_nav_armed_notified = false;
+        assert!(!state.is_inline_nav_armed("qp-0-0-artist"));
+        assert!(!state.is_inline_nav_visually_armed("qp-0-0-artist"));
+        assert!(!state.poll(&mut tx));
+        assert!(!state.inline_nav_armed_notified);
+
+        // Once elapsed >= INLINE_NAV_HOVER_ARM_DELAY, is_inline_nav_armed is true
+        // and poll notifies exactly once before visual arming activates.
+        state.hovered_inline_nav = Some((
+            "qp-0-0-artist".to_string(),
+            Instant::now() - INLINE_NAV_HOVER_ARM_DELAY,
+        ));
+        assert!(state.is_inline_nav_armed("qp-0-0-artist"));
+        assert!(!state.is_inline_nav_visually_armed("qp-0-0-artist"));
+        assert!(!state.is_inline_nav_armed("qp-0-1-artist"));
+        assert!(state.poll(&mut tx));
+        assert!(state.inline_nav_armed_notified);
+        assert!(state.is_inline_nav_visually_armed("qp-0-0-artist"));
+        assert!(!state.poll(&mut tx));
+
+        // Stale leave for another key while armed keeps link-a armed.
+        state.handle_inline_nav_hover_change("qp-0-1-artist".to_string(), false, &mut tx);
+        assert!(state.is_inline_nav_visually_armed("qp-0-0-artist"));
+
+        // Moving directly from armed link-a to link-b immediately disarms link-a.
+        state.handle_inline_nav_hover_change("qp-0-1-artist".to_string(), true, &mut tx);
+        assert!(!state.is_inline_nav_visually_armed("qp-0-0-artist"));
+        assert!(!state.is_inline_nav_armed("qp-0-1-artist"));
+
+        // Re-arm and verify clearing with tx reports armed state and resets.
+        state.hovered_inline_nav = Some((
+            "qp-0-1-artist".to_string(),
+            Instant::now() - INLINE_NAV_HOVER_ARM_DELAY,
+        ));
+        assert!(state.poll(&mut tx));
+        assert!(state.clear_inline_nav_hover_with_tx(&mut tx));
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        // Fresh enter via handle_inline_nav_hover_change starts unarmed.
+        state.handle_inline_nav_hover_change("qp-0-0-artist".to_string(), true, &mut tx);
+        assert!(!state.is_inline_nav_armed("qp-0-0-artist"));
+        assert!(!state.clear_inline_nav_hover_with_tx(&mut tx));
+        assert!(state.hovered_inline_nav.is_none());
+    }
+
+    #[test]
+    fn inline_nav_hover_clears_on_navigation_modals_and_sign_out() {
+        let mut state = test_state();
+        let arm = |s: &mut AppState| {
+            s.hovered_inline_nav = Some((
+                "qp-0-0-artist".to_string(),
+                Instant::now() - INLINE_NAV_HOVER_ARM_DELAY,
+            ));
+            s.inline_nav_armed_notified = true;
+            assert!(s.is_inline_nav_armed("qp-0-0-artist"));
+        };
+
+        arm(&mut state);
+        state.select_tab(NavTab::Search);
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        state.navigate_back();
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        state.open_accounts_modal();
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        let track = make_track("track-a", "Track A");
+        state.open_context_menu(
+            ContextMenuTarget::Track {
+                track,
+                queue_index: None,
+                playlist_browse_id: None,
+            },
+            PointerPress { x: 100.0, y: 120.0 },
+        );
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        state.sign_out();
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        state.sign_out_spotify();
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        state.set_active_provider(MusicProvider::Spotify);
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        state.toggle_compact_sidebar();
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        state.clear_search();
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
+
+        arm(&mut state);
+        let mut tx = Tx::default();
+        state.open_media_target_offer(
+            ClipboardMediaTarget::Track {
+                provider: MusicProvider::YouTubeMusic,
+                video_id: "track-offer".to_string(),
+                playlist_id: None,
+                raw_url: "https://music.youtube.com/watch?v=track-offer".to_string(),
+            },
+            true,
+            &mut tx,
+        );
+        assert!(state.hovered_inline_nav.is_none());
+        assert!(!state.inline_nav_armed_notified);
     }
 
     #[test]

@@ -121,6 +121,8 @@ fn main() -> ExitCode {
     app.on_focus(|s: &mut AppState, focused, tx| {
         if focused {
             s.check_clipboard_on_hover_or_focus(tx);
+        } else if s.clear_inline_nav_hover_with_tx(tx) {
+            tx.instant();
         }
     })
     .on_key_capture(on_key_capture)

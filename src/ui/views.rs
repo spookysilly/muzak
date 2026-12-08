@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Align, Color, Cursor, El, Icon, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
@@ -106,12 +107,78 @@ pub(crate) fn inline_nav_link(
     })
 }
 
+pub(crate) type RowPlayAction = Arc<dyn Fn(&mut AppState) + Send + Sync>;
+
+#[allow(clippy::too_many_arguments)]
+fn hover_armed_inline_nav_link(
+    s: &AppState,
+    k: &Kit,
+    hover_key: String,
+    label: &str,
+    font: TextStyle,
+    focusable: bool,
+    on_row_play: RowPlayAction,
+    on_navigate: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let is_armed = s.is_inline_nav_visually_armed(&hover_key);
+    let key_for_hover = hover_key.clone();
+    if !is_armed {
+        let label_el = text(label.to_string())
+            .key("label")
+            .font(font)
+            .color(k.c.text_muted)
+            .truncate();
+        let label_wrap = el()
+            .key("label-wrap")
+            .shrink()
+            .min_w(0.0)
+            .child(label_el);
+        return row()
+            .key(hover_key)
+            .center_y()
+            .shrink()
+            .min_w(0.0)
+            .radius(k.radius.xs)
+            .child(label_wrap)
+            .on_hover_change(move |s: &mut AppState, inside, tx| {
+                s.handle_inline_nav_hover_change(key_for_hover.clone(), inside, tx);
+            });
+    }
+
+    let key_for_press = hover_key.clone();
+    let mut link = Link::new(label)
+        .variant(LinkVariant::Neutral)
+        .underline(LinkUnderline::Always)
+        .font(font)
+        .truncate()
+        .on_press_tx(move |s: &mut AppState, tx| {
+            tx.instant();
+            if s.is_inline_nav_armed(&key_for_press) {
+                s.clear_inline_nav_hover_with_tx(tx);
+                on_navigate(s);
+            } else {
+                s.clear_inline_nav_hover_with_tx(tx);
+                on_row_play(s);
+            }
+        })
+        .build(k)
+        .key(hover_key);
+    if !focusable {
+        link = link.focusable(false);
+    }
+    link.on_hover_change(move |s: &mut AppState, inside, tx| {
+        s.handle_inline_nav_hover_change(key_for_hover.clone(), inside, tx);
+    })
+}
+
 pub(crate) fn track_subtitle_row(
+    s: &AppState,
     k: &Kit,
     track: &Track,
     key_prefix: &str,
     show_source_label: bool,
     focusable: bool,
+    on_row_play: Option<RowPlayAction>,
 ) -> El {
     let mut line = row()
         .key(format!("{key_prefix}-subtitle"))
@@ -124,19 +191,38 @@ pub(crate) fn track_subtitle_row(
     let artist = track.artist.trim();
     if !artist.is_empty() {
         let track_artist = track.clone();
-        let mut artist_link = inline_nav_link(
-            k,
-            format!("{key_prefix}-artist"),
-            artist,
-            LinkVariant::Muted,
-            k.ty.text_xsmall,
-            None,
-            move |s: &mut AppState| s.open_artist_for_track(&track_artist),
-        );
-        if !focusable {
-            artist_link = artist_link.focusable(false);
-        }
-        line = line.child(artist_link);
+        let artist_el = if let Some(ref play) = on_row_play {
+            let artist_key = format!(
+                "{key_prefix}-artist-{}-{}",
+                track.provider.id(),
+                track.video_id
+            );
+            hover_armed_inline_nav_link(
+                s,
+                k,
+                artist_key,
+                artist,
+                k.ty.text_xsmall,
+                focusable,
+                Arc::clone(play),
+                move |s: &mut AppState| s.open_artist_for_track(&track_artist),
+            )
+        } else {
+            let mut artist_link = inline_nav_link(
+                k,
+                format!("{key_prefix}-artist"),
+                artist,
+                LinkVariant::Muted,
+                k.ty.text_xsmall,
+                None,
+                move |s: &mut AppState| s.open_artist_for_track(&track_artist),
+            );
+            if !focusable {
+                artist_link = artist_link.focusable(false);
+            }
+            artist_link
+        };
+        line = line.child(artist_el);
         has_part = true;
     }
 
@@ -155,20 +241,40 @@ pub(crate) fn track_subtitle_row(
             );
         }
         let track_album = track.clone();
-        let mut album_link = inline_nav_link(
-            k,
-            format!("{key_prefix}-album"),
-            album,
-            LinkVariant::Muted,
-            k.ty.text_xsmall,
-            None,
-            move |s: &mut AppState| s.open_album_for_track(&track_album),
-        )
-        .shrink_by(12.0);
-        if !focusable {
-            album_link = album_link.focusable(false);
-        }
-        line = line.child(album_link);
+        let album_el = if let Some(ref play) = on_row_play {
+            let album_key = format!(
+                "{key_prefix}-album-{}-{}",
+                track.provider.id(),
+                track.video_id
+            );
+            hover_armed_inline_nav_link(
+                s,
+                k,
+                album_key,
+                album,
+                k.ty.text_xsmall,
+                focusable,
+                Arc::clone(play),
+                move |s: &mut AppState| s.open_album_for_track(&track_album),
+            )
+            .shrink_by(12.0)
+        } else {
+            let mut album_link = inline_nav_link(
+                k,
+                format!("{key_prefix}-album"),
+                album,
+                LinkVariant::Muted,
+                k.ty.text_xsmall,
+                None,
+                move |s: &mut AppState| s.open_album_for_track(&track_album),
+            )
+            .shrink_by(12.0);
+            if !focusable {
+                album_link = album_link.focusable(false);
+            }
+            album_link
+        };
+        line = line.child(album_el);
         has_part = true;
     }
 
@@ -2361,11 +2467,13 @@ fn queue_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
         };
 
         let subtitle_row = track_subtitle_row(
+            s,
             k,
             track,
             "queue-now",
             has_mixed_queue || s.show_source_labels(),
             true,
+            None,
         );
 
         let meta = col()
@@ -2499,10 +2607,19 @@ fn track_list_row(
     key: String,
     show_source_label: bool,
     trailing_action: Option<El>,
-    on_play: impl Fn(&mut AppState) + 'static,
+    on_play: impl Fn(&mut AppState) + Send + Sync + 'static,
 ) -> El {
     let is_current = s.is_track_current_for(track.provider, &track.video_id);
-    let subtitle_row = track_subtitle_row(k, track, &key, show_source_label, false);
+    let on_play: RowPlayAction = Arc::new(on_play);
+    let subtitle_row = track_subtitle_row(
+        s,
+        k,
+        track,
+        &key,
+        show_source_label,
+        false,
+        Some(Arc::clone(&on_play)),
+    );
     let title_str = track.title.clone();
     let duration_str = track.display_duration();
     let title_color = if is_current {
@@ -2521,7 +2638,10 @@ fn track_list_row(
         .key(key.clone())
         .control_size(ControlSize::Large)
         .selected(is_current)
-        .on_press(on_play)
+        .on_press_tx(move |s: &mut AppState, tx| {
+            s.clear_inline_nav_hover_with_tx(tx);
+            on_play(s);
+        })
         .title_with(move |font, _ink| {
             row()
                 .w_full()
@@ -2625,6 +2745,7 @@ fn attach_track_interactions(
     wrapper
         .on_secondary_press(move |s: &mut AppState, point, tx| {
             tx.instant();
+            let _ = s.clear_inline_nav_hover_with_tx(tx);
             s.open_context_menu(ctx_target.clone(), point);
         })
         .on_hover_change(move |s: &mut AppState, inside, tx| {
@@ -2650,6 +2771,7 @@ fn attach_browse_interactions(
     wrapper
         .on_secondary_press(move |s: &mut AppState, point, tx| {
             tx.instant();
+            let _ = s.clear_inline_nav_hover_with_tx(tx);
             s.open_context_menu(ctx_target.clone(), point);
         })
         .on_hover_change(move |s: &mut AppState, inside, tx| {
