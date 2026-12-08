@@ -564,8 +564,16 @@ class SpeakerSession:
         self.name: str = str(target.get("name", self.id))
         self.host: str = str(target["host"])
         self.port: int = int(target["port"])
-        self.volume_db: float = float(
-            target.get("volume_db", scalar_to_airplay_db(target.get("volume", 1.0)))
+        self.apply_volume: bool = bool(target.get("apply_volume", False))
+        self.volume_db: Optional[float] = (
+            float(
+                target.get(
+                    "volume_db",
+                    scalar_to_airplay_db(target.get("volume", 1.0)),
+                )
+            )
+            if self.apply_volume
+            else None
         )
         self.master_clock = master_clock
         self._on_disconnect = on_disconnect
@@ -654,7 +662,8 @@ class SpeakerSession:
                     ),
                 }
             )
-            await self.rtsp.set_parameter("volume", f"{self.volume_db:.6f}\r\n")
+            if self.apply_volume and self.volume_db is not None:
+                await self.rtsp.set_parameter("volume", f"{self.volume_db:.6f}\r\n")
 
         self.control_client.start(self.conn.remote_ip, self.context.control_port)
         self.is_connected = True
@@ -699,6 +708,7 @@ class SpeakerSession:
             self._notify_disconnect(f"flush failed: {exc}")
 
     async def set_volume_db(self, volume_db: float) -> None:
+        self.apply_volume = True
         self.volume_db = volume_db
         if not self.is_connected or self.rtsp is None:
             return
@@ -900,17 +910,26 @@ class MultiRoomWorker:
                 if speaker_id not in self.desired_targets or self.shutdown_event.is_set():
                     await session.teardown()
                     return
-                # Apply latest target volume if updated during connect.
-                latest_target = self.desired_targets.get(speaker_id)
-                if latest_target is not None:
+                # Apply latest target volume if explicitly set during connect (re-check in case slider moved during await).
+                for _ in range(4):
+                    latest_target = self.desired_targets.get(speaker_id)
+                    if latest_target is None or self.shutdown_event.is_set():
+                        await session.teardown()
+                        return
+                    if not bool(latest_target.get("apply_volume", False)):
+                        break
                     latest_db = float(
                         latest_target.get(
                             "volume_db",
                             scalar_to_airplay_db(latest_target.get("volume", 1.0)),
                         )
                     )
-                    if abs(latest_db - session.volume_db) > 0.01:
-                        await session.set_volume_db(latest_db)
+                    if session.volume_db is not None and abs(latest_db - session.volume_db) <= 0.01:
+                        break
+                    await session.set_volume_db(latest_db)
+                if speaker_id not in self.desired_targets or self.shutdown_event.is_set():
+                    await session.teardown()
+                    return
                 self.active_speakers[speaker_id] = session
                 emit(
                     {
@@ -1018,14 +1037,15 @@ class MultiRoomWorker:
                     asyncio.create_task(existing.teardown())
                 self._ensure_speaker_task(sid)
             elif existing is not None and existing.is_connected:
-                new_db = float(
-                    target.get(
-                        "volume_db",
-                        scalar_to_airplay_db(target.get("volume", 1.0)),
+                if bool(target.get("apply_volume", False)):
+                    new_db = float(
+                        target.get(
+                            "volume_db",
+                            scalar_to_airplay_db(target.get("volume", 1.0)),
+                        )
                     )
-                )
-                if abs(new_db - existing.volume_db) > 0.01:
-                    asyncio.create_task(existing.set_volume_db(new_db))
+                    if existing.volume_db is None or abs(new_db - existing.volume_db) > 0.01:
+                        asyncio.create_task(existing.set_volume_db(new_db))
             else:
                 self._ensure_speaker_task(sid)
 
@@ -1039,6 +1059,7 @@ class MultiRoomWorker:
         if sid in self.desired_targets:
             self.desired_targets[sid]["volume"] = cmd.get("volume", 1.0)
             self.desired_targets[sid]["volume_db"] = vol_db
+            self.desired_targets[sid]["apply_volume"] = True
         session = self.active_speakers.get(sid)
         if session is not None and session.is_connected:
             asyncio.create_task(session.set_volume_db(vol_db))
@@ -1373,6 +1394,8 @@ pub struct AirPlayTarget {
     pub host: String,
     pub port: u16,
     pub volume: f32,
+    #[serde(default)]
+    pub has_explicit_volume: bool,
     pub model: Option<String>,
     pub requires_home_access: bool,
 }
@@ -1464,7 +1487,7 @@ impl PcmToAirPlayConverter {
             out_bytes.reserve(input_frames * 4);
             for frame_idx in 0..input_frames {
                 let (l, r) = read_stereo_frame(input, frame_idx, ch);
-                push_stereo_s16le(out_bytes, l * eff_gain, r * eff_gain);
+                push_stereo_s16be(out_bytes, l * eff_gain, r * eff_gain);
             }
             self.prev_frame = Some(read_stereo_frame(input, input_frames - 1, ch));
             self.phase = 0.0;
@@ -1501,7 +1524,7 @@ impl PcmToAirPlayConverter {
                 )
             };
 
-            push_stereo_s16le(out_bytes, l * eff_gain, r * eff_gain);
+            push_stereo_s16be(out_bytes, l * eff_gain, r * eff_gain);
             self.phase += step;
         }
 
@@ -1527,7 +1550,7 @@ fn read_stereo_frame(input: &[f32], frame_idx: usize, channels: usize) -> (f32, 
     }
 }
 
-fn push_stereo_s16le(out_bytes: &mut Vec<u8>, left: f32, right: f32) {
+fn push_stereo_s16be(out_bytes: &mut Vec<u8>, left: f32, right: f32) {
     let l = if left.is_finite() {
         left.clamp(-1.0, 1.0)
     } else {
@@ -1540,8 +1563,8 @@ fn push_stereo_s16le(out_bytes: &mut Vec<u8>, left: f32, right: f32) {
     };
     let li = (l * 32767.0).round() as i16;
     let ri = (r * 32767.0).round() as i16;
-    out_bytes.extend_from_slice(&li.to_le_bytes());
-    out_bytes.extend_from_slice(&ri.to_le_bytes());
+    out_bytes.extend_from_slice(&li.to_be_bytes());
+    out_bytes.extend_from_slice(&ri.to_be_bytes());
 }
 
 pub fn build_set_targets_cmd(targets: &[AirPlayTarget]) -> Value {
@@ -1560,6 +1583,7 @@ pub fn build_set_targets_cmd(targets: &[AirPlayTarget]) -> Value {
                 "port": t.port,
                 "volume": vol,
                 "volume_db": volume_scalar_to_airplay_db(vol),
+                "apply_volume": t.has_explicit_volume,
                 "model": t.model,
                 "requires_home_access": t.requires_home_access,
             })
@@ -2020,6 +2044,7 @@ impl AirPlayWorker {
             for target in &mut ctrl.targets {
                 if target.id == id {
                     target.volume = clamped;
+                    target.has_explicit_volume = true;
                 }
             }
             ctrl.is_started
@@ -2711,13 +2736,13 @@ fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
-    fn decode_s16le_samples(bytes: &[u8]) -> Vec<i16> {
+    fn decode_s16be_samples(bytes: &[u8]) -> Vec<i16> {
         assert_eq!(bytes.len() % 2, 0);
         bytes
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|c| i16::from_le_bytes(*c))
+            .map(|c| i16::from_be_bytes(*c))
             .collect()
     }
 
@@ -2754,11 +2779,61 @@ mod tests {
         conv.convert(&input, AIRPLAY_SAMPLE_RATE, 2, 1.0, &mut out);
 
         assert_eq!(out.len(), input.len() * 2);
-        let samples = decode_s16le_samples(&out);
+        let samples = decode_s16be_samples(&out);
         assert_eq!(
             samples,
             vec![0, 32767, -32767, 16384, 32767, -32767, 0, 0, 0, -16384]
         );
+    }
+
+    #[test]
+    fn converter_outputs_big_endian_s16be_wire_bytes_for_passthrough_and_resampled() {
+        let mut passthrough_conv = PcmToAirPlayConverter::new();
+        let passthrough_input = [1.0f32, -1.0, 1.0 / 32767.0, 0.0];
+        let mut passthrough_out = Vec::new();
+        passthrough_conv.convert(
+            &passthrough_input,
+            AIRPLAY_SAMPLE_RATE,
+            2,
+            1.0,
+            &mut passthrough_out,
+        );
+        assert_eq!(
+            passthrough_out,
+            vec![0x7F, 0xFF, 0x80, 0x01, 0x00, 0x01, 0x00, 0x00]
+        );
+        assert_ne!(&passthrough_out[4..6], &[0x01, 0x00]);
+
+        let mut resampled_conv = PcmToAirPlayConverter::new();
+        let high_low_input = [1.0f32, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+        let mut high_low_out = Vec::new();
+        resampled_conv.convert(&high_low_input, 48_000, 2, 1.0, &mut high_low_out);
+        assert!(!high_low_out.is_empty());
+        assert_eq!(high_low_out.len() % 4, 0);
+        for frame in high_low_out.as_chunks::<4>().0 {
+            assert_eq!(frame, &[0x7F, 0xFF, 0x80, 0x01]);
+            assert_ne!(frame, &[0xFF, 0x7F, 0x01, 0x80]);
+        }
+
+        resampled_conv.reset();
+        let lsb_input = [
+            1.0f32 / 32767.0,
+            0.0,
+            1.0 / 32767.0,
+            0.0,
+            1.0 / 32767.0,
+            0.0,
+            1.0 / 32767.0,
+            0.0,
+        ];
+        let mut lsb_out = Vec::new();
+        resampled_conv.convert(&lsb_input, 48_000, 2, 1.0, &mut lsb_out);
+        assert!(!lsb_out.is_empty());
+        assert_eq!(lsb_out.len() % 4, 0);
+        for frame in lsb_out.as_chunks::<4>().0 {
+            assert_eq!(frame, &[0x00, 0x01, 0x00, 0x00]);
+            assert_ne!(frame, &[0x01, 0x00, 0x00, 0x00]);
+        }
     }
 
     #[test]
@@ -2795,8 +2870,8 @@ mod tests {
             "chunked resampling must preserve exact output frame count"
         );
 
-        let single_samples = decode_s16le_samples(&single_out);
-        let chunked_samples = decode_s16le_samples(&chunked_out);
+        let single_samples = decode_s16be_samples(&single_out);
+        let chunked_samples = decode_s16be_samples(&chunked_out);
         let max_diff = single_samples
             .iter()
             .zip(chunked_samples.iter())
@@ -2816,7 +2891,7 @@ mod tests {
 
         let mut half_gain = Vec::new();
         conv.convert(&mono, AIRPLAY_SAMPLE_RATE, 1, 0.5, &mut half_gain);
-        let samples = decode_s16le_samples(&half_gain);
+        let samples = decode_s16be_samples(&half_gain);
         assert_eq!(samples.len(), mono.len() * 2);
         for (idx, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(pair[0], pair[1], "mono frame {idx} must duplicate L=R");
@@ -2827,26 +2902,40 @@ mod tests {
         let mut zero_gain = Vec::new();
         conv.reset();
         conv.convert(&mono, AIRPLAY_SAMPLE_RATE, 1, 0.0, &mut zero_gain);
-        let muted = decode_s16le_samples(&zero_gain);
+        let muted = decode_s16be_samples(&zero_gain);
         assert!(muted.iter().all(|&s| s == 0));
     }
 
     #[test]
     fn command_json_builders_produce_expected_wire_format() {
-        let target = AirPlayTarget {
+        let default_vol_target = AirPlayTarget {
             id: "hp-1".to_string(),
             name: "Living Room".to_string(),
             host: "192.0.2.50".to_string(),
             port: 7000,
             volume: 0.5,
+            has_explicit_volume: false,
             model: Some("AudioAccessory5,1".to_string()),
             requires_home_access: false,
         };
-        let set_targets = build_set_targets_cmd(std::slice::from_ref(&target));
+        let explicit_vol_target = AirPlayTarget {
+            id: "hp-2".to_string(),
+            name: "Office".to_string(),
+            host: "192.0.2.51".to_string(),
+            port: 7000,
+            volume: 0.5,
+            has_explicit_volume: true,
+            model: Some("AudioAccessory5,1".to_string()),
+            requires_home_access: false,
+        };
+        let set_targets = build_set_targets_cmd(&[default_vol_target, explicit_vol_target]);
         assert_eq!(set_targets["cmd"], "set_targets");
         assert_eq!(set_targets["targets"][0]["id"], "hp-1");
         assert_eq!(set_targets["targets"][0]["port"], 7000);
+        assert_eq!(set_targets["targets"][0]["apply_volume"], false);
         assert!((set_targets["targets"][0]["volume_db"].as_f64().unwrap() - (-15.0)).abs() < 1e-4);
+        assert_eq!(set_targets["targets"][1]["id"], "hp-2");
+        assert_eq!(set_targets["targets"][1]["apply_volume"], true);
 
         let set_vol = build_set_volume_cmd("hp-1", 0.0);
         assert_eq!(set_vol["cmd"], "set_volume");
@@ -2940,5 +3029,30 @@ mod tests {
 
         worker.set_targets(Vec::new());
         assert!(!lock_unpoison(&worker.shared.control).is_started);
+    }
+
+    #[test]
+    fn set_speaker_volume_marks_target_explicit_volume_for_respawns() {
+        let worker = AirPlayWorker::new();
+        {
+            let mut ctrl = lock_unpoison(&worker.shared.control);
+            ctrl.targets.push(AirPlayTarget {
+                id: "hp-1".to_string(),
+                name: "Living Room".to_string(),
+                host: "192.0.2.50".to_string(),
+                port: 7000,
+                volume: 1.0,
+                has_explicit_volume: false,
+                model: Some("AudioAccessory5,1".to_string()),
+                requires_home_access: false,
+            });
+        }
+
+        worker.set_speaker_volume("hp-1", 0.35);
+
+        let ctrl = lock_unpoison(&worker.shared.control);
+        assert_eq!(ctrl.targets.len(), 1);
+        assert!(ctrl.targets[0].has_explicit_volume);
+        assert!((ctrl.targets[0].volume - 0.35).abs() < 1e-6);
     }
 }

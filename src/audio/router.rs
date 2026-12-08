@@ -54,6 +54,7 @@ pub(super) enum ActiveAudioOutput {
     Rune {
         output: AudioOutput,
         is_silent_pacer: bool,
+        is_airplay_default: bool,
         local_volume_scale: Arc<Mutex<f32>>,
         master_volume: Arc<Mutex<f32>>,
         active_device_uid: Option<String>,
@@ -67,6 +68,7 @@ impl ActiveAudioOutput {
     pub(super) fn from_rune(
         output: AudioOutput,
         is_silent_pacer: bool,
+        is_airplay_default: bool,
         master_volume: f32,
         local_scale: f32,
         active_device_uid: Option<String>,
@@ -89,6 +91,7 @@ impl ActiveAudioOutput {
         Self::Rune {
             output,
             is_silent_pacer,
+            is_airplay_default,
             local_volume_scale: Arc::new(Mutex::new(clamped_scale)),
             master_volume: Arc::new(Mutex::new(clamped_master)),
             active_device_uid,
@@ -125,13 +128,14 @@ impl ActiveAudioOutput {
         })
     }
 
-    pub(super) fn into_reusable_rune(self) -> Option<AudioOutput> {
+    pub(super) fn into_reusable_rune(self) -> Option<(AudioOutput, bool)> {
         match self {
             Self::Rune {
                 output,
                 is_silent_pacer: false,
+                is_airplay_default,
                 ..
-            } => Some(output),
+            } => Some((output, is_airplay_default)),
             _ => None,
         }
     }
@@ -258,6 +262,7 @@ impl ActiveAudioOutput {
                 local_volume_scale,
                 master_volume,
                 active_device_uid,
+                ..
             } => {
                 if active_device_uid.as_deref() != Some(device_uid) {
                     return;
@@ -308,8 +313,34 @@ impl ActiveAudioOutput {
             }
             Self::MultiLocal(_) => false,
         };
-        if changed && let Some(uid) = default_uid.as_deref() {
-            self.set_local_device_volume(uid, default_volume);
+        if changed {
+            if let Some(uid) = default_uid.as_deref() {
+                self.set_local_device_volume(uid, default_volume);
+            } else if default_volume.is_finite() {
+                let clamped = default_volume.clamp(0.0, 1.0);
+                match self {
+                    Self::Rune {
+                        output,
+                        is_silent_pacer,
+                        local_volume_scale,
+                        master_volume,
+                        ..
+                    } => {
+                        *lock_unpoison(local_volume_scale) = clamped;
+                        if !*is_silent_pacer {
+                            let master = *lock_unpoison(master_volume);
+                            output.set_volume((master * clamped).clamp(0.0, 1.0));
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    Self::SpatialMac(handle) => {
+                        *lock_unpoison(&handle.local_volume_scale) = clamped;
+                        let master = *lock_unpoison(&handle.master_volume);
+                        handle.inner.set_volume((master * clamped).clamp(0.0, 1.0));
+                    }
+                    Self::MultiLocal(_) => {}
+                }
+            }
         }
     }
 
@@ -502,13 +533,17 @@ impl OutputRouterState {
         }
         sort_outputs(&mut devices);
         let valid_ids: HashSet<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+        let prev_active_len = self.active_ids.len();
         if self.has_explicit_selection {
             self.active_ids.retain(|id| valid_ids.contains(id.as_str()));
-            if self.active_ids.is_empty() {
-                self.has_explicit_selection = false;
-            }
         }
         self.discovered = devices;
+        if self.has_explicit_selection
+            && (self.active_ids.is_empty() || self.active_ids.len() < prev_active_len)
+        {
+            let remaining = std::mem::take(&mut self.active_ids);
+            self.normalize_explicit_selection(remaining);
+        }
         self.routing_plan()
     }
 
@@ -532,6 +567,22 @@ impl OutputRouterState {
         self.routing_plan()
     }
 
+    fn normalize_explicit_selection(&mut self, next_ids: HashSet<String>) {
+        let is_only_default_local = next_ids.len() == 1
+            && next_ids.iter().all(|id| {
+                self.discovered
+                    .iter()
+                    .any(|d| d.id == *id && d.kind.is_local() && d.is_default)
+            });
+        if next_ids.is_empty() || is_only_default_local {
+            self.active_ids.clear();
+            self.has_explicit_selection = false;
+        } else {
+            self.active_ids = next_ids;
+            self.has_explicit_selection = true;
+        }
+    }
+
     fn effective_active_ids(&self) -> HashSet<String> {
         if self.has_explicit_selection && !self.active_ids.is_empty() {
             return self.active_ids.clone();
@@ -541,7 +592,6 @@ impl OutputRouterState {
             .discovered
             .iter()
             .find(|d| d.kind.is_local() && d.is_default)
-            .or_else(|| self.discovered.iter().find(|d| d.kind.is_local()))
         {
             set.insert(default_dev.id.clone());
         }
@@ -607,6 +657,7 @@ impl OutputRouterState {
                     host,
                     port,
                     volume: self.effective_volume(d),
+                    has_explicit_volume: self.per_device_volumes.contains_key(&d.id),
                     model: d.model.clone(),
                     requires_home_access: d.requires_home_access,
                 })
@@ -625,9 +676,16 @@ impl OutputRouterState {
         } else if local_devices.len() == 1
             && (!self.has_explicit_selection || local_devices[0].is_default)
         {
-            LocalOutputMode::FollowSystemDefault {
-                default_volume: self.effective_volume(local_devices[0]),
-                default_uid: local_devices[0].device_uid.clone(),
+            if local_devices[0].is_default {
+                LocalOutputMode::FollowSystemDefault {
+                    default_volume: self.effective_volume(local_devices[0]),
+                    default_uid: local_devices[0].device_uid.clone(),
+                }
+            } else {
+                LocalOutputMode::FollowSystemDefault {
+                    default_volume: 1.0,
+                    default_uid: None,
+                }
             }
         } else {
             let targets: Vec<LocalOutputTarget> = local_devices
@@ -763,13 +821,7 @@ impl OutputRouterState {
         }
 
         self.last_error = None;
-        if next_ids.is_empty() {
-            self.active_ids.clear();
-            self.has_explicit_selection = false;
-        } else {
-            self.active_ids = next_ids;
-            self.has_explicit_selection = true;
-        }
+        self.normalize_explicit_selection(next_ids);
 
         Ok(self.routing_plan())
     }
@@ -784,13 +836,7 @@ impl OutputRouterState {
         }
 
         self.last_error = None;
-        if next_ids.is_empty() {
-            self.active_ids.clear();
-            self.has_explicit_selection = false;
-        } else {
-            self.active_ids = next_ids;
-            self.has_explicit_selection = true;
-        }
+        self.normalize_explicit_selection(next_ids);
         Ok(self.routing_plan())
     }
 
@@ -816,13 +862,7 @@ impl OutputRouterState {
         }
 
         self.last_error = None;
-        if next_ids.is_empty() {
-            self.active_ids.clear();
-            self.has_explicit_selection = false;
-        } else {
-            self.active_ids = next_ids;
-            self.has_explicit_selection = true;
-        }
+        self.normalize_explicit_selection(next_ids);
         self.routing_plan()
     }
 
@@ -1059,6 +1099,7 @@ mod tests {
         let active = ActiveAudioOutput::from_rune(
             silent,
             false,
+            false,
             0.8,
             1.0,
             Some("BuiltInSpeakerDevice".to_string()),
@@ -1190,6 +1231,229 @@ mod tests {
         assert_eq!(
             default_plan.same_local_backend_shape(&mixed),
             !cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn toggling_airplay_on_then_off_resets_explicit_selection_and_follows_control_center_airplay() {
+        let mut r = sample_router();
+        let _ = r.set_output_volume("MacBook Pro Speakers", 0.4).unwrap();
+
+        let with_airplay = r.toggle_output("Living Room").unwrap();
+        assert!(r.has_explicit_selection);
+        assert_eq!(with_airplay.airplay_targets.len(), 1);
+
+        let back_to_default = r.toggle_output("Living Room").unwrap();
+        assert!(!r.has_explicit_selection);
+        assert!(back_to_default.airplay_targets.is_empty());
+        assert!(matches!(
+            back_to_default.local_mode,
+            LocalOutputMode::FollowSystemDefault {
+                default_volume,
+                default_uid: Some(ref uid),
+            } if uid == "BuiltInSpeakerDevice" && (default_volume - 0.4).abs() < 1e-6
+        ));
+
+        // Simulate macOS Control Center switching system default to an excluded AirPlay device
+        // so no discovered local non-AirPlay device has is_default = true.
+        let cc_plan = r.update_discovered(vec![
+            local_dev("BuiltInSpeakerDevice", "MacBook Pro Speakers", AudioOutputKind::BuiltIn, false),
+            local_dev("AirPods-1", "Alex's AirPods Pro", AudioOutputKind::AirPods, false),
+            airplay_dev("AA:BB:CC:DD:EE:01", "Living Room", "192.0.2.10", false),
+        ]);
+        assert!(!r.has_explicit_selection);
+        assert_eq!(
+            cc_plan.local_mode,
+            LocalOutputMode::FollowSystemDefault {
+                default_volume: 1.0,
+                default_uid: None,
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_non_default_local_device_remains_pinned_across_discovery() {
+        let mut r = sample_router();
+        let pinned = r
+            .set_outputs(&["Alex's AirPods Pro".to_string()], None)
+            .expect("non-default local device should resolve");
+        assert!(r.has_explicit_selection);
+        match pinned.local_mode {
+            LocalOutputMode::SpecificOrAggregate(ref targets) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].device_uid, "AirPods-1");
+            }
+            other => panic!("expected SpecificOrAggregate, got {other:?}"),
+        }
+
+        let after_discovery = r.update_discovered(vec![
+            local_dev("BuiltInSpeakerDevice", "MacBook Pro Speakers", AudioOutputKind::BuiltIn, true),
+            local_dev("AirPods-1", "Alex's AirPods Pro", AudioOutputKind::AirPods, false),
+            airplay_dev("AA:BB:CC:DD:EE:01", "Living Room", "192.0.2.10", false),
+        ]);
+        assert!(r.has_explicit_selection);
+        match after_discovery.local_mode {
+            LocalOutputMode::SpecificOrAggregate(ref targets) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].device_uid, "AirPods-1");
+            }
+            other => panic!("expected SpecificOrAggregate after discovery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_all_home_outputs_false_resets_explicit_selection_when_default_local_remains() {
+        let mut r = sample_router();
+        let enabled = r.set_all_home_outputs(true);
+        assert!(r.has_explicit_selection);
+        assert_eq!(enabled.airplay_targets.len(), 3);
+
+        let disabled = r.set_all_home_outputs(false);
+        assert!(!r.has_explicit_selection);
+        assert!(disabled.airplay_targets.is_empty());
+        assert!(matches!(
+            disabled.local_mode,
+            LocalOutputMode::FollowSystemDefault {
+                default_uid: Some(ref uid),
+                ..
+            } if uid == "BuiltInSpeakerDevice"
+        ));
+
+        let cc_plan = r.update_discovered(vec![
+            local_dev("BuiltInSpeakerDevice", "MacBook Pro Speakers", AudioOutputKind::BuiltIn, false),
+            local_dev("AirPods-1", "Alex's AirPods Pro", AudioOutputKind::AirPods, false),
+            airplay_dev("AA:BB:CC:DD:EE:01", "Living Room", "192.0.2.10", false),
+        ]);
+        assert!(!r.has_explicit_selection);
+        assert_eq!(
+            cc_plan.local_mode,
+            LocalOutputMode::FollowSystemDefault {
+                default_volume: 1.0,
+                default_uid: None,
+            }
+        );
+    }
+
+    #[test]
+    fn airplay_target_has_explicit_volume_tracks_set_output_volume() {
+        let mut r = sample_router();
+        let before = r.set_outputs(&["Living Room".to_string()], None).unwrap();
+        assert_eq!(before.airplay_targets.len(), 1);
+        assert!(!before.airplay_targets[0].has_explicit_volume);
+
+        let (_, _, after) = r.set_output_volume("Living Room", 0.65).unwrap();
+        assert_eq!(after.airplay_targets.len(), 1);
+        assert!(after.airplay_targets[0].has_explicit_volume);
+        assert!((after.airplay_targets[0].volume - 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn update_follow_default_device_resets_and_restores_volume_scale() {
+        let spec = rune::AudioOutputSpec::new(rune::SampleFormat::F32, 48_000, 2);
+        let silent = AudioOutput::open_silent(spec).expect("silent output should open");
+        let mut active = ActiveAudioOutput::from_rune(
+            silent,
+            false,
+            false,
+            0.8,
+            0.35,
+            Some("BuiltInSpeakerDevice".to_string()),
+        );
+        assert!((active.local_volume_scale().unwrap() - 0.35).abs() < 1e-6);
+
+        active.update_follow_default_device(&None, 1.0);
+        assert!((active.local_volume_scale().unwrap() - 1.0).abs() < 1e-6);
+
+        active.update_follow_default_device(&Some("BuiltInSpeakerDevice".to_string()), 0.45);
+        assert!((active.local_volume_scale().unwrap() - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn control_center_airplay_allows_pinning_local_or_toggling_homepod_cleanly() {
+        let mut r = sample_router();
+        // Switch macOS Control Center default to an excluded AirPlay device (all local is_default = false).
+        let cc_devices = vec![
+            local_dev("BuiltInSpeakerDevice", "MacBook Pro Speakers", AudioOutputKind::BuiltIn, false),
+            local_dev("AirPods-1", "Alex's AirPods Pro", AudioOutputKind::AirPods, false),
+            airplay_dev("AA:BB:CC:DD:EE:01", "Living Room", "192.0.2.10", false),
+        ];
+        let cc_plan = r.update_discovered(cc_devices.clone());
+        assert_eq!(
+            cc_plan.local_mode,
+            LocalOutputMode::FollowSystemDefault {
+                default_volume: 1.0,
+                default_uid: None,
+            }
+        );
+        assert!(r.snapshot().devices.iter().all(|d| !d.is_active));
+
+        // Toggling a HomePod ON then OFF while Control Center AirPlay is active returns cleanly to FollowSystemDefault.
+        let ap_on = r.toggle_output("Living Room").unwrap();
+        assert_eq!(ap_on.local_mode, LocalOutputMode::SilentAirPlayOnly);
+        assert_eq!(ap_on.airplay_targets.len(), 1);
+        let ap_off = r.toggle_output("Living Room").unwrap();
+        assert!(!r.has_explicit_selection);
+        assert!(ap_off.airplay_targets.is_empty());
+        assert_eq!(
+            ap_off.local_mode,
+            LocalOutputMode::FollowSystemDefault {
+                default_volume: 1.0,
+                default_uid: None,
+            }
+        );
+
+        // Toggling BuiltInSpeakerDevice while Control Center AirPlay is active pins it explicitly.
+        let pinned_via_toggle = r.toggle_output("MacBook Pro Speakers").unwrap();
+        assert!(r.has_explicit_selection);
+        match pinned_via_toggle.local_mode {
+            LocalOutputMode::SpecificOrAggregate(ref targets) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].device_uid, "BuiltInSpeakerDevice");
+            }
+            other => panic!("expected SpecificOrAggregate via toggle, got {other:?}"),
+        }
+
+        // Pinning via set_outputs also pins BuiltInSpeakerDevice explicitly.
+        let pinned_via_set = r
+            .set_outputs(&["MacBook Pro Speakers".to_string()], None)
+            .unwrap();
+        assert!(r.has_explicit_selection);
+        match pinned_via_set.local_mode {
+            LocalOutputMode::SpecificOrAggregate(ref targets) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].device_uid, "BuiltInSpeakerDevice");
+            }
+            other => panic!("expected SpecificOrAggregate via set_outputs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disappearing_airplay_from_mixed_mode_resets_explicit_selection_to_default() {
+        let mut r = sample_router();
+        let mixed = r.toggle_output("Living Room").unwrap();
+        assert!(r.has_explicit_selection);
+        assert_eq!(mixed.airplay_targets.len(), 1);
+
+        // Living Room disappears from discovery, leaving only default BuiltInSpeakerDevice.
+        let after_drop = r.update_discovered(vec![
+            local_dev("BuiltInSpeakerDevice", "MacBook Pro Speakers", AudioOutputKind::BuiltIn, true),
+            local_dev("AirPods-1", "Alex's AirPods Pro", AudioOutputKind::AirPods, false),
+        ]);
+        assert!(!r.has_explicit_selection);
+        assert!(after_drop.airplay_targets.is_empty());
+
+        // Subsequent switch to Control Center AirPlay follows system default cleanly.
+        let cc_plan = r.update_discovered(vec![
+            local_dev("BuiltInSpeakerDevice", "MacBook Pro Speakers", AudioOutputKind::BuiltIn, false),
+            local_dev("AirPods-1", "Alex's AirPods Pro", AudioOutputKind::AirPods, false),
+        ]);
+        assert!(!r.has_explicit_selection);
+        assert_eq!(
+            cc_plan.local_mode,
+            LocalOutputMode::FollowSystemDefault {
+                default_volume: 1.0,
+                default_uid: None,
+            }
         );
     }
 }

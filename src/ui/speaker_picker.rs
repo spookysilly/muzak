@@ -135,7 +135,14 @@ fn top_control_strip(s: &AppState, k: &Kit, pad_x: f32) -> El {
         .collect();
 
     let (summary_label, summary_variant, use_mono) = match active_devices.len() {
-        0 => ("No output".to_string(), BadgeVariant::Neutral, false),
+        0 => {
+            let label = if s.outputs.devices.is_empty() {
+                "No output"
+            } else {
+                "System Default"
+            };
+            (label.to_string(), BadgeVariant::Neutral, false)
+        }
         1 => {
             let dev = active_devices[0];
             let variant = if dev.kind.is_airplay() {

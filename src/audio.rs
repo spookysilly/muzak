@@ -649,16 +649,28 @@ impl AudioEngine {
                 lock_unpoison(&shared_cb.output_router).routing_plan().local_mode,
                 LocalOutputMode::FollowSystemDefault { .. }
             );
-            if is_following_default
-                && let route_monitor::RouteTransitionAction::AutoPause {
-                    previous_device, ..
-                } = route_monitor::evaluate_route_transition(
+            if is_following_default {
+                match route_monitor::evaluate_route_transition(
                     Some(&ev.previous),
                     &ev.current,
                     is_actively_playing,
-                )
-            {
-                shared_cb.pause_for_route_change(&previous_device);
+                ) {
+                    route_monitor::RouteTransitionAction::AutoPause {
+                        previous_device, ..
+                    } => {
+                        shared_cb.pause_for_route_change(&previous_device);
+                    }
+                    route_monitor::RouteTransitionAction::Continue => {
+                        if ev.previous.device_id != ev.current.device_id {
+                            shared_cb.detach_active_output_preserving_position();
+                        }
+                    }
+                    route_monitor::RouteTransitionAction::NoOp => {
+                        if ev.previous.device_id != ev.current.device_id {
+                            shared_cb.clear_warm_output();
+                        }
+                    }
+                }
             }
         }));
         *guard = Some(monitor);
@@ -1314,6 +1326,7 @@ struct WarmAudioOutput {
     output: AudioOutput,
     sample_rate: u32,
     channels: u16,
+    is_airplay_default: bool,
 }
 
 struct EngineShared {
@@ -1357,6 +1370,35 @@ impl EngineShared {
         lock_unpoison(&self.output_router).routing_plan()
     }
 
+    fn detach_active_output_preserving_position(&self) {
+        let (old_output, old_warm) = {
+            let mut state = lock_unpoison(&self.state);
+            let old_warm = state.warm_output.take();
+            let old_out = if state.output.is_some() {
+                let pos = state.compute_position_secs();
+                state.base_secs = pos;
+                state.fallback_position_secs = pos;
+                state.heard_offset_frames = 0;
+                state.detach_output()
+            } else {
+                state.output_epoch = state.output_epoch.wrapping_add(1);
+                None
+            };
+            (old_out, old_warm)
+        };
+        self.control_cv.notify_all();
+        release_audio_output(old_output);
+        release_warm_output(old_warm);
+    }
+
+    fn clear_warm_output(&self) {
+        let old_warm = {
+            let mut state = lock_unpoison(&self.state);
+            state.warm_output.take()
+        };
+        release_warm_output(old_warm);
+    }
+
     fn apply_routing_plan(&self, prev: &RoutingPlan, next: &RoutingPlan) {
         if prev.airplay_targets != next.airplay_targets {
             let (vol, muted) = {
@@ -1372,23 +1414,7 @@ impl EngineShared {
         }
 
         if !prev.same_local_backend_shape(next) {
-            let (old_output, old_warm) = {
-                let mut state = lock_unpoison(&self.state);
-                let old_warm = state.warm_output.take();
-                let old_out = if state.output.is_some() {
-                    let pos = state.compute_position_secs();
-                    state.base_secs = pos;
-                    state.fallback_position_secs = pos;
-                    state.heard_offset_frames = 0;
-                    state.detach_output()
-                } else {
-                    None
-                };
-                (old_out, old_warm)
-            };
-            self.control_cv.notify_all();
-            release_audio_output(old_output);
-            release_warm_output(old_warm);
+            self.detach_active_output_preserving_position();
         } else if let LocalOutputMode::FollowSystemDefault {
             default_volume,
             ref default_uid,
@@ -4147,12 +4173,14 @@ fn finish_session_output(
                 && state.status == PlaybackStatus::Buffering
                 && state.output.is_none()
                 && state.warm_output.is_none()
-                && let Some(recycled) = drop_out.take().and_then(ActiveAudioOutput::into_reusable_rune)
+                && let Some((recycled, is_airplay_default)) =
+                    drop_out.take().and_then(ActiveAudioOutput::into_reusable_rune)
             {
                 state.warm_output = Some(WarmAudioOutput {
                     output: recycled,
                     sample_rate: output_rate,
                     channels: output_channels,
+                    is_airplay_default,
                 });
             }
         }
@@ -4675,221 +4703,259 @@ fn open_and_attach_output(
     channels: u16,
     base_secs: f64,
 ) -> Result<OpenOutputResult, String> {
-    let plan = shared.current_routing_plan();
-    let (reusable, discard_warm, volume, is_muted, waker) = {
-        let mut state = lock_unpoison(&shared.state);
-        if !shared.is_current(generation) {
-            return Ok(OpenOutputResult::Cancelled);
-        }
-        if !state.desired_playing || state.status == PlaybackStatus::Paused {
-            return Ok(OpenOutputResult::Paused);
-        }
-        let mut reusable = None;
-        let mut discard_warm = None;
-        let can_use_warm = matches!(plan.local_mode, LocalOutputMode::FollowSystemDefault { .. })
-            && !plan.uses_spatial_mac();
-        if let Some(warm) = state.warm_output.take() {
-            if can_use_warm
-                && warm.sample_rate == sample_rate
-                && warm.channels == channels
-                && !matches!(warm.output.state(), AudioOutputState::DeviceLost(_))
-            {
-                reusable = Some(warm.output);
-            } else {
-                discard_warm = Some(warm.output);
+    const MAX_ROUTE_OPEN_ATTEMPTS: usize = 3;
+    for attempt in 0..MAX_ROUTE_OPEN_ATTEMPTS {
+        let plan = shared.current_routing_plan();
+        let default_is_airplay = route_monitor::is_default_output_airplay();
+        let use_spatial_mac_for_default = plan.uses_spatial_mac() && !default_is_airplay;
+        let (open_epoch, reusable, discard_warm, volume, is_muted, waker) = {
+            let mut state = lock_unpoison(&shared.state);
+            if !shared.is_current(generation) {
+                return Ok(OpenOutputResult::Cancelled);
             }
-        }
-        (
-            reusable,
-            discard_warm,
-            state.volume,
-            state.is_muted,
-            state.waker.clone(),
-        )
-    };
-
-    release_audio_output(
-        discard_warm.map(|out| ActiveAudioOutput::from_rune(out, false, volume, 1.0, None)),
-    );
-
-    if !plan.airplay_targets.is_empty() {
-        shared
-            .airplay_worker
-            .set_master_volume_and_mute(volume, is_muted);
-        shared
-            .airplay_worker
-            .set_targets(plan.airplay_targets.clone());
-    }
-    lock_unpoison(&shared.sync_delay).clear();
-    lock_unpoison(&shared.sync_delay).set_delay_ms(plan.local_sync_delay_ms);
-
-    #[cfg(target_os = "macos")]
-    let use_spatial_mac = plan.uses_spatial_mac();
-
-    let output = match plan.local_mode {
-        LocalOutputMode::FollowSystemDefault {
-            default_volume,
-            default_uid,
-        } => {
-            #[cfg(target_os = "macos")]
-            let spatial_output = if use_spatial_mac {
-                SpatialMacAudioOutput::open(
-                    sample_rate,
-                    channels,
-                    None,
-                    (volume * default_volume).clamp(0.0, 1.0),
-                    is_muted,
-                )
-                .ok()
-                .map(|spatial| {
-                    ActiveAudioOutput::from_spatial_mac(
-                        spatial,
-                        volume,
-                        default_volume,
-                        default_uid.clone(),
-                    )
-                })
-            } else {
-                None
-            };
-            #[cfg(not(target_os = "macos"))]
-            let spatial_output: Option<ActiveAudioOutput> = None;
-
-            if let Some(out) = spatial_output {
-                out
-            } else {
-                let rune_out = if let Some(warm_out) = reusable {
-                    warm_out.flush();
-                    let _ = warm_out.take_events();
-                    warm_out
-                } else {
-                    let mut spec = AudioOutputSpec::new(SampleFormat::F32, sample_rate, channels)
-                        .buffer_duration(AUDIO_BUFFER_DURATION)
-                        .volume((volume * default_volume).clamp(0.0, 1.0))
-                        .muted(is_muted)
-                        .app_name(crate::app_env::window_title())
-                        .stream_name("Audio Playback");
-                    if let Some(w) = waker.clone() {
-                        spec = spec.waker(w);
-                    }
-                    AudioOutput::open(spec)
-                        .map_err(|e| format!("failed to open audio output: {e}"))?
-                };
-                ActiveAudioOutput::from_rune(rune_out, false, volume, default_volume, default_uid)
+            if !state.desired_playing || state.status == PlaybackStatus::Paused {
+                return Ok(OpenOutputResult::Paused);
             }
-        }
-        LocalOutputMode::SpecificOrAggregate(targets) => {
-            #[cfg(target_os = "macos")]
-            let spatial_output = if use_spatial_mac && targets.len() == 1 {
-                SpatialMacAudioOutput::open(
-                    sample_rate,
-                    channels,
-                    Some(&targets[0].device_uid),
-                    (volume * targets[0].volume).clamp(0.0, 1.0),
-                    is_muted,
-                )
-                .ok()
-                .map(|spatial| {
-                    ActiveAudioOutput::from_spatial_mac(
-                        spatial,
-                        volume,
-                        targets[0].volume,
-                        Some(targets[0].device_uid.clone()),
-                    )
-                })
-            } else {
-                None
-            };
-            #[cfg(not(target_os = "macos"))]
-            let spatial_output: Option<ActiveAudioOutput> = None;
-
-            if let Some(out) = spatial_output {
-                out
-            } else {
-                match MultiCoreAudioOutput::open(&targets, sample_rate, channels, volume, is_muted)
+            let mut reusable = None;
+            let mut discard_warm = None;
+            let can_use_warm =
+                matches!(plan.local_mode, LocalOutputMode::FollowSystemDefault { .. })
+                    && !use_spatial_mac_for_default;
+            if let Some(warm) = state.warm_output.take() {
+                if can_use_warm
+                    && warm.sample_rate == sample_rate
+                    && warm.channels == channels
+                    && warm.is_airplay_default == default_is_airplay
+                    && !matches!(warm.output.state(), AudioOutputState::DeviceLost(_))
                 {
-                    Ok(multi) => ActiveAudioOutput::from_multi_local(multi),
-                    Err(err) => {
-                        lock_unpoison(&shared.output_router)
-                            .set_last_error(Some(format!("Multi-output CoreAudio fallback: {err}")));
+                    reusable = Some(warm.output);
+                } else {
+                    discard_warm = Some(warm);
+                }
+            }
+            (
+                state.output_epoch,
+                reusable,
+                discard_warm,
+                state.volume,
+                state.is_muted,
+                state.waker.clone(),
+            )
+        };
+
+        release_warm_output(discard_warm);
+
+        if !plan.airplay_targets.is_empty() {
+            shared
+                .airplay_worker
+                .set_master_volume_and_mute(volume, is_muted);
+            shared
+                .airplay_worker
+                .set_targets(plan.airplay_targets.clone());
+        }
+        lock_unpoison(&shared.sync_delay).clear();
+        lock_unpoison(&shared.sync_delay).set_delay_ms(plan.local_sync_delay_ms);
+
+        #[cfg(target_os = "macos")]
+        let use_spatial_mac = plan.uses_spatial_mac();
+
+        let output = match plan.local_mode {
+            LocalOutputMode::FollowSystemDefault {
+                default_volume,
+                default_uid,
+            } => {
+                #[cfg(target_os = "macos")]
+                let spatial_output = if use_spatial_mac_for_default {
+                    SpatialMacAudioOutput::open(
+                        sample_rate,
+                        channels,
+                        None,
+                        (volume * default_volume).clamp(0.0, 1.0),
+                        is_muted,
+                    )
+                    .ok()
+                    .map(|spatial| {
+                        ActiveAudioOutput::from_spatial_mac(
+                            spatial,
+                            volume,
+                            default_volume,
+                            default_uid.clone(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "macos"))]
+                let spatial_output: Option<ActiveAudioOutput> = None;
+
+                if let Some(out) = spatial_output {
+                    out
+                } else {
+                    let rune_out = if let Some(warm_out) = reusable {
+                        warm_out.flush();
+                        let _ = warm_out.take_events();
+                        warm_out
+                    } else {
                         let mut spec =
                             AudioOutputSpec::new(SampleFormat::F32, sample_rate, channels)
                                 .buffer_duration(AUDIO_BUFFER_DURATION)
-                                .volume(volume)
+                                .volume((volume * default_volume).clamp(0.0, 1.0))
                                 .muted(is_muted)
                                 .app_name(crate::app_env::window_title())
                                 .stream_name("Audio Playback");
                         if let Some(w) = waker.clone() {
                             spec = spec.waker(w);
                         }
-                        let fallback = AudioOutput::open(spec)
-                            .map_err(|e| format!("failed to open audio output: {e}"))?;
-                        ActiveAudioOutput::from_rune(fallback, false, volume, 1.0, None)
+                        AudioOutput::open(spec)
+                            .map_err(|e| format!("failed to open audio output: {e}"))?
+                    };
+                    ActiveAudioOutput::from_rune(
+                        rune_out,
+                        false,
+                        default_is_airplay,
+                        volume,
+                        default_volume,
+                        default_uid,
+                    )
+                }
+            }
+            LocalOutputMode::SpecificOrAggregate(targets) => {
+                #[cfg(target_os = "macos")]
+                let spatial_output = if use_spatial_mac && targets.len() == 1 {
+                    SpatialMacAudioOutput::open(
+                        sample_rate,
+                        channels,
+                        Some(&targets[0].device_uid),
+                        (volume * targets[0].volume).clamp(0.0, 1.0),
+                        is_muted,
+                    )
+                    .ok()
+                    .map(|spatial| {
+                        ActiveAudioOutput::from_spatial_mac(
+                            spatial,
+                            volume,
+                            targets[0].volume,
+                            Some(targets[0].device_uid.clone()),
+                        )
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "macos"))]
+                let spatial_output: Option<ActiveAudioOutput> = None;
+
+                if let Some(out) = spatial_output {
+                    out
+                } else {
+                    match MultiCoreAudioOutput::open(
+                        &targets,
+                        sample_rate,
+                        channels,
+                        volume,
+                        is_muted,
+                    ) {
+                        Ok(multi) => ActiveAudioOutput::from_multi_local(multi),
+                        Err(err) => {
+                            lock_unpoison(&shared.output_router).set_last_error(Some(format!(
+                                "Multi-output CoreAudio fallback: {err}"
+                            )));
+                            let mut spec =
+                                AudioOutputSpec::new(SampleFormat::F32, sample_rate, channels)
+                                    .buffer_duration(AUDIO_BUFFER_DURATION)
+                                    .volume(volume)
+                                    .muted(is_muted)
+                                    .app_name(crate::app_env::window_title())
+                                    .stream_name("Audio Playback");
+                            if let Some(w) = waker.clone() {
+                                spec = spec.waker(w);
+                            }
+                            let fallback = AudioOutput::open(spec)
+                                .map_err(|e| format!("failed to open audio output: {e}"))?;
+                            ActiveAudioOutput::from_rune(
+                                fallback,
+                                false,
+                                default_is_airplay,
+                                volume,
+                                1.0,
+                                None,
+                            )
+                        }
                     }
                 }
             }
-        }
-        LocalOutputMode::SilentAirPlayOnly => {
-            let mut spec = AudioOutputSpec::new(SampleFormat::F32, sample_rate, channels)
-                .buffer_duration(AUDIO_BUFFER_DURATION)
-                .volume(0.0)
-                .muted(true)
-                .app_name(crate::app_env::window_title())
-                .stream_name("AirPlay Pacer");
-            if let Some(w) = waker.clone() {
-                spec = spec.waker(w);
+            LocalOutputMode::SilentAirPlayOnly => {
+                let mut spec = AudioOutputSpec::new(SampleFormat::F32, sample_rate, channels)
+                    .buffer_duration(AUDIO_BUFFER_DURATION)
+                    .volume(0.0)
+                    .muted(true)
+                    .app_name(crate::app_env::window_title())
+                    .stream_name("AirPlay Pacer");
+                if let Some(w) = waker.clone() {
+                    spec = spec.waker(w);
+                }
+                let silent = AudioOutput::open_silent(spec)
+                    .map_err(|e| format!("failed to open silent AirPlay pacer: {e}"))?;
+                ActiveAudioOutput::from_rune(silent, true, false, volume, 0.0, None)
             }
-            let silent = AudioOutput::open_silent(spec)
-                .map_err(|e| format!("failed to open silent AirPlay pacer: {e}"))?;
-            ActiveAudioOutput::from_rune(silent, true, volume, 0.0, None)
-        }
-    };
+        };
 
-    let (attached_epoch, wake_now) = {
-        let mut state = lock_unpoison(&shared.state);
-        if !shared.is_current(generation) {
-            drop(state);
+        let (attached_epoch, stale_route, wake_now) = {
+            let mut state = lock_unpoison(&shared.state);
+            if !shared.is_current(generation) {
+                drop(state);
+                release_audio_output(Some(output));
+                return Ok(OpenOutputResult::Cancelled);
+            }
+
+            if attempt + 1 < MAX_ROUTE_OPEN_ATTEMPTS && state.output_epoch != open_epoch {
+                (None, true, None)
+            } else {
+                state.sample_rate = sample_rate;
+                state.output_channels = channels;
+
+                if !state.desired_playing || state.status == PlaybackStatus::Paused {
+                    state.base_secs = base_secs;
+                    state.fallback_position_secs = base_secs;
+                    state.heard_offset_frames = 0;
+                    state.status = PlaybackStatus::Paused;
+                    (None, false, state.waker.clone())
+                } else {
+                    output.set_volume(state.volume);
+                    output.set_muted(state.is_muted);
+                    state.base_secs = base_secs;
+                    state.fallback_position_secs = base_secs;
+                    state.heard_offset_frames = output.heard_frames();
+                    state.output_epoch = state.output_epoch.wrapping_add(1);
+                    let epoch = state.output_epoch;
+                    state.output = Some(output.clone());
+                    output.play();
+                    state.status = PlaybackStatus::Playing;
+                    (Some(epoch), false, state.waker.clone())
+                }
+            }
+        };
+
+        if stale_route {
             release_audio_output(Some(output));
-            return Ok(OpenOutputResult::Cancelled);
+            continue;
         }
 
-        state.sample_rate = sample_rate;
-        state.output_channels = channels;
+        let Some(epoch) = attached_epoch else {
+            release_audio_output(Some(output));
+            if let Some(w) = wake_now {
+                w();
+            }
+            return Ok(OpenOutputResult::Paused);
+        };
 
-        if !state.desired_playing || state.status == PlaybackStatus::Paused {
-            state.base_secs = base_secs;
-            state.fallback_position_secs = base_secs;
-            state.heard_offset_frames = 0;
-            state.status = PlaybackStatus::Paused;
-            (None, state.waker.clone())
-        } else {
-            output.set_volume(state.volume);
-            output.set_muted(state.is_muted);
-            state.base_secs = base_secs;
-            state.fallback_position_secs = base_secs;
-            state.heard_offset_frames = output.heard_frames();
-            state.output_epoch = state.output_epoch.wrapping_add(1);
-            let epoch = state.output_epoch;
-            state.output = Some(output.clone());
-            output.play();
-            state.status = PlaybackStatus::Playing;
-            (Some(epoch), state.waker.clone())
-        }
-    };
-
-    let Some(epoch) = attached_epoch else {
-        release_audio_output(Some(output));
         if let Some(w) = wake_now {
+            output.set_waker(w.clone());
             w();
         }
-        return Ok(OpenOutputResult::Paused);
-    };
-
-    if let Some(w) = wake_now {
-        output.set_waker(w.clone());
-        w();
+        return Ok(OpenOutputResult::Opened(output, epoch));
     }
-    Ok(OpenOutputResult::Opened(output, epoch))
+
+    unreachable!("open_and_attach_output loop always returns before exhausting attempts")
 }
 
 enum OutputEventOutcome {

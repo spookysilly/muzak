@@ -63,6 +63,31 @@ pub enum DeviceLostRecoveryAction {
     RetryReopen,
 }
 
+pub fn is_airplay_transport(transport_type: u32) -> bool {
+    transport_type == TRANSPORT_AIRPLAY
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_default_output_airplay() -> bool {
+    let system = AudioObject::<System>::default();
+    let Ok(device_id) = system.get_property(SYSTEM_DEFAULT_OUTPUT) else {
+        return false;
+    };
+    if device_id == 0 {
+        return false;
+    }
+    let device = AudioObject::<Device>::from(device_id);
+    let Ok(transport) = device.get_property(DEVICE_TRANSPORT_TYPE) else {
+        return false;
+    };
+    is_airplay_transport(u32::from(transport))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_default_output_airplay() -> bool {
+    false
+}
+
 pub fn classify_output_route(
     transport_type: u32,
     data_source: Option<u32>,
@@ -824,5 +849,14 @@ mod tests {
             take_recent_speaker_fallback_state(&state, Duration::from_secs(5)),
             None
         );
+    }
+
+    #[test]
+    fn is_airplay_transport_matches_only_airplay() {
+        assert!(is_airplay_transport(TRANSPORT_AIRPLAY));
+        assert!(!is_airplay_transport(TRANSPORT_BUILT_IN));
+        assert!(!is_airplay_transport(TRANSPORT_BLUETOOTH));
+        assert!(!is_airplay_transport(TRANSPORT_BLUETOOTH_LE));
+        assert!(!is_airplay_transport(TRANSPORT_USB));
     }
 }
