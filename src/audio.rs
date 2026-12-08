@@ -2,6 +2,7 @@ pub mod airplay_worker;
 pub mod multi_coreaudio;
 pub mod outputs;
 pub mod route_monitor;
+pub mod routing_arbiter;
 mod router;
 #[cfg(target_os = "macos")]
 pub mod spatial_macos;
@@ -590,6 +591,7 @@ impl AudioEngine {
                 head_prewarmer,
                 eq: eq::EqHandle::new(eq::EqSettings::default()),
                 route_monitor: Mutex::new(None),
+                routing_arbiter: routing_arbiter::RoutingArbiterController::new(),
                 spotify_client: Mutex::new(None),
                 output_router: Mutex::new(OutputRouterState::new(0)),
                 output_discovery: Mutex::new(None),
@@ -666,8 +668,18 @@ impl AudioEngine {
                         }
                     }
                     route_monitor::RouteTransitionAction::NoOp => {
-                        if ev.previous.device_id != ev.current.device_id {
+                        if ev.previous.device_id != ev.current.device_id
+                            || ev.previous.kind != ev.current.kind
+                        {
                             shared_cb.clear_warm_output();
+                            if ev.previous.kind
+                                == route_monitor::OutputRouteKind::ExternalOrHeadphones
+                                && ev.current.kind == route_monitor::OutputRouteKind::BuiltInSpeakers
+                            {
+                                shared_cb.routing_arbiter.leave_now();
+                            } else {
+                                shared_cb.routing_arbiter.mark_needs_arbitration();
+                            }
                         }
                     }
                 }
@@ -939,6 +951,7 @@ impl AudioEngine {
         release_audio_output(old_output);
         release_warm_output(old_warm);
 
+        self.shared.routing_arbiter.shutdown();
         self.shared.head_prewarmer.shutdown();
         self.shared.ytdlp_worker.shutdown();
     }
@@ -1005,6 +1018,7 @@ impl AudioEngine {
             (generation, old_output, state.waker.clone())
         };
 
+        self.shared.routing_arbiter.cancel_pending_leave();
         self.shared.clear_speaker_fallback();
         self.shared.flush_airplay_and_delay();
         self.shared.control_cv.notify_all();
@@ -1021,9 +1035,10 @@ impl AudioEngine {
             .spawn(move || playback_worker(shared, generation, trimmed, provider));
 
         if let Err(err) = spawn_res {
-            let (old_warm, waker) = {
+            let (is_current_gen, old_warm, waker) = {
                 let mut state = lock_unpoison(&self.shared.state);
-                let old_warm = if self.shared.generation.load(Ordering::Acquire) == generation {
+                let is_current_gen = self.shared.generation.load(Ordering::Acquire) == generation;
+                let old_warm = if is_current_gen {
                     state.status = PlaybackStatus::Error;
                     state.desired_playing = false;
                     state.error = Some(format!("failed to spawn playback thread: {err}"));
@@ -1031,9 +1046,12 @@ impl AudioEngine {
                 } else {
                     None
                 };
-                (old_warm, state.waker.clone())
+                (is_current_gen, old_warm, state.waker.clone())
             };
             release_warm_output(old_warm);
+            if is_current_gen && self.shared.is_current(generation) {
+                self.shared.routing_arbiter.leave_now();
+            }
             if let Some(w) = waker {
                 w();
             }
@@ -1152,6 +1170,7 @@ impl AudioEngine {
             state.waker.clone()
         };
 
+        self.shared.routing_arbiter.cancel_pending_leave();
         self.shared.clear_speaker_fallback();
         self.shared.control_cv.notify_all();
         if let Some(w) = waker {
@@ -1199,6 +1218,7 @@ impl AudioEngine {
 
         release_audio_output(old_output);
         release_warm_output(old_warm);
+        self.shared.routing_arbiter.leave_now();
 
         if let Some(w) = waker {
             w();
@@ -1340,6 +1360,7 @@ struct EngineShared {
     head_prewarmer: Arc<HeadPrewarmer>,
     eq: eq::EqHandle,
     route_monitor: Mutex<Option<Arc<route_monitor::AudioRouteMonitor>>>,
+    routing_arbiter: routing_arbiter::RoutingArbiterController,
     spotify_client: Mutex<Option<crate::spotify::SpotifyClient>>,
     output_router: Mutex<OutputRouterState>,
     output_discovery: Mutex<Option<Arc<OutputDiscoveryService>>>,
@@ -1413,6 +1434,12 @@ impl EngineShared {
             lock_unpoison(&self.sync_delay).set_delay_ms(next.local_sync_delay_ms);
         }
 
+        if matches!(prev.local_mode, LocalOutputMode::FollowSystemDefault { .. })
+            && !matches!(next.local_mode, LocalOutputMode::FollowSystemDefault { .. })
+        {
+            self.routing_arbiter.leave_now();
+        }
+
         if !prev.same_local_backend_shape(next) {
             self.detach_active_output_preserving_position();
         } else if let LocalOutputMode::FollowSystemDefault {
@@ -1442,6 +1469,13 @@ impl EngineShared {
         !self.is_current(generation) || state.output_epoch != local_epoch
     }
 
+    fn poll_route_monitor_now(&self) {
+        let monitor = lock_unpoison(&self.route_monitor).clone();
+        if let Some(m) = monitor {
+            let _ = m.poll_route_now();
+        }
+    }
+
     fn clear_speaker_fallback(&self) {
         let monitor = lock_unpoison(&self.route_monitor).clone();
         if let Some(m) = monitor {
@@ -1450,18 +1484,28 @@ impl EngineShared {
     }
 
     fn pause_for_route_change(&self, previous_device: &str) {
-        self.pause_with_notice(Some(route_monitor::format_route_pause_toast(
-            previous_device,
-        )));
+        self.pause_with_notice_inner(
+            Some(route_monitor::format_route_pause_toast(previous_device)),
+            true,
+        );
     }
 
     fn pause_with_notice(&self, notice: Option<String>) {
+        let leave_immediately = notice.is_some();
+        self.pause_with_notice_inner(notice, leave_immediately);
+    }
+
+    fn pause_with_notice_inner(&self, notice: Option<String>, leave_immediately: bool) {
         let (old_output, old_warm, waker) = {
             let mut state = lock_unpoison(&self.state);
             if matches!(
                 state.status,
                 PlaybackStatus::Stopped | PlaybackStatus::Ended | PlaybackStatus::Error
             ) {
+                drop(state);
+                if leave_immediately {
+                    self.routing_arbiter.leave_now();
+                }
                 return;
             }
 
@@ -1486,6 +1530,11 @@ impl EngineShared {
         self.control_cv.notify_all();
         release_audio_output(old_output);
         release_warm_output(old_warm);
+        if leave_immediately {
+            self.routing_arbiter.leave_now();
+        } else {
+            self.routing_arbiter.schedule_delayed_leave(true);
+        }
         if let Some(w) = waker {
             w();
         }
@@ -3258,6 +3307,9 @@ fn playback_worker(
         };
         release_audio_output(old_output);
         release_warm_output(old_warm);
+        if shared.is_current(generation) {
+            shared.routing_arbiter.leave_now();
+        }
         if let Some(w) = waker {
             w();
         }
@@ -4368,6 +4420,7 @@ fn recover_from_device_lost(
     }
 
     if !desired_playing {
+        shared.routing_arbiter.mark_needs_arbitration();
         return Ok(DeviceLostRecoveryOutcome::Paused(resume_secs));
     }
 
@@ -4705,8 +4758,50 @@ fn open_and_attach_output(
 ) -> Result<OpenOutputResult, String> {
     const MAX_ROUTE_OPEN_ATTEMPTS: usize = 3;
     for attempt in 0..MAX_ROUTE_OPEN_ATTEMPTS {
-        let plan = shared.current_routing_plan();
-        let default_is_airplay = route_monitor::is_default_output_airplay();
+        if !shared.is_current(generation) {
+            return Ok(OpenOutputResult::Cancelled);
+        }
+        if shared.is_paused(generation) {
+            return Ok(OpenOutputResult::Paused);
+        }
+
+        let mut plan = shared.current_routing_plan();
+        let mut default_is_airplay = route_monitor::is_default_output_airplay();
+        if matches!(plan.local_mode, LocalOutputMode::FollowSystemDefault { .. })
+            && !default_is_airplay
+        {
+            if let Some(arb_result) = shared
+                .routing_arbiter
+                .begin_playback_if_needed(routing_arbiter::DEFAULT_ARBITRATION_TIMEOUT)
+            {
+                if !shared.is_current(generation) {
+                    return Ok(OpenOutputResult::Cancelled);
+                }
+                if shared.is_paused(generation) {
+                    return Ok(OpenOutputResult::Paused);
+                }
+                if matches!(
+                    arb_result,
+                    routing_arbiter::ArbitrationResult::Completed {
+                        default_device_changed: true
+                    }
+                ) {
+                    shared.poll_route_monitor_now();
+                    shared.clear_speaker_fallback();
+                    shared.clear_warm_output();
+                }
+                plan = shared.current_routing_plan();
+                default_is_airplay = route_monitor::is_default_output_airplay();
+                if !matches!(plan.local_mode, LocalOutputMode::FollowSystemDefault { .. })
+                    || default_is_airplay
+                {
+                    shared.routing_arbiter.leave_now();
+                }
+            }
+        } else {
+            shared.routing_arbiter.leave_now();
+        }
+
         let use_spatial_mac_for_default = plan.uses_spatial_mac() && !default_is_airplay;
         let (open_epoch, reusable, discard_warm, volume, is_muted, waker) = {
             let mut state = lock_unpoison(&shared.state);
@@ -5263,7 +5358,7 @@ fn wait_for_drain(
 }
 
 fn mark_track_ended(shared: &EngineShared, generation: u64, video_id: &str) {
-    let (old_output, old_warm, waker) = {
+    let (old_output, old_warm, needs_fallback_leave, waker) = {
         let mut state = lock_unpoison(&shared.state);
         if !shared.is_current(generation) {
             return;
@@ -5279,11 +5374,22 @@ fn mark_track_ended(shared: &EngineShared, generation: u64, video_id: &str) {
         } else {
             pos
         };
+        let needs_fallback_leave = shared
+            .routing_arbiter
+            .arm_delayed_leave_without_blocking(false);
         state.ended_track_id = Some(video_id.to_string());
-        (old_output, old_warm, state.waker.clone())
+        (
+            old_output,
+            old_warm,
+            needs_fallback_leave,
+            state.waker.clone(),
+        )
     };
     release_audio_output(old_output);
     release_warm_output(old_warm);
+    if needs_fallback_leave && shared.is_current(generation) {
+        shared.routing_arbiter.leave_now();
+    }
     if let Some(w) = waker {
         w();
     }

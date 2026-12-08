@@ -6,6 +6,7 @@ fn main() {
         }
 
         println!("cargo:rerun-if-changed=src/audio/spatial_macos.m");
+        println!("cargo:rerun-if-changed=src/audio/routing_arbiter_macos.m");
 
         cc::Build::new()
             .file("src/audio/spatial_macos.m")
@@ -14,6 +15,15 @@ fn main() {
             .flag("-Wextra")
             .compile("muzak_spatial_macos");
 
+        cc::Build::new()
+            .file("src/audio/routing_arbiter_macos.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .flag("-Werror")
+            .compile("muzak_routing_arbiter_macos");
+
+        println!("cargo:rustc-link-lib=framework=AVFAudio");
         println!("cargo:rustc-link-lib=framework=AVFoundation");
         println!("cargo:rustc-link-lib=framework=CoreMedia");
         println!("cargo:rustc-link-lib=framework=AudioToolbox");

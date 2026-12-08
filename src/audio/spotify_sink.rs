@@ -669,6 +669,7 @@ fn recover_spotify_device_lost(
     }
 
     if !desired_playing {
+        shared.routing_arbiter.mark_needs_arbitration();
         return Ok(SpotifyDeviceLostOutcome::Paused(resume_secs));
     }
 

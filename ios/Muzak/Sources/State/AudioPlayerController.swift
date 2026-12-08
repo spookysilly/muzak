@@ -41,6 +41,13 @@ private final class SpotifyAudioRingState: @unchecked Sendable {
         return active
     }
 
+    var isPlaying: Bool {
+        os_unfair_lock_lock(lockPtr)
+        let playing = _isActive && !_isPaused
+        os_unfair_lock_unlock(lockPtr)
+        return playing
+    }
+
     func resetForStart(startPositionSecs: Double) -> UInt64 {
         os_unfair_lock_lock(lockPtr)
         _generation &+= 1
@@ -304,12 +311,32 @@ private final class SpotifyPcmEngine {
         sourceNode = node
         attachAndConnectLocked(node: node)
 
-        engine.prepare()
         if !startPaused {
+            engine.prepare()
             try engine.start()
         }
 
         startPump(for: generation)
+    }
+
+    func resume() throws {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+
+        guard ringState.isActive, let node = sourceNode else { return }
+        ringState.setPaused(false)
+        MuzakCoreBridge.shared.spotifySetPaused(false)
+        if !engine.isRunning {
+            attachAndConnectLocked(node: node)
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                ringState.setPaused(true)
+                MuzakCoreBridge.shared.spotifySetPaused(true)
+                throw error
+            }
+        }
     }
 
     func ensureEngineRunning() throws {
@@ -321,6 +348,14 @@ private final class SpotifyPcmEngine {
             attachAndConnectLocked(node: node)
             engine.prepare()
             try engine.start()
+        }
+    }
+
+    func pauseEngineIfRunning() {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        if engine.isRunning {
+            engine.pause()
         }
     }
 
@@ -374,7 +409,7 @@ private final class SpotifyPcmEngine {
 
         guard ringState.isActive, let node = sourceNode else { return }
         attachAndConnectLocked(node: node)
-        if !engine.isRunning {
+        if ringState.isPlaying && !engine.isRunning {
             engine.prepare()
             try? engine.start()
         }
@@ -509,7 +544,9 @@ final class AudioPlayerController: ObservableObject {
     private var pendingFreshResolve: (() -> Void)?
     private var pendingAutoplay: Bool = true
     private var isPreparingIncomingTrack: Bool = false
+    private var isAutoAdvancing: Bool = false
     private var isAudioSessionActive: Bool = false
+    private var isActivelyPreparingToPlay: Bool { isPreparingIncomingTrack && pendingAutoplay }
     private var timeObserverToken: Any?
     private var itemStatusObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
@@ -529,6 +566,8 @@ final class AudioPlayerController: ObservableObject {
     private var wasPausedBySecondaryDuck: Bool = false
     private var interruptionResumeRetryTask: Task<Void, Never>?
     private var volumeFadeTask: Task<Void, Never>?
+    private var sessionDeactivationTask: Task<Void, Never>?
+    private var sessionDeactivationGeneration: UInt64 = 0
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var artworkTrackKey: String?
     private var artworkGeneration: UInt64 = 0
@@ -564,6 +603,7 @@ final class AudioPlayerController: ObservableObject {
         prewarmedItem?.loadTask.cancel()
         interruptionResumeRetryTask?.cancel()
         volumeFadeTask?.cancel()
+        sessionDeactivationTask?.cancel()
         itemStatusObservation?.invalidate()
         if let token = timeObserverToken {
             avPlayer.removeTimeObserver(token)
@@ -611,15 +651,23 @@ final class AudioPlayerController: ObservableObject {
         }
     }
 
+    private func cancelPendingSessionDeactivation() {
+        sessionDeactivationGeneration &+= 1
+        sessionDeactivationTask?.cancel()
+        sessionDeactivationTask = nil
+    }
+
     private func activateAudioSessionThrowing() throws {
+        cancelPendingSessionDeactivation()
         let session = AVAudioSession.sharedInstance()
         try applyAudioSessionCategory(to: session)
         try session.setActive(true)
         isAudioSessionActive = true
     }
 
-    func activateAudioSession() {
-        guard !isAudioSessionActive else { return }
+    func activateAudioSession(force: Bool = false) {
+        cancelPendingSessionDeactivation()
+        guard force || !isAudioSessionActive else { return }
         do {
             try activateAudioSessionThrowing()
         } catch {
@@ -627,16 +675,54 @@ final class AudioPlayerController: ObservableObject {
         }
     }
 
+    private func deactivateAudioSessionNow(allowBusyRetry: Bool = true) {
+        cancelPendingSessionDeactivation()
+        guard !isPlaying && !isActivelyPreparingToPlay else { return }
+        if backend == .spotifyPcm {
+            spotifyEngine.pauseEngineIfRunning()
+        }
+        guard !isInterrupted && isAudioSessionActive else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            isAudioSessionActive = false
+        } catch {
+            if allowBusyRetry {
+                scheduleSessionDeactivationAfterPause(delaySeconds: 0.3, allowBusyRetry: false)
+            }
+        }
+    }
+
+    private func scheduleSessionDeactivationAfterPause(delaySeconds: Double = 3.0, allowBusyRetry: Bool = true) {
+        cancelPendingSessionDeactivation()
+        guard backend != .demo else { return }
+        let generation = sessionDeactivationGeneration
+        let delayNs = UInt64(max(delaySeconds, 0) * 1_000_000_000)
+        sessionDeactivationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self,
+                  !Task.isCancelled,
+                  self.sessionDeactivationGeneration == generation,
+                  !self.isPlaying,
+                  !self.isBuffering,
+                  !self.isActivelyPreparingToPlay,
+                  !self.isInterrupted else { return }
+            self.sessionDeactivationTask = nil
+            self.deactivateAudioSessionNow(allowBusyRetry: allowBusyRetry)
+        }
+    }
+
     func applyVoiceInterruptionSettings(_ settings: VoiceInterruptionSettings) {
         let didToggleMix = voiceSettings.shouldMixWithOthers != settings.shouldMixWithOthers
         voiceSettings = settings
-        if settings.duckBehavior == .keepPlaying && wasPausedBySecondaryDuck {
+        let clearedSecondaryDuckPause = settings.duckBehavior == .keepPlaying && wasPausedBySecondaryDuck
+        if clearedSecondaryDuckPause {
             wasPausedBySecondaryDuck = false
         }
         configureAudioSessionCategory()
         if didToggleMix {
             if isPlaying && backend != .demo {
                 do {
+                    cancelPendingSessionDeactivation()
                     try AVAudioSession.sharedInstance().setActive(true)
                     isAudioSessionActive = true
                     if backend == .spotifyPcm {
@@ -646,9 +732,15 @@ final class AudioPlayerController: ObservableObject {
                 } catch {
                     playbackError = error.localizedDescription
                 }
-            } else {
-                isAudioSessionActive = false
+            } else if !isInterrupted && !isPlaying && !isActivelyPreparingToPlay && isAudioSessionActive {
+                deactivateAudioSessionNow()
             }
+        } else if clearedSecondaryDuckPause
+            && !isPlaying
+            && !isActivelyPreparingToPlay
+            && !isInterrupted
+            && isAudioSessionActive {
+            scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
         }
     }
 
@@ -658,6 +750,8 @@ final class AudioPlayerController: ObservableObject {
     }
 
     func prepareForIncomingTrack(_ track: Track) {
+        let wasActivelyPlaying = (isPlaying && !isPreparingIncomingTrack && backend != .none && backend != .demo) || isAutoAdvancing
+        cancelPendingSessionDeactivation()
         clearInterruptionAndDuckState()
         isInterrupted = false
         stopActiveBackend(preservingArtworkFor: track)
@@ -670,6 +764,7 @@ final class AudioPlayerController: ObservableObject {
         qualityLabel = ""
         currentTime = 0
         duration = track.resolvedDurationSecs
+        activateAudioSession(force: !wasActivelyPlaying)
         updateNowPlayingInfo()
         ensureArtworkLoaded(for: track)
     }
@@ -679,6 +774,7 @@ final class AudioPlayerController: ObservableObject {
         pendingAutoplay = true
         isPlaying = false
         isBuffering = false
+        deactivateAudioSessionNow()
         playbackError = message
         updateNowPlayingInfo()
     }
@@ -765,6 +861,7 @@ final class AudioPlayerController: ObservableObject {
             return
         }
         let wasPreparingIncoming = isPreparingIncomingTrack
+        let wasActivelyPlaying = (isPlaying && !wasPreparingIncoming && backend != .none && backend != .demo) || isAutoAdvancing
         if wasPreparingIncoming {
             cancelTransientInterruptionTasks()
         } else {
@@ -785,7 +882,9 @@ final class AudioPlayerController: ObservableObject {
         pendingFreshResolve = onNeedsFreshResolve
 
         if shouldAutoplay {
-            activateAudioSession()
+            activateAudioSession(force: !wasPreparingIncoming && !wasActivelyPlaying)
+        } else if !isInterrupted && isAudioSessionActive && sessionDeactivationTask == nil {
+            scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
         }
         ensureArtworkLoaded(for: track)
 
@@ -820,6 +919,7 @@ final class AudioPlayerController: ObservableObject {
 
         case .spotifyPcm(let trackId, _, _, _, _, let durationSecs):
             let wasPreparingIncoming = isPreparingIncomingTrack
+            let wasActivelyPlaying = (isPlaying && !wasPreparingIncoming && backend != .none && backend != .demo) || isAutoAdvancing
             if wasPreparingIncoming {
                 cancelTransientInterruptionTasks()
             } else {
@@ -839,7 +939,9 @@ final class AudioPlayerController: ObservableObject {
             pendingFreshResolve = nil
 
             if shouldAutoplay {
-                activateAudioSession()
+                activateAudioSession(force: !wasPreparingIncoming && !wasActivelyPlaying)
+            } else if !isInterrupted && isAudioSessionActive && sessionDeactivationTask == nil {
+                scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
             }
             ensureArtworkLoaded(for: track)
 
@@ -869,6 +971,7 @@ final class AudioPlayerController: ObservableObject {
                 backend = .none
                 isBuffering = false
                 isPlaying = false
+                deactivateAudioSessionNow()
                 playbackError = error.localizedDescription
                 updateNowPlayingInfo()
                 onPlaybackError?(error.localizedDescription)
@@ -918,6 +1021,7 @@ final class AudioPlayerController: ObservableObject {
             }
             isBuffering = false
             isPlaying = false
+            deactivateAudioSessionNow()
             let message = "Invalid stream URL"
             playbackError = message
             onPlaybackError?(message)
@@ -964,11 +1068,13 @@ final class AudioPlayerController: ObservableObject {
     }
 
     func play() {
+        cancelPendingSessionDeactivation()
+        let wasPlaying = isPlaying
         clearInterruptionAndDuckState()
         isInterrupted = false
         switch backend {
         case .http:
-            activateAudioSession()
+            activateAudioSession(force: !wasPlaying)
             avPlayer.play()
             isPlaying = true
             if avPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
@@ -976,14 +1082,14 @@ final class AudioPlayerController: ObservableObject {
                 isBuffering = true
             }
         case .spotifyPcm:
-            activateAudioSession()
+            activateAudioSession(force: !wasPlaying)
             do {
-                try spotifyEngine.ensureEngineRunning()
-                spotifyEngine.setPaused(false)
+                try spotifyEngine.resume()
                 isPlaying = true
             } catch {
                 playbackError = error.localizedDescription
                 isPlaying = false
+                deactivateAudioSessionNow()
                 onPlaybackError?(error.localizedDescription)
             }
         case .demo:
@@ -991,6 +1097,7 @@ final class AudioPlayerController: ObservableObject {
             startDemoTimer()
         case .none:
             if isPreparingIncomingTrack, currentTrack != nil {
+                activateAudioSession(force: !wasPlaying)
                 pendingAutoplay = true
                 isPlaying = true
                 isBuffering = true
@@ -999,9 +1106,14 @@ final class AudioPlayerController: ObservableObject {
         updateNowPlayingInfo()
     }
 
-    func pause() {
+    func pause(deactivateImmediately: Bool = false) {
         clearInterruptionAndDuckState()
         pauseForInterruption()
+        if deactivateImmediately {
+            deactivateAudioSessionNow()
+        } else if !isInterrupted {
+            scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
+        }
     }
 
     private func pauseForInterruption() {
@@ -1066,6 +1178,7 @@ final class AudioPlayerController: ObservableObject {
             } else {
                 playbackError = error.localizedDescription
                 isPlaying = false
+                deactivateAudioSessionNow()
                 updateNowPlayingInfo()
                 if backend == .spotifyPcm {
                     onPlaybackError?(error.localizedDescription)
@@ -1092,8 +1205,7 @@ final class AudioPlayerController: ObservableObject {
                 isBuffering = true
             }
         case .spotifyPcm:
-            try spotifyEngine.ensureEngineRunning()
-            spotifyEngine.setPaused(false)
+            try spotifyEngine.resume()
             isPlaying = true
         case .demo:
             isPlaying = true
@@ -1164,6 +1276,7 @@ final class AudioPlayerController: ObservableObject {
         pendingAutoplay = true
         isPlaying = false
         isBuffering = false
+        deactivateAudioSessionNow()
         if clearTrack {
             clearPrewarmedTrack()
             currentTrack = nil
@@ -1352,6 +1465,7 @@ final class AudioPlayerController: ObservableObject {
                     self.backend = .none
                     self.isPlaying = false
                     self.isBuffering = false
+                    self.deactivateAudioSessionNow()
                     self.playbackError = msg
                     self.updateNowPlayingInfo()
                     self.onPlaybackError?(msg)
@@ -1394,7 +1508,12 @@ final class AudioPlayerController: ObservableObject {
                 self.isPlaying = false
                 self.isBuffering = false
                 self.updateNowPlayingInfo()
+                self.isAutoAdvancing = true
                 self.onTrackEnded?()
+                self.isAutoAdvancing = false
+                if !self.isPlaying && !self.isActivelyPreparingToPlay && !self.isInterrupted && self.sessionDeactivationTask == nil {
+                    self.scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
+                }
             }
         }
 
@@ -1440,6 +1559,7 @@ final class AudioPlayerController: ObservableObject {
                 self.backend = .none
                 self.isPlaying = false
                 self.isBuffering = false
+                self.deactivateAudioSessionNow()
                 self.playbackError = msg
                 self.updateNowPlayingInfo()
                 self.onPlaybackError?(msg)
@@ -1626,7 +1746,12 @@ final class AudioPlayerController: ObservableObject {
                     self.pollTimer?.invalidate()
                     self.pollTimer = nil
                     self.updateNowPlayingInfo()
+                    self.isAutoAdvancing = true
                     self.onTrackEnded?()
+                    self.isAutoAdvancing = false
+                    if !self.isPlaying && !self.isActivelyPreparingToPlay && !self.isInterrupted && self.sessionDeactivationTask == nil {
+                        self.scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
+                    }
                 }
             }
         }
@@ -1645,7 +1770,7 @@ final class AudioPlayerController: ObservableObject {
                 guard let self else { return }
                 if let reasonValue,
                    AVAudioSession.RouteChangeReason(rawValue: reasonValue) == .oldDeviceUnavailable {
-                    self.pause()
+                    self.pause(deactivateImmediately: true)
                 }
                 self.refreshRouteInfo()
             }
@@ -1663,11 +1788,12 @@ final class AudioPlayerController: ObservableObject {
                       let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
                 switch type {
                 case .began:
+                    self.cancelPendingSessionDeactivation()
                     let hadPendingRetry = self.interruptionResumeRetryTask != nil
                     self.cancelTransientInterruptionTasks()
                     if !self.isInterrupted {
                         self.wasPlayingBeforeInterruption = self.isPlaying
-                            || (self.isPreparingIncomingTrack && self.pendingAutoplay)
+                            || self.isActivelyPreparingToPlay
                             || self.wasPausedBySecondaryDuck
                             || hadPendingRetry
                     }
@@ -1696,6 +1822,10 @@ final class AudioPlayerController: ObservableObject {
                             withFadeIn: self.voiceSettings.isSmoothFadeInEnabled,
                             allowRetry: true
                         )
+                    } else if !self.isPlaying && !self.isActivelyPreparingToPlay {
+                        if self.backend == .spotifyPcm {
+                            self.spotifyEngine.pauseEngineIfRunning()
+                        }
                     }
                 @unknown default:
                     break
@@ -1729,6 +1859,8 @@ final class AudioPlayerController: ObservableObject {
                                 withFadeIn: self.voiceSettings.isSmoothFadeInEnabled,
                                 allowRetry: true
                             )
+                        } else if !self.isPlaying && !self.isActivelyPreparingToPlay && !self.isInterrupted {
+                            self.scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
                         }
                     }
                 @unknown default:
@@ -1744,6 +1876,7 @@ final class AudioPlayerController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.cancelPendingSessionDeactivation()
                 self.clearInterruptionAndDuckState()
                 self.isInterrupted = false
                 self.stopPlayback(clearTrack: false)
