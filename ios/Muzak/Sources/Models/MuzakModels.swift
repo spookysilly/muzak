@@ -773,10 +773,34 @@ struct SearchResponse: Codable, Equatable, Sendable {
 struct LibraryResponse: Codable, Sendable {
     var likedSongs: [Track]
     var playlists: [BrowseSummary]
+    var albums: [BrowseSummary]
+    var artists: [BrowseSummary]
 
     enum CodingKeys: String, CodingKey {
         case likedSongs = "liked_songs"
         case playlists
+        case albums
+        case artists
+    }
+
+    init(
+        likedSongs: [Track] = [],
+        playlists: [BrowseSummary] = [],
+        albums: [BrowseSummary] = [],
+        artists: [BrowseSummary] = []
+    ) {
+        self.likedSongs = likedSongs
+        self.playlists = playlists
+        self.albums = albums
+        self.artists = artists
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        likedSongs = try c.decodeIfPresent([Track].self, forKey: .likedSongs) ?? []
+        playlists = try c.decodeIfPresent([BrowseSummary].self, forKey: .playlists) ?? []
+        albums = try c.decodeIfPresent([BrowseSummary].self, forKey: .albums) ?? []
+        artists = try c.decodeIfPresent([BrowseSummary].self, forKey: .artists) ?? []
     }
 }
 

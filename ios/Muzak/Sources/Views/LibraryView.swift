@@ -3,6 +3,8 @@ import SwiftUI
 private enum LibrarySegment: String, CaseIterable, Identifiable {
     case likedSongs = "Liked Songs"
     case playlists = "Playlists"
+    case albums = "Albums"
+    case artists = "Artists"
     case history = "History"
 
     var id: String { rawValue }
@@ -18,7 +20,7 @@ struct LibraryView: View {
                 headerRow
                 segmentBar
 
-                if appState.isLoadingLibrary && appState.likedSongs.isEmpty && appState.playlists.isEmpty {
+                if isLoadingCurrentSegment {
                     ProgressView()
                         .tint(MuzakTheme.accent)
                         .frame(maxWidth: .infinity)
@@ -29,6 +31,10 @@ struct LibraryView: View {
                         likedSongsSection
                     case .playlists:
                         playlistsSection
+                    case .albums:
+                        albumsSection
+                    case .artists:
+                        artistsSection
                     case .history:
                         historySection
                     }
@@ -50,6 +56,22 @@ struct LibraryView: View {
         }
     }
 
+    private var isLoadingCurrentSegment: Bool {
+        guard appState.isLoadingLibrary else { return false }
+        switch segment {
+        case .likedSongs:
+            return appState.likedSongs.isEmpty
+        case .playlists:
+            return appState.playlists.isEmpty
+        case .albums:
+            return appState.libraryAlbums.isEmpty
+        case .artists:
+            return appState.libraryArtists.isEmpty
+        case .history:
+            return false
+        }
+    }
+
     private func syncLibraryViewportSection() {
         let section: LibraryViewportSection
         switch segment {
@@ -57,6 +79,10 @@ struct LibraryView: View {
             section = .likedSongs
         case .playlists:
             section = .playlists
+        case .albums:
+            section = .albums
+        case .artists:
+            section = .artists
         case .history:
             section = .history
         }
@@ -115,33 +141,34 @@ struct LibraryView: View {
     }
 
     private var segmentBar: some View {
-        HStack(spacing: 8) {
-            ForEach(LibrarySegment.allCases) { item in
-                let isSelected = segment == item
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        segment = item
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(LibrarySegment.allCases) { item in
+                    let isSelected = segment == item
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            segment = item
+                        }
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? MuzakTheme.canvas : MuzakTheme.inkMuted)
+                            .padding(.horizontal, 14)
+                            .frame(height: 32)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isSelected ? MuzakTheme.inkPrimary : MuzakTheme.surface)
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(isSelected ? Color.clear : MuzakTheme.hairline, lineWidth: 1)
+                                    )
+                            )
                     }
-                } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? MuzakTheme.canvas : MuzakTheme.inkMuted)
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(isSelected ? MuzakTheme.inkPrimary : MuzakTheme.surface)
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .strokeBorder(isSelected ? Color.clear : MuzakTheme.hairline, lineWidth: 1)
-                                )
-                        )
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
-            Spacer()
+            .padding(.horizontal, MuzakTheme.horizontalPadding)
         }
-        .padding(.horizontal, MuzakTheme.horizontalPadding)
     }
 
     @ViewBuilder
@@ -255,6 +282,119 @@ struct LibraryView: View {
                     .contextMenu {
                         Button {
                             appState.copyShareLink(browse: playlist)
+                        } label: {
+                            Label("Copy Link", systemImage: "link")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var albumsSection: some View {
+        if appState.libraryAlbums.isEmpty {
+            Text("No albums")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(MuzakTheme.inkMuted)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 56)
+        } else {
+            let columns = [
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14),
+            ]
+            LazyVGrid(columns: columns, spacing: 18) {
+                ForEach(appState.libraryAlbums) { album in
+                    Button {
+                        appState.openCollection(album.route)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ArtworkView(
+                                urlString: album.thumbnailUrl,
+                                titleSeed: album.title,
+                                size: nil,
+                                cornerRadius: 12
+                            )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(album.title)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(MuzakTheme.inkPrimary)
+                                    .lineLimit(1)
+
+                                Text(album.subtitle.isEmpty ? (album.artistName ?? "Album") : album.subtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MuzakTheme.inkMuted)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            appState.copyShareLink(browse: album)
+                        } label: {
+                            Label("Copy Link", systemImage: "link")
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, MuzakTheme.horizontalPadding)
+        }
+    }
+
+    @ViewBuilder
+    private var artistsSection: some View {
+        if appState.libraryArtists.isEmpty {
+            Text("No artists")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(MuzakTheme.inkMuted)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 56)
+        } else {
+            LazyVStack(spacing: 6) {
+                ForEach(appState.libraryArtists) { artist in
+                    Button {
+                        appState.openCollection(artist.route)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ArtworkView(
+                                urlString: artist.thumbnailUrl,
+                                titleSeed: artist.title,
+                                size: 52,
+                                cornerRadius: 26,
+                                isCircular: true
+                            )
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(artist.title)
+                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .foregroundStyle(MuzakTheme.inkPrimary)
+                                    .lineLimit(1)
+
+                                Text(artist.subtitle.isEmpty ? "Artist" : artist.subtitle)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(MuzakTheme.inkMuted)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer()
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(MuzakTheme.inkSubtle)
+                        }
+                        .padding(.horizontal, MuzakTheme.horizontalPadding)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            appState.copyShareLink(browse: artist)
                         } label: {
                             Label("Copy Link", systemImage: "link")
                         }

@@ -15,6 +15,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "queue_get",
     "queue_modify",
     "get_home",
+    "get_library",
     "get_liked_songs",
     "get_playlists",
     "create_playlist",
@@ -453,6 +454,26 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "get_library",
+            "description": "Fetch the user's full library (liked_songs, playlists, albums, artists, and true full counts) across YouTube Music and Spotify (automatically pools across all connected services when provider is omitted).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of items to return per library section; when omitted, returns full arrays. True full totals are always included in counts."
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Force a fresh provider fetch."
+                    },
+                    "provider": provider_property_schema()
+                }
+            }
+        }),
+        json!({
             "name": "get_liked_songs",
             "description": "Fetch tracks from the user's Liked Songs library across YouTube Music and Spotify (automatically pools across all connected services when provider is omitted).",
             "inputSchema": {
@@ -698,7 +719,7 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "tab": {
                         "type": "string",
-                        "enum": ["home", "search", "liked_songs", "playlists", "history", "queue"],
+                        "enum": ["home", "search", "liked_songs", "playlists", "albums", "artists", "history", "queue"],
                         "description": "Target navigation tab."
                     },
                     "provider": {
@@ -908,6 +929,7 @@ mod tests {
             "play_track",
             "queue_modify",
             "get_home",
+            "get_library",
             "get_liked_songs",
             "get_playlists",
             "get_history",
@@ -927,6 +949,35 @@ mod tests {
         assert_eq!(
             open_collection["inputSchema"]["properties"]["kind"]["enum"],
             json!(["album", "playlist", "artist"])
+        );
+
+        let navigate = defs.iter().find(|d| d["name"] == "navigate").unwrap();
+        assert_eq!(
+            navigate["inputSchema"]["properties"]["tab"]["enum"],
+            json!([
+                "home",
+                "search",
+                "liked_songs",
+                "playlists",
+                "albums",
+                "artists",
+                "history",
+                "queue"
+            ])
+        );
+
+        let get_library = defs.iter().find(|d| d["name"] == "get_library").unwrap();
+        assert_eq!(
+            get_library["inputSchema"]["properties"]["limit"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            get_library["inputSchema"]["properties"]["limit"]["minimum"],
+            json!(1)
+        );
+        assert_eq!(
+            get_library["inputSchema"]["properties"]["refresh"]["type"],
+            json!("boolean")
         );
 
         assert!(defs.iter().any(|d| d["name"] == "list_themes"));

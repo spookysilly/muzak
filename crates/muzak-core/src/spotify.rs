@@ -44,6 +44,7 @@ const SPOTIFY_SCOPES: &[&str] = &[
     "playlist-modify-public",
     "user-read-recently-played",
     "user-top-read",
+    "user-follow-read",
 ];
 
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -60,6 +61,8 @@ const SECS_PER_WEEK: u64 = 604_800;
 
 const MAX_COLLECTION_TRACKS: usize = 200;
 const MAX_PAGINATION_PAGES: usize = 10;
+const MAX_SPOTIFY_LIKED_PAGES: usize = 50;
+const MAX_SPOTIFY_SHELF_PAGES: usize = 20;
 const MAX_FALLBACK_METADATA_TRACKS: usize = 50;
 const MAX_UP_NEXT_TRACKS: usize = 20;
 
@@ -998,42 +1001,53 @@ impl SpotifyClient {
             return Err("Sign in to Spotify to load your library.".to_string());
         }
 
+        let (liked_result, playlists_result, albums_result, artists_result) =
+            std::thread::scope(|scope| {
+                let playlists_handle = scope.spawn(|| self.fetch_library_playlists());
+                let albums_handle = scope.spawn(|| self.fetch_library_albums());
+                let artists_handle = scope.spawn(|| self.fetch_library_followed_artists());
+
+                let liked_result = self.fetch_library_liked_songs();
+
+                let playlists_result = playlists_handle.join().unwrap_or_else(|_| {
+                    Err("Spotify playlists fetch thread panicked.".to_string())
+                });
+                let albums_result = albums_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("Spotify albums fetch thread panicked.".to_string()));
+                let artists_result = artists_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("Spotify artists fetch thread panicked.".to_string()));
+
+                (liked_result, playlists_result, albums_result, artists_result)
+            });
+
         let mut library = LibraryData::default();
+        let mut liked_track_artists: Vec<SpotifyArtistCandidate> = Vec::new();
         let mut any_success = false;
         let mut last_err: Option<String> = None;
 
-        match self.api_get_json(&["me", "tracks"], &[("limit", "50")]) {
-            Ok(resp) => {
+        match liked_result {
+            Ok((tracks, candidates)) => {
                 any_success = true;
-                let mut seen = HashSet::new();
-                if let Some(items) = resp.get("items").and_then(Value::as_array) {
-                    for entry in items {
-                        if let Some(track) = entry
-                            .get("track")
-                            .and_then(|v| parse_spotify_track_json(v, None, None, None, None, true))
-                            && seen.insert(track.video_id.clone())
-                        {
-                            library.liked_songs.push(track);
-                        }
-                    }
-                }
+                library.liked_songs = tracks;
+                liked_track_artists = candidates;
             }
             Err(err) => last_err = Some(err),
         }
 
-        match self.api_get_json(&["me", "playlists"], &[("limit", "50")]) {
-            Ok(resp) => {
+        match playlists_result {
+            Ok(playlists) => {
                 any_success = true;
-                let mut seen = HashSet::new();
-                if let Some(items) = resp.get("items").and_then(Value::as_array) {
-                    for entry in items {
-                        if let Some(summary) = parse_spotify_playlist_summary_json(entry)
-                            && seen.insert(summary.browse_id.clone())
-                        {
-                            library.playlists.push(summary);
-                        }
-                    }
-                }
+                library.playlists = playlists;
+            }
+            Err(err) => last_err = Some(err),
+        }
+
+        match albums_result {
+            Ok(albums) => {
+                any_success = true;
+                library.albums = albums;
             }
             Err(err) => last_err = Some(err),
         }
@@ -1042,7 +1056,76 @@ impl SpotifyClient {
             return Err(last_err.unwrap_or_else(|| "Failed to load Spotify library.".to_string()));
         }
 
+        library.artists = artists_result.unwrap_or_default();
+        if library.artists.is_empty() {
+            library.artists = derive_spotify_library_artists(
+                &library.albums,
+                &liked_track_artists,
+                &library.liked_songs,
+            );
+        }
+
         Ok(library)
+    }
+
+    fn fetch_library_liked_songs(
+        &self,
+    ) -> Result<(Vec<Track>, Vec<SpotifyArtistCandidate>), String> {
+        let mut tracks = Vec::new();
+        let mut artist_candidates = Vec::new();
+        let mut seen = HashSet::new();
+        paginate_spotify_offset_pages(
+            MAX_SPOTIFY_LIKED_PAGES,
+            |offset| {
+                let offset_str = offset.to_string();
+                self.api_get_json(&["me", "tracks"], &[("limit", "50"), ("offset", &offset_str)])
+            },
+            |resp| {
+                collect_spotify_liked_tracks(resp, &mut tracks, &mut artist_candidates, &mut seen)
+            },
+        )?;
+        Ok((tracks, artist_candidates))
+    }
+
+    fn fetch_library_playlists(&self) -> Result<Vec<BrowseSummary>, String> {
+        let mut playlists = Vec::new();
+        let mut seen = HashSet::new();
+        paginate_spotify_offset_pages(
+            MAX_SPOTIFY_SHELF_PAGES,
+            |offset| {
+                let offset_str = offset.to_string();
+                self.api_get_json(
+                    &["me", "playlists"],
+                    &[("limit", "50"), ("offset", &offset_str)],
+                )
+            },
+            |resp| collect_spotify_playlists(resp, &mut playlists, &mut seen),
+        )?;
+        Ok(playlists)
+    }
+
+    fn fetch_library_albums(&self) -> Result<Vec<BrowseSummary>, String> {
+        let mut albums = Vec::new();
+        let mut seen = HashSet::new();
+        paginate_spotify_offset_pages(
+            MAX_SPOTIFY_SHELF_PAGES,
+            |offset| {
+                let offset_str = offset.to_string();
+                self.api_get_json(&["me", "albums"], &[("limit", "50"), ("offset", &offset_str)])
+            },
+            |resp| collect_spotify_saved_albums(resp, &mut albums, &mut seen),
+        )?;
+        Ok(albums)
+    }
+
+    fn fetch_library_followed_artists(&self) -> Result<Vec<BrowseSummary>, String> {
+        paginate_spotify_followed_artists(MAX_SPOTIFY_SHELF_PAGES, |after| match after {
+            Some(cursor) => self.api_get_json(
+                &["me", "following"],
+                &[("type", "artist"), ("limit", "50"), ("after", cursor)],
+            ),
+            None => self.api_get_json(&["me", "following"], &[("type", "artist"), ("limit", "50")]),
+        })
     }
 
     pub fn fetch_history(&self) -> Result<Vec<HistorySection>, String> {
@@ -2868,6 +2951,16 @@ fn normalize_spotify_album_browse_id(raw: &str) -> Option<String> {
         .then(|| format!("spotify:album:{id}"))
 }
 
+fn normalize_spotify_artist_browse_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (kind, id) = parse_spotify_collection_id(trimmed, BrowseKind::Artist);
+    (kind == BrowseKind::Artist && is_valid_spotify_id(&id))
+        .then(|| format!("spotify:artist:{id}"))
+}
+
 fn canonical_spotify_artist_id_from_uri(uri: &SpotifyUri) -> Option<String> {
     let id = uri.to_id().ok()?;
     let trimmed = id.trim();
@@ -3223,6 +3316,259 @@ fn collect_playlist_items(
             tracks.push(track);
         }
     }
+}
+
+fn paginate_spotify_offset_pages<F, C>(
+    max_pages: usize,
+    mut fetch_page: F,
+    mut collect_page: C,
+) -> Result<(), String>
+where
+    F: FnMut(usize) -> Result<Value, String>,
+    C: FnMut(&Value) -> usize,
+{
+    let mut offset = 0usize;
+    for page_idx in 0..max_pages {
+        let resp = match fetch_page(offset) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if page_idx == 0 {
+                    return Err(err);
+                }
+                break;
+            }
+        };
+        let item_count = collect_page(&resp);
+        let has_next = resp
+            .get("next")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_next || item_count == 0 {
+            break;
+        }
+        offset = offset.saturating_add(item_count);
+    }
+    Ok(())
+}
+
+struct SpotifyArtistCandidate {
+    browse_id: String,
+    name: String,
+    thumbnail_url: Option<String>,
+}
+
+fn collect_spotify_liked_tracks(
+    resp: &Value,
+    tracks: &mut Vec<Track>,
+    artist_candidates: &mut Vec<SpotifyArtistCandidate>,
+    seen: &mut HashSet<String>,
+) -> usize {
+    let Some(items) = resp.get("items").and_then(Value::as_array) else {
+        return 0;
+    };
+    for entry in items {
+        let Some(track_json) = entry.get("track") else {
+            continue;
+        };
+        if let Some(track) = parse_spotify_track_json(track_json, None, None, None, None, true)
+            && seen.insert(track.video_id.clone())
+        {
+            if let Some(first_artist) = track_json
+                .get("artists")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                && let Some(raw_id) = first_artist.get("id").and_then(Value::as_str)
+                && let Some(browse_id) = normalize_spotify_artist_browse_id(raw_id)
+                && let Some(name) = non_empty_trimmed(first_artist.get("name").and_then(Value::as_str))
+            {
+                artist_candidates.push(SpotifyArtistCandidate {
+                    browse_id,
+                    name: name.to_string(),
+                    thumbnail_url: track.thumbnail_url.clone(),
+                });
+            }
+            tracks.push(track);
+        }
+    }
+    items.len()
+}
+
+fn collect_spotify_playlists(
+    resp: &Value,
+    playlists: &mut Vec<BrowseSummary>,
+    seen: &mut HashSet<String>,
+) -> usize {
+    let Some(items) = resp.get("items").and_then(Value::as_array) else {
+        return 0;
+    };
+    for entry in items {
+        if let Some(summary) = parse_spotify_playlist_summary_json(entry)
+            && seen.insert(summary.browse_id.clone())
+        {
+            playlists.push(summary);
+        }
+    }
+    items.len()
+}
+
+fn collect_spotify_saved_albums(
+    resp: &Value,
+    albums: &mut Vec<BrowseSummary>,
+    seen: &mut HashSet<String>,
+) -> usize {
+    let Some(items) = resp.get("items").and_then(Value::as_array) else {
+        return 0;
+    };
+    for entry in items {
+        if let Some(summary) = entry
+            .get("album")
+            .and_then(parse_spotify_album_summary_json)
+            && seen.insert(summary.browse_id.clone())
+        {
+            albums.push(summary);
+        }
+    }
+    items.len()
+}
+
+fn collect_spotify_followed_artists(
+    resp: &Value,
+    artists: &mut Vec<BrowseSummary>,
+    seen: &mut HashSet<String>,
+) -> (usize, Option<String>) {
+    let raw_items = resp
+        .pointer("/artists/items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    for entry in raw_items {
+        if let Some(summary) = parse_spotify_artist_summary_json(entry)
+            && seen.insert(summary.browse_id.clone())
+        {
+            artists.push(summary);
+        }
+    }
+
+    let has_next = resp
+        .pointer("/artists/next")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let next_after = if has_next {
+        non_empty_trimmed(resp.pointer("/artists/cursors/after").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+
+    (raw_items.len(), next_after)
+}
+
+fn paginate_spotify_followed_artists<F>(
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<Vec<BrowseSummary>, String>
+where
+    F: FnMut(Option<&str>) -> Result<Value, String>,
+{
+    let mut artists = Vec::new();
+    let mut seen = HashSet::new();
+    let mut visited_cursors = HashSet::new();
+    let mut after: Option<String> = None;
+
+    for page_idx in 0..max_pages {
+        let resp = match fetch_page(after.as_deref()) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if page_idx == 0 {
+                    return Err(err);
+                }
+                break;
+            }
+        };
+        let (item_count, next_after) =
+            collect_spotify_followed_artists(&resp, &mut artists, &mut seen);
+        if item_count == 0 {
+            break;
+        }
+        let Some(cursor) = next_after else {
+            break;
+        };
+        if !visited_cursors.insert(cursor.clone()) {
+            break;
+        }
+        after = Some(cursor);
+    }
+
+    Ok(artists)
+}
+
+fn derive_spotify_library_artists(
+    albums: &[BrowseSummary],
+    liked_track_artists: &[SpotifyArtistCandidate],
+    liked_songs: &[Track],
+) -> Vec<BrowseSummary> {
+    let mut artists = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
+
+    let mut push_candidate =
+        |raw_id: Option<&str>, raw_name: Option<&str>, thumbnail_url: Option<&str>| {
+            let Some(browse_id) = raw_id.and_then(normalize_spotify_artist_browse_id) else {
+                return;
+            };
+            let Some(name) = non_empty_trimmed(raw_name) else {
+                return;
+            };
+            if name.eq_ignore_ascii_case("unknown artist") {
+                return;
+            }
+            let name_key = name.to_lowercase();
+            if seen_ids.contains(&browse_id) || seen_names.contains(&name_key) {
+                return;
+            }
+            seen_ids.insert(browse_id.clone());
+            seen_names.insert(name_key);
+            artists.push(BrowseSummary {
+                provider: MusicProvider::Spotify,
+                browse_id,
+                title: name.to_string(),
+                subtitle: "Artist".to_string(),
+                kind: BrowseKind::Artist,
+                thumbnail_url: thumbnail_url.map(ToOwned::to_owned),
+                playlist_id: None,
+                artist_browse_id: None,
+                artist_name: None,
+            });
+        };
+
+    for album in albums {
+        push_candidate(
+            album.artist_browse_id.as_deref(),
+            album.artist_name.as_deref(),
+            album.thumbnail_url.as_deref(),
+        );
+    }
+
+    for candidate in liked_track_artists {
+        push_candidate(
+            Some(candidate.browse_id.as_str()),
+            Some(candidate.name.as_str()),
+            candidate.thumbnail_url.as_deref(),
+        );
+    }
+
+    for track in liked_songs {
+        push_candidate(
+            track.artist_browse_id.as_deref(),
+            Some(track.artist.as_str()),
+            track.thumbnail_url.as_deref(),
+        );
+    }
+
+    artists
 }
 
 fn format_playlist_subtitle(owner: Option<&str>, total_tracks: Option<u64>) -> String {
@@ -3863,6 +4209,7 @@ mod tests {
     fn spotify_scopes_include_playlist_modify_scopes() {
         assert!(SPOTIFY_SCOPES.contains(&"playlist-modify-private"));
         assert!(SPOTIFY_SCOPES.contains(&"playlist-modify-public"));
+        assert!(SPOTIFY_SCOPES.contains(&"user-follow-read"));
     }
 
     #[test]
@@ -4068,5 +4415,316 @@ mod tests {
             err_msg,
             "Spotify OAuth token exchange failed (400): invalid_grant - Authorization code expired"
         );
+    }
+
+    #[test]
+    fn saved_albums_pagination_parses_deduplicates_and_honors_cap() {
+        let mut albums = Vec::new();
+        let mut seen = HashSet::new();
+        let mut requested_offsets = Vec::new();
+
+        paginate_spotify_offset_pages(
+            3,
+            |offset| {
+                requested_offsets.push(offset);
+                match offset {
+                    0 => Ok(json!({
+                        "items": [
+                            {
+                                "album": {
+                                    "id": "4m2880jivSbbyEGAKfITCa",
+                                    "name": "Random Access Memories",
+                                    "release_date": "2013-05-17",
+                                    "artists": [{ "id": "4tZwfgrHOc3mvqYlEYSvVi", "name": "Daft Punk" }],
+                                    "images": [{ "url": "https://i.scdn.co/image/ram", "width": 300, "height": 300 }]
+                                }
+                            },
+                            { "album": null }
+                        ],
+                        "next": "https://api.spotify.com/v1/me/albums?offset=2&limit=50"
+                    })),
+                    2 => Ok(json!({
+                        "items": [
+                            {
+                                "album": {
+                                    "id": "4m2880jivSbbyEGAKfITCa",
+                                    "name": "Random Access Memories",
+                                    "release_date": "2013-05-17",
+                                    "artists": [{ "id": "4tZwfgrHOc3mvqYlEYSvVi", "name": "Daft Punk" }]
+                                }
+                            },
+                            {
+                                "album": {
+                                    "id": "2noRn2Aes5aoNVsU6iWThc",
+                                    "name": "Discovery",
+                                    "release_date": "2001-03-12",
+                                    "artists": [{ "id": "4tZwfgrHOc3mvqYlEYSvVi", "name": "Daft Punk" }],
+                                    "images": [{ "url": "https://i.scdn.co/image/disc", "width": 300, "height": 300 }]
+                                }
+                            }
+                        ],
+                        "next": "https://api.spotify.com/v1/me/albums?offset=4&limit=50"
+                    })),
+                    4 => Ok(json!({
+                        "items": [
+                            {
+                                "album": {
+                                    "id": "6N9PS4QXyf1D0SHPJGmpod",
+                                    "name": "Whenever You Need Somebody",
+                                    "release_date": "1987-11-16",
+                                    "artists": [{ "id": "0gxyHStUsqpMadRV0Di1Qt", "name": "Rick Astley" }]
+                                }
+                            }
+                        ],
+                        "next": "https://api.spotify.com/v1/me/albums?offset=5&limit=50"
+                    })),
+                    other => Err(format!("unexpected offset {other}")),
+                }
+            },
+            |resp| collect_spotify_saved_albums(resp, &mut albums, &mut seen),
+        )
+        .expect("offset pagination should succeed");
+
+        assert_eq!(requested_offsets, vec![0, 2, 4]);
+        assert_eq!(albums.len(), 3);
+        assert_eq!(albums[0].browse_id, "spotify:album:4m2880jivSbbyEGAKfITCa");
+        assert_eq!(albums[0].kind, BrowseKind::Album);
+        assert_eq!(albums[1].browse_id, "spotify:album:2noRn2Aes5aoNVsU6iWThc");
+        assert_eq!(albums[2].browse_id, "spotify:album:6N9PS4QXyf1D0SHPJGmpod");
+    }
+
+    #[test]
+    fn followed_artists_cursor_pagination_parses_and_breaks_on_cycle_or_cap() {
+        let mut seen_cursors: Vec<Option<String>> = Vec::new();
+        let artists = paginate_spotify_followed_artists(10, |after| {
+            seen_cursors.push(after.map(ToOwned::to_owned));
+            match after {
+                None => Ok(json!({
+                    "artists": {
+                        "items": [
+                            {
+                                "id": "4tZwfgrHOc3mvqYlEYSvVi",
+                                "name": "Daft Punk",
+                                "genres": ["french house"],
+                                "images": [{ "url": "https://i.scdn.co/image/dp", "width": 300, "height": 300 }]
+                            }
+                        ],
+                        "next": "https://api.spotify.com/v1/me/following?type=artist&after=cursor_1",
+                        "cursors": { "after": "cursor_1" }
+                    }
+                })),
+                Some("cursor_1") => Ok(json!({
+                    "artists": {
+                        "items": [
+                            {
+                                "id": "4tZwfgrHOc3mvqYlEYSvVi",
+                                "name": "Daft Punk",
+                                "genres": ["french house"]
+                            },
+                            {
+                                "id": "0gxyHStUsqpMadRV0Di1Qt",
+                                "name": "Rick Astley",
+                                "genres": ["pop"]
+                            }
+                        ],
+                        "next": "https://api.spotify.com/v1/me/following?type=artist&after=cursor_2",
+                        "cursors": { "after": "cursor_2" }
+                    }
+                })),
+                Some("cursor_2") => Ok(json!({
+                    "artists": {
+                        "items": [
+                            {
+                                "id": "2RdwBSPQiwcmiDo9kixcl8",
+                                "name": "Pharrell Williams",
+                                "genres": []
+                            }
+                        ],
+                        "next": "https://api.spotify.com/v1/me/following?type=artist&after=cursor_1",
+                        "cursors": { "after": "cursor_1" }
+                    }
+                })),
+                other => Err(format!("unexpected cursor {other:?}")),
+            }
+        })
+        .expect("followed artists pagination should terminate cleanly on repeated cursor");
+
+        assert_eq!(
+            seen_cursors,
+            vec![None, Some("cursor_1".to_string()), Some("cursor_2".to_string())]
+        );
+        assert_eq!(artists.len(), 3);
+        assert_eq!(artists[0].browse_id, "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi");
+        assert_eq!(artists[0].kind, BrowseKind::Artist);
+        assert_eq!(artists[0].subtitle, "Artist · french house");
+        assert_eq!(artists[1].browse_id, "spotify:artist:0gxyHStUsqpMadRV0Di1Qt");
+        assert_eq!(artists[2].browse_id, "spotify:artist:2RdwBSPQiwcmiDo9kixcl8");
+        assert_eq!(artists[2].subtitle, "Artist");
+    }
+
+    #[test]
+    fn derive_spotify_library_artists_falls_back_to_albums_and_liked_songs_with_dedup() {
+        let albums = vec![
+            BrowseSummary {
+                provider: MusicProvider::Spotify,
+                browse_id: "spotify:album:4m2880jivSbbyEGAKfITCa".to_string(),
+                title: "Random Access Memories".to_string(),
+                subtitle: "Daft Punk · 2013".to_string(),
+                kind: BrowseKind::Album,
+                thumbnail_url: Some("https://i.scdn.co/image/ram".to_string()),
+                playlist_id: None,
+                artist_browse_id: Some("spotify:artist:4tZwfgrHOc3mvqYlEYSvVi".to_string()),
+                artist_name: Some("Daft Punk".to_string()),
+            },
+            BrowseSummary {
+                provider: MusicProvider::Spotify,
+                browse_id: "spotify:album:2noRn2Aes5aoNVsU6iWThc".to_string(),
+                title: "Discovery".to_string(),
+                subtitle: "Daft Punk · 2001".to_string(),
+                kind: BrowseKind::Album,
+                thumbnail_url: Some("https://i.scdn.co/image/disc".to_string()),
+                playlist_id: None,
+                artist_browse_id: Some("4tZwfgrHOc3mvqYlEYSvVi".to_string()),
+                artist_name: Some("Daft Punk".to_string()),
+            },
+        ];
+
+        let liked_songs = vec![
+            Track {
+                provider: MusicProvider::Spotify,
+                video_id: "2cGxRwrMyEAp8dEpkZaVv6".to_string(),
+                title: "Instant Crush".to_string(),
+                artist: "Daft Punk, Julian Casablancas".to_string(),
+                artist_browse_id: Some("spotify:artist:4tZwfgrHOc3mvqYlEYSvVi".to_string()),
+                album: Some("Random Access Memories".to_string()),
+                album_browse_id: Some("spotify:album:4m2880jivSbbyEGAKfITCa".to_string()),
+                duration_text: Some("5:37".to_string()),
+                duration_secs: Some(337.0),
+                thumbnail_url: Some("https://i.scdn.co/image/track1".to_string()),
+                playlist_id: None,
+                set_video_id: None,
+                is_liked: true,
+            },
+            Track {
+                provider: MusicProvider::Spotify,
+                video_id: "4cOdK2wGLETKBW3PvgPWqT".to_string(),
+                title: "Never Gonna Give You Up".to_string(),
+                artist: "Rick Astley".to_string(),
+                artist_browse_id: Some("0gxyHStUsqpMadRV0Di1Qt".to_string()),
+                album: Some("Whenever You Need Somebody".to_string()),
+                album_browse_id: Some("spotify:album:6N9PS4QXyf1D0SHPJGmpod".to_string()),
+                duration_text: Some("3:33".to_string()),
+                duration_secs: Some(213.0),
+                thumbnail_url: Some("https://i.scdn.co/image/rick".to_string()),
+                playlist_id: None,
+                set_video_id: None,
+                is_liked: true,
+            },
+            Track {
+                provider: MusicProvider::Spotify,
+                video_id: "2takcwOaAZWiXQijPHIx7B".to_string(),
+                title: "Case-Insensitive Dup".to_string(),
+                artist: "  rick astley ".to_string(),
+                artist_browse_id: Some("spotify:artist:2RdwBSPQiwcmiDo9kixcl8".to_string()),
+                album: None,
+                album_browse_id: None,
+                duration_text: None,
+                duration_secs: None,
+                thumbnail_url: None,
+                playlist_id: None,
+                set_video_id: None,
+                is_liked: true,
+            },
+            Track {
+                provider: MusicProvider::Spotify,
+                video_id: "6habFbmOp2NvshLv26CerB".to_string(),
+                title: "Missing Artist ID".to_string(),
+                artist: "No ID Artist".to_string(),
+                artist_browse_id: None,
+                album: None,
+                album_browse_id: None,
+                duration_text: None,
+                duration_secs: None,
+                thumbnail_url: None,
+                playlist_id: None,
+                set_video_id: None,
+                is_liked: true,
+            },
+        ];
+
+        let derived = derive_spotify_library_artists(&albums, &[], &liked_songs);
+        assert_eq!(derived.len(), 2);
+
+        assert_eq!(derived[0].browse_id, "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi");
+        assert_eq!(derived[0].title, "Daft Punk");
+        assert_eq!(derived[0].kind, BrowseKind::Artist);
+        assert_eq!(
+            derived[0].thumbnail_url.as_deref(),
+            Some("https://i.scdn.co/image/ram")
+        );
+        assert_eq!(derived[0].artist_browse_id, None);
+        assert_eq!(derived[0].artist_name, None);
+
+        assert_eq!(derived[1].browse_id, "spotify:artist:0gxyHStUsqpMadRV0Di1Qt");
+        assert_eq!(derived[1].title, "Rick Astley");
+        assert_eq!(derived[1].kind, BrowseKind::Artist);
+        assert_eq!(
+            derived[1].thumbnail_url.as_deref(),
+            Some("https://i.scdn.co/image/rick")
+        );
+        assert_eq!(derived[1].artist_browse_id, None);
+        assert_eq!(derived[1].artist_name, None);
+    }
+
+    #[test]
+    fn collect_spotify_liked_tracks_preserves_exact_primary_artist_names_for_collabs_and_commas() {
+        let page = json!({
+            "items": [
+                {
+                    "track": {
+                        "id": "2cGxRwrMyEAp8dEpkZaVv6",
+                        "name": "Instant Crush",
+                        "duration_ms": 337000,
+                        "artists": [
+                            { "id": "4tZwfgrHOc3mvqYlEYSvVi", "name": "Daft Punk" },
+                            { "id": "1rAv1GhTQ2rmG94p9lU3rB", "name": "Julian Casablancas" }
+                        ],
+                        "album": {
+                            "id": "4m2880jivSbbyEGAKfITCa",
+                            "name": "Random Access Memories",
+                            "images": [{ "url": "https://i.scdn.co/image/ram" }]
+                        }
+                    }
+                },
+                {
+                    "track": {
+                        "id": "7KA4W4McWYRpgf0fWsJZWB",
+                        "name": "See You Again",
+                        "duration_ms": 180000,
+                        "artists": [
+                            { "id": "4V8LLVI7PbaPR0K2TGSxFF", "name": "Tyler, The Creator" },
+                            { "id": "1U1el3k54VvEUzo3ybLPlM", "name": "Kali Uchis" }
+                        ],
+                        "album": {
+                            "id": "2nkto6YNI4rUYTLqEwWJ3o",
+                            "name": "Flower Boy",
+                            "images": [{ "url": "https://i.scdn.co/image/flowerboy" }]
+                        }
+                    }
+                }
+            ]
+        });
+
+        let mut tracks = Vec::new();
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        collect_spotify_liked_tracks(&page, &mut tracks, &mut candidates, &mut seen);
+
+        let derived = derive_spotify_library_artists(&[], &candidates, &tracks);
+        assert_eq!(derived.len(), 2);
+        assert_eq!(derived[0].browse_id, "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi");
+        assert_eq!(derived[0].title, "Daft Punk");
+        assert_eq!(derived[1].browse_id, "spotify:artist:4V8LLVI7PbaPR0K2TGSxFF");
+        assert_eq!(derived[1].title, "Tyler, The Creator");
     }
 }

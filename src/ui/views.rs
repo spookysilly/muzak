@@ -28,6 +28,8 @@ pub fn active_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
         NavTab::Search => search_view(s, k, is_compact, content_w),
         NavTab::LikedSongs => liked_songs_view(s, k, is_compact),
         NavTab::Playlists => playlists_view(s, k, is_compact, content_w),
+        NavTab::Albums => albums_view(s, k, is_compact, content_w),
+        NavTab::Artists => artists_view(s, k, is_compact, content_w),
         NavTab::History => history_view(s, k, is_compact),
         NavTab::Queue => queue_view(s, k, is_compact),
         NavTab::Collection => collection_view(s, k, is_compact, content_w),
@@ -730,10 +732,8 @@ fn search_results_body(
         }
 
         let show_source = s.show_source_labels();
-        let queue_all = liked.tracks.clone();
         let mut list = col().key("search-liked-list").w_full().gap(2.0);
         for (idx, track) in visible_liked_tracks.iter().enumerate() {
-            let queue_clone = queue_all.clone();
             list = list.child(track_list_row(
                 s,
                 k,
@@ -745,7 +745,16 @@ fn search_results_body(
                 format!("search-liked-{idx}"),
                 show_source,
                 None,
-                move |s: &mut AppState| s.play_tracks_from(queue_clone.clone(), idx),
+                move |s: &mut AppState| {
+                    let tracks = s
+                        .search_results
+                        .as_ref()
+                        .and_then(|res| s.liked_matches_for_search(res))
+                        .map(|m| m.tracks);
+                    if let Some(tracks) = tracks {
+                        s.play_tracks_from(tracks, idx);
+                    }
+                },
             ));
         }
 
@@ -787,10 +796,10 @@ fn search_results_body(
 
     if !filtered_songs.is_empty() {
         let show_source = s.show_source_labels();
-        let songs_all = filtered_songs.clone();
+        let songs_all: std::sync::Arc<[Track]> = filtered_songs.clone().into();
         let mut list = col().key("search-songs-list").w_full().gap(2.0);
         for (idx, track) in filtered_songs.iter().enumerate() {
-            let queue_clone = songs_all.clone();
+            let queue_arc = std::sync::Arc::clone(&songs_all);
             list = list.child(track_list_row(
                 s,
                 k,
@@ -802,7 +811,7 @@ fn search_results_body(
                 format!("search-song-{idx}"),
                 show_source,
                 None,
-                move |s: &mut AppState| s.play_tracks_from(queue_clone.clone(), idx),
+                move |s: &mut AppState| s.play_tracks_from(queue_arc.to_vec(), idx),
             ));
         }
         body = body.child(
@@ -1175,18 +1184,28 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
     } else {
         Vec::new()
     };
-    let tracks_for_play = if is_artist && detail.tracks.is_empty() && !artist_liked_tracks.is_empty()
-    {
-        artist_liked_tracks.clone()
-    } else {
-        detail.tracks.clone()
-    };
+    let can_play = !detail.tracks.is_empty() || (is_artist && !artist_liked_tracks.is_empty());
     let play_btn = Button::new("Play")
         .icon(&icons::PLAY)
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Large)
-        .disabled(tracks_for_play.is_empty())
-        .on_press(move |s: &mut AppState| s.play_tracks_from(tracks_for_play.clone(), 0))
+        .disabled(!can_play)
+        .on_press(|s: &mut AppState| {
+            let Some(detail) = s.collection.as_ref() else {
+                return;
+            };
+            let tracks = if detail.kind == BrowseKind::Artist && detail.tracks.is_empty() {
+                s.liked_songs_for_artist(
+                    Some((detail.provider, &detail.browse_id)),
+                    &detail.title,
+                )
+            } else {
+                detail.tracks.clone()
+            };
+            if !tracks.is_empty() {
+                s.play_tracks_from(tracks, 0);
+            }
+        })
         .build(k)
         .key("collection-play-all")
         .press_scale(0.97);
@@ -1410,10 +1429,8 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
             }
 
             let show_source = s.show_source_labels();
-            let tracks_all = artist_liked_tracks.clone();
             let mut list = col().key("artist-liked-tracks").w_full().gap(2.0);
             for (idx, track) in artist_liked_tracks[..visible_count].iter().enumerate() {
-                let queue_clone = tracks_all.clone();
                 list = list.child(track_list_row(
                     s,
                     k,
@@ -1425,7 +1442,17 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                     format!("artist-liked-track-{idx}"),
                     show_source,
                     None,
-                    move |s: &mut AppState| s.play_tracks_from(queue_clone.clone(), idx),
+                    move |s: &mut AppState| {
+                        let tracks = s.collection.as_ref().map(|d| {
+                            s.liked_songs_for_artist(
+                                Some((d.provider, &d.browse_id)),
+                                &d.title,
+                            )
+                        });
+                        if let Some(tracks) = tracks {
+                            s.play_tracks_from(tracks, idx);
+                        }
+                    },
                 ));
             }
 
@@ -1488,10 +1515,8 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                 );
             }
 
-            let tracks_all = detail.tracks.clone();
             let mut list = col().key("collection-tracks").w_full().gap(2.0);
             for (idx, track) in detail.tracks[..visible_count].iter().enumerate() {
-                let queue_clone = tracks_all.clone();
                 list = list.child(track_list_row(
                     s,
                     k,
@@ -1503,7 +1528,11 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                     format!("col-track-{idx}"),
                     false,
                     None,
-                    move |s: &mut AppState| s.play_tracks_from(queue_clone.clone(), idx),
+                    move |s: &mut AppState| {
+                        if let Some(tracks) = s.collection.as_ref().map(|d| d.tracks.clone()) {
+                            s.play_tracks_from(tracks, idx);
+                        }
+                    },
                 ));
             }
 
@@ -1552,10 +1581,8 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
 
     let playlist_browse_id =
         (detail.kind == BrowseKind::Playlist).then(|| detail.browse_id.clone());
-    let tracks_all = detail.tracks.clone();
     let mut list = col().key("collection-tracks").w_full().gap(2.0);
     for (idx, track) in detail.tracks.iter().enumerate() {
-        let queue_clone = tracks_all.clone();
         list = list.child(track_list_row(
             s,
             k,
@@ -1567,7 +1594,11 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
             format!("col-track-{idx}"),
             false,
             None,
-            move |s: &mut AppState| s.play_tracks_from(queue_clone.clone(), idx),
+            move |s: &mut AppState| {
+                if let Some(tracks) = s.collection.as_ref().map(|d| d.tracks.clone()) {
+                    s.play_tracks_from(tracks, idx);
+                }
+            },
         ));
     }
 
@@ -1586,7 +1617,6 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
         ));
     }
 
-    let play_all_tracks = s.library.liked_songs.clone();
     let mut header = row()
         .key("liked-header")
         .w_full()
@@ -1619,8 +1649,9 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
                 .icon(&icons::PLAY)
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Large)
-                .on_press(move |s: &mut AppState| {
-                    s.play_tracks_from(play_all_tracks.clone(), 0);
+                .on_press(|s: &mut AppState| {
+                    let tracks = s.library.liked_songs.clone();
+                    s.play_tracks_from(tracks, 0);
                 })
                 .build(k)
                 .key("liked-play-all")
@@ -1654,10 +1685,8 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
     }
 
     let show_source = s.show_source_labels();
-    let all_tracks = s.library.liked_songs.clone();
     let mut list = col().key("liked-list").w_full().gap(2.0);
     for (idx, track) in s.library.liked_songs.iter().enumerate() {
-        let queue_clone = all_tracks.clone();
         list = list.child(track_list_row(
             s,
             k,
@@ -1669,7 +1698,10 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
             format!("liked-track-{idx}"),
             show_source,
             None,
-            move |s: &mut AppState| s.play_tracks_from(queue_clone.clone(), idx),
+            move |s: &mut AppState| {
+                let tracks = s.library.liked_songs.clone();
+                s.play_tracks_from(tracks, idx);
+            },
         ));
     }
 
@@ -1792,6 +1824,172 @@ fn playlists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El
             k,
             playlist,
             format!("lib-playlist-{idx}"),
+            card_w,
+        ));
+    }
+
+    root.child(grid)
+}
+
+fn albums_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
+    let mut root = col().key("albums-view").w_full().gap(20.0);
+
+    if !s.has_any_connected_provider() && !s.is_demo_scene {
+        return root.child(library_signed_out_card(
+            k,
+            "albums-sign-in",
+            "Albums",
+            &icons::ALBUM,
+        ));
+    }
+
+    let header = row()
+        .key("albums-header")
+        .w_full()
+        .flex_wrap()
+        .gaps(sp::SM, sp::MD)
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .min_w(0.0)
+                .center_y()
+                .gap(sp::MD)
+                .child(
+                    text("Albums")
+                        .key("albums-title")
+                        .font(ty::DISPLAY)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    Badge::new(s.library.albums.len().to_string())
+                        .variant(BadgeVariant::Subtle)
+                        .mono()
+                        .standard()
+                        .build(k),
+                ),
+        );
+    root = root.child(header);
+
+    if s.is_loading_library && s.library.albums.is_empty() {
+        return root.child(loading_callout(k, "albums-loading", "Loading albums..."));
+    }
+
+    if let Some(ref err) = s.library_error
+        && s.library.albums.is_empty()
+    {
+        return root.child(error_callout(
+            k,
+            "albums-error",
+            err.clone(),
+            Some(("Retry", |s: &mut AppState| s.load_library())),
+        ));
+    }
+
+    if s.library.albums.is_empty() {
+        return root.child(empty_callout(
+            k,
+            "albums-empty",
+            "No albums.",
+            Some(("Refresh", |s: &mut AppState| s.load_library())),
+        ));
+    }
+
+    let (cols, card_w, col_gap) = card_grid_metrics(content_w, is_compact);
+    let mut grid = el()
+        .key("albums-grid")
+        .w_full()
+        .equal_columns(cols)
+        .gaps(if is_compact { 14.0 } else { 20.0 }, col_gap);
+    for (idx, album) in s.library.albums.iter().enumerate() {
+        grid = grid.child(browse_card(
+            s,
+            k,
+            album,
+            format!("lib-album-{idx}"),
+            card_w,
+        ));
+    }
+
+    root.child(grid)
+}
+
+fn artists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
+    let mut root = col().key("artists-view").w_full().gap(20.0);
+
+    if !s.has_any_connected_provider() && !s.is_demo_scene {
+        return root.child(library_signed_out_card(
+            k,
+            "artists-sign-in",
+            "Artists",
+            &icons::ARTIST,
+        ));
+    }
+
+    let header = row()
+        .key("artists-header")
+        .w_full()
+        .flex_wrap()
+        .gaps(sp::SM, sp::MD)
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .min_w(0.0)
+                .center_y()
+                .gap(sp::MD)
+                .child(
+                    text("Artists")
+                        .key("artists-title")
+                        .font(ty::DISPLAY)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    Badge::new(s.library.artists.len().to_string())
+                        .variant(BadgeVariant::Subtle)
+                        .mono()
+                        .standard()
+                        .build(k),
+                ),
+        );
+    root = root.child(header);
+
+    if s.is_loading_library && s.library.artists.is_empty() {
+        return root.child(loading_callout(k, "artists-loading", "Loading artists..."));
+    }
+
+    if let Some(ref err) = s.library_error
+        && s.library.artists.is_empty()
+    {
+        return root.child(error_callout(
+            k,
+            "artists-error",
+            err.clone(),
+            Some(("Retry", |s: &mut AppState| s.load_library())),
+        ));
+    }
+
+    if s.library.artists.is_empty() {
+        return root.child(empty_callout(
+            k,
+            "artists-empty",
+            "No artists.",
+            Some(("Refresh", |s: &mut AppState| s.load_library())),
+        ));
+    }
+
+    let (cols, card_w, col_gap) = card_grid_metrics(content_w, is_compact);
+    let mut grid = el()
+        .key("artists-grid")
+        .w_full()
+        .equal_columns(cols)
+        .gaps(if is_compact { 14.0 } else { 20.0 }, col_gap);
+    for (idx, artist) in s.library.artists.iter().enumerate() {
+        grid = grid.child(browse_card(
+            s,
+            k,
+            artist,
+            format!("lib-artist-{idx}"),
             card_w,
         ));
     }

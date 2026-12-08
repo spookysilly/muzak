@@ -231,6 +231,33 @@ enum DemoData {
         thumbnailUrl: "demo://ram"
     )
 
+    static let tameImpalaArtist = BrowseSummary(
+        provider: .youtubeMusic,
+        browseId: "demo-artist-tame-impala",
+        title: "Tame Impala",
+        subtitle: "Artist · 24.1M monthly",
+        kind: .artist,
+        thumbnailUrl: "demo://currents"
+    )
+
+    static let radioheadArtist = BrowseSummary(
+        provider: .youtubeMusic,
+        browseId: "demo-artist-radiohead",
+        title: "Radiohead",
+        subtitle: "Artist · 31.2M monthly",
+        kind: .artist,
+        thumbnailUrl: "demo://in-rainbows"
+    )
+
+    static let teebsArtist = BrowseSummary(
+        provider: .youtubeMusic,
+        browseId: "demo-artist-teebs",
+        title: "Teebs",
+        subtitle: "Artist · 620K monthly",
+        kind: .artist,
+        thumbnailUrl: "demo://ardour"
+    )
+
     static let ramAlbum = BrowseSummary(
         provider: .youtubeMusic,
         browseId: "demo-album-ram",
@@ -370,6 +397,22 @@ enum DemoData {
         studioRotationPlaylist,
     ]
 
+    static let libraryAlbums: [BrowseSummary] = [
+        ramAlbum,
+        currentsAlbum,
+        discoveryAlbum,
+        inRainbowsAlbum,
+        ardourAlbum,
+        homeworkAlbum,
+    ]
+
+    static let libraryArtists: [BrowseSummary] = [
+        daftPunkArtist,
+        tameImpalaArtist,
+        radioheadArtist,
+        teebsArtist,
+    ]
+
     static let historySections: [HistorySection] = [
         HistorySection(title: "Today", tracks: [instantCrushShort, letItHappen, youveChanged]),
         HistorySection(title: "Yesterday", tracks: [weirdFishes, digitalLove, somethingAboutUs]),
@@ -389,7 +432,7 @@ enum DemoData {
             youveChanged, weirdFishes, reckless,
         ]
         let allAlbums = [ramAlbum, discoveryAlbum, homeworkAlbum, currentsAlbum, ardourAlbum, inRainbowsAlbum]
-        let allArtists = [daftPunkArtist]
+        let allArtists = [daftPunkArtist, tameImpalaArtist, radioheadArtist, teebsArtist]
         let allPlaylists = playlists
 
         let matchedLiked = likedSongs.filter {
@@ -455,6 +498,48 @@ enum DemoData {
                 tracks: [getLucky, oneMoreTime, giorgioByMoroder, veridisQuo],
                 albums: [ramAlbum, discoveryAlbum, homeworkAlbum],
                 moreTracksBrowseId: "demo-artist-daft-punk-more"
+            )
+            return CollectionResponse(detail: detail, likedSongs: artistLiked)
+
+        case "demo-artist-tame-impala":
+            let artistLiked = likedSongs.filter { $0.artist == "Tame Impala" }
+            let detail = CollectionDetail(
+                provider: .youtubeMusic,
+                browseId: browseId,
+                title: "Tame Impala",
+                subtitle: "24.1M monthly · 14 releases",
+                kind: .artist,
+                thumbnailUrl: "demo://currents",
+                tracks: [letItHappen, nangs],
+                albums: [currentsAlbum]
+            )
+            return CollectionResponse(detail: detail, likedSongs: artistLiked)
+
+        case "demo-artist-radiohead":
+            let artistLiked = likedSongs.filter { $0.artist == "Radiohead" }
+            let detail = CollectionDetail(
+                provider: .youtubeMusic,
+                browseId: browseId,
+                title: "Radiohead",
+                subtitle: "31.2M monthly · 18 releases",
+                kind: .artist,
+                thumbnailUrl: "demo://in-rainbows",
+                tracks: [weirdFishes, reckless],
+                albums: [inRainbowsAlbum]
+            )
+            return CollectionResponse(detail: detail, likedSongs: artistLiked)
+
+        case "demo-artist-teebs":
+            let artistLiked = likedSongs.filter { $0.artist == "Teebs" }
+            let detail = CollectionDetail(
+                provider: .youtubeMusic,
+                browseId: browseId,
+                title: "Teebs",
+                subtitle: "620K monthly · 8 releases",
+                kind: .artist,
+                thumbnailUrl: "demo://ardour",
+                tracks: [youveChanged],
+                albums: [ardourAlbum]
             )
             return CollectionResponse(detail: detail, likedSongs: artistLiked)
 

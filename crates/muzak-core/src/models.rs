@@ -418,6 +418,8 @@ pub struct CollectionDetail {
 pub struct LibraryData {
     pub liked_songs: Vec<Track>,
     pub playlists: Vec<BrowseSummary>,
+    pub albums: Vec<BrowseSummary>,
+    pub artists: Vec<BrowseSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -433,6 +435,8 @@ pub enum NavTab {
     Search,
     LikedSongs,
     Playlists,
+    Albums,
+    Artists,
     History,
     Queue,
     Collection,

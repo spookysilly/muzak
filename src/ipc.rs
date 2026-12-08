@@ -511,6 +511,7 @@ fn dispatch_method(
         "queue_get" => handle_queue_get(handle),
         "queue_modify" => handle_queue_modify(handle, params),
         "get_home" => handle_get_home(handle, params),
+        "get_library" => handle_get_library(handle, params),
         "get_liked_songs" => handle_get_liked_songs(handle, params),
         "get_playlists" => handle_get_playlists(handle, params),
         "create_playlist" => handle_create_playlist(handle, params),
@@ -1029,6 +1030,93 @@ fn handle_get_home(handle: &AppHandle<AppState>, params: &Value) -> Result<Value
         pooled_provider_label(&providers),
         &provider_ids,
         &pooled,
+    ))
+}
+
+fn library_json(
+    provider_label: &str,
+    provider_ids: &[&str],
+    library: &LibraryData,
+    limit: Option<usize>,
+) -> Value {
+    let liked_cap = limit.map_or(library.liked_songs.len(), |l| library.liked_songs.len().min(l));
+    let playlists_cap = limit.map_or(library.playlists.len(), |l| library.playlists.len().min(l));
+    let albums_cap = limit.map_or(library.albums.len(), |l| library.albums.len().min(l));
+    let artists_cap = limit.map_or(library.artists.len(), |l| library.artists.len().min(l));
+
+    json!({
+        "provider": provider_label,
+        "providers": provider_ids,
+        "counts": {
+            "liked_songs": library.liked_songs.len(),
+            "playlists": library.playlists.len(),
+            "albums": library.albums.len(),
+            "artists": library.artists.len(),
+        },
+        "liked_songs": library.liked_songs[..liked_cap]
+            .iter()
+            .map(track_json)
+            .collect::<Vec<_>>(),
+        "playlists": library.playlists[..playlists_cap]
+            .iter()
+            .map(browse_summary_json)
+            .collect::<Vec<_>>(),
+        "albums": library.albums[..albums_cap]
+            .iter()
+            .map(browse_summary_json)
+            .collect::<Vec<_>>(),
+        "artists": library.artists[..artists_cap]
+            .iter()
+            .map(browse_summary_json)
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn handle_get_library(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
+    let limit = optional_usize(params, "limit")?;
+    if limit == Some(0) {
+        return Err("Parameter 'limit' must be >= 1.".to_string());
+    }
+    let refresh = optional_bool(params, "refresh", false)?;
+
+    if let Some(provider) = optional_provider(params)? {
+        let (has_auth, has_loaded_library, cached) = with_state(handle, false, move |s, _| {
+            (
+                s.is_provider_authenticated(provider),
+                s.has_loaded_library_for(provider),
+                s.cached_library_for(provider),
+            )
+        })?;
+        if !has_auth {
+            return Err(not_signed_in_error(provider));
+        }
+
+        let is_empty = cached.liked_songs.is_empty()
+            && cached.playlists.is_empty()
+            && cached.albums.is_empty()
+            && cached.artists.is_empty();
+        let library = if refresh || !has_loaded_library || is_empty {
+            let (epoch, fetched) = fetch_library_for(handle, provider)?;
+            let copy = fetched.clone();
+            with_state(handle, true, move |s, tx| {
+                tx.instant();
+                s.apply_external_library_for(provider, epoch, fetched);
+            })?;
+            copy
+        } else {
+            cached
+        };
+
+        return Ok(library_json(provider.id(), &[provider.id()], &library, limit));
+    }
+
+    let (providers, pooled) = resolve_pooled_library(handle, refresh, LibrarySliceKind::Full)?;
+    let provider_ids = provider_id_list(&providers);
+    Ok(library_json(
+        pooled_provider_label(&providers),
+        &provider_ids,
+        &pooled,
+        limit,
     ))
 }
 
@@ -2632,9 +2720,13 @@ fn fetch_home_for(
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 enum LibrarySliceKind {
     LikedSongs,
     Playlists,
+    Albums,
+    Artists,
+    Full,
 }
 
 fn fetch_library_for(
@@ -2686,6 +2778,14 @@ fn resolve_pooled_library(
             && match kind {
                 LibrarySliceKind::LikedSongs => !lib.liked_songs.is_empty(),
                 LibrarySliceKind::Playlists => !lib.playlists.is_empty(),
+                LibrarySliceKind::Albums => !lib.albums.is_empty(),
+                LibrarySliceKind::Artists => !lib.artists.is_empty(),
+                LibrarySliceKind::Full => {
+                    !lib.liked_songs.is_empty()
+                        || !lib.playlists.is_empty()
+                        || !lib.albums.is_empty()
+                        || !lib.artists.is_empty()
+                }
             }
     };
     let warm_ytm = cached_ytm.filter(|lib| !refresh && is_warm(ytm_loaded, lib));
@@ -3274,6 +3374,8 @@ fn nav_tab_str(tab: NavTab) -> &'static str {
         NavTab::Search => "search",
         NavTab::LikedSongs => "liked_songs",
         NavTab::Playlists => "playlists",
+        NavTab::Albums => "albums",
+        NavTab::Artists => "artists",
         NavTab::History => "history",
         NavTab::Queue => "queue",
         NavTab::Collection => "collection",
@@ -3354,10 +3456,12 @@ fn parse_nav_tab(raw: &str) -> Result<NavTab, String> {
         "search" => Ok(NavTab::Search),
         "liked_songs" => Ok(NavTab::LikedSongs),
         "playlists" => Ok(NavTab::Playlists),
+        "albums" => Ok(NavTab::Albums),
+        "artists" => Ok(NavTab::Artists),
         "history" => Ok(NavTab::History),
         "queue" => Ok(NavTab::Queue),
         _ => Err(format!(
-            "Unknown tab '{raw}'. Expected one of: home, search, liked_songs, playlists, history, queue."
+            "Unknown tab '{raw}'. Expected one of: home, search, liked_songs, playlists, albums, artists, history, queue."
         )),
     }
 }
@@ -4157,5 +4261,84 @@ mod tests {
             parse_set_sync_offset_params(&json!({ "offset_ms": SYNC_OFFSET_MAX_MS })),
             Ok(SYNC_OFFSET_MAX_MS)
         );
+    }
+
+    #[test]
+    fn nav_tab_parsers_and_serializers_support_albums_and_artists() {
+        assert_eq!(parse_nav_tab("albums"), Ok(NavTab::Albums));
+        assert_eq!(parse_nav_tab("Artists"), Ok(NavTab::Artists));
+        assert_eq!(nav_tab_str(NavTab::Albums), "albums");
+        assert_eq!(nav_tab_str(NavTab::Artists), "artists");
+        let err = parse_nav_tab("radio").expect_err("unknown tab should error");
+        assert!(err.contains("albums"));
+        assert!(err.contains("artists"));
+    }
+
+    #[test]
+    fn library_json_preserves_full_counts_and_applies_optional_limit() {
+        let make_track = |id: &str| Track {
+            provider: MusicProvider::YouTubeMusic,
+            video_id: id.to_string(),
+            title: format!("Song {id}"),
+            artist: "Artist".to_string(),
+            artist_browse_id: None,
+            album: None,
+            album_browse_id: None,
+            duration_text: None,
+            duration_secs: None,
+            thumbnail_url: None,
+            playlist_id: None,
+            set_video_id: None,
+            is_liked: true,
+        };
+        let make_browse = |id: &str, kind: BrowseKind| BrowseSummary {
+            provider: MusicProvider::Spotify,
+            browse_id: id.to_string(),
+            title: format!("Item {id}"),
+            subtitle: String::new(),
+            kind,
+            thumbnail_url: None,
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        };
+        let lib = LibraryData {
+            liked_songs: vec![make_track("t1"), make_track("t2"), make_track("t3")],
+            playlists: vec![
+                make_browse("pl1", BrowseKind::Playlist),
+                make_browse("pl2", BrowseKind::Playlist),
+            ],
+            albums: vec![
+                make_browse("alb1", BrowseKind::Album),
+                make_browse("alb2", BrowseKind::Album),
+                make_browse("alb3", BrowseKind::Album),
+            ],
+            artists: vec![
+                make_browse("art1", BrowseKind::Artist),
+                make_browse("art2", BrowseKind::Artist),
+            ],
+        };
+
+        let full = library_json("unified", &["youtube_music", "spotify"], &lib, None);
+        assert_eq!(full["provider"], json!("unified"));
+        assert_eq!(full["providers"], json!(["youtube_music", "spotify"]));
+        assert_eq!(full["counts"]["liked_songs"], json!(3));
+        assert_eq!(full["counts"]["playlists"], json!(2));
+        assert_eq!(full["counts"]["albums"], json!(3));
+        assert_eq!(full["counts"]["artists"], json!(2));
+        assert_eq!(full["liked_songs"].as_array().unwrap().len(), 3);
+        assert_eq!(full["playlists"].as_array().unwrap().len(), 2);
+        assert_eq!(full["albums"].as_array().unwrap().len(), 3);
+        assert_eq!(full["artists"].as_array().unwrap().len(), 2);
+
+        let limited = library_json("unified", &["youtube_music", "spotify"], &lib, Some(1));
+        assert_eq!(limited["counts"]["liked_songs"], json!(3));
+        assert_eq!(limited["counts"]["playlists"], json!(2));
+        assert_eq!(limited["counts"]["albums"], json!(3));
+        assert_eq!(limited["counts"]["artists"], json!(2));
+        assert_eq!(limited["liked_songs"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["playlists"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["albums"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["artists"].as_array().unwrap().len(), 1);
     }
 }

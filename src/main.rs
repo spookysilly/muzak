@@ -1109,9 +1109,11 @@ fn run_innertube_smoke_test() -> ExitCode {
             }
         };
         println!(
-            "OK auth fetch_library: {} liked songs, {} playlists",
+            "OK auth fetch_library: {} liked songs, {} playlists, {} albums, {} artists",
             library.liked_songs.len(),
             library.playlists.len(),
+            library.albums.len(),
+            library.artists.len(),
         );
         for track in library.liked_songs.iter().take(3) {
             println!(
@@ -1131,9 +1133,11 @@ fn run_innertube_smoke_test() -> ExitCode {
         }
         if library.liked_songs.is_empty() || library.playlists.is_empty() {
             eprintln!(
-                "FAIL auth fetch_library returned empty section (liked_songs={}, playlists={})",
+                "FAIL auth fetch_library returned empty section (liked_songs={}, playlists={}, albums={}, artists={})",
                 library.liked_songs.len(),
                 library.playlists.len(),
+                library.albums.len(),
+                library.artists.len(),
             );
             return ExitCode::FAILURE;
         }

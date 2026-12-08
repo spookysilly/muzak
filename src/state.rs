@@ -740,7 +740,10 @@ impl AppState {
         self.library = pool_library_data(ytm_lib, sp_lib);
         self.is_loading_library = (has_ytm && self.ytm_cache.is_loading_library)
             || (has_sp && self.spotify_cache.is_loading_library);
-        let is_empty = self.library.liked_songs.is_empty() && self.library.playlists.is_empty();
+        let is_empty = self.library.liked_songs.is_empty()
+            && self.library.playlists.is_empty()
+            && self.library.albums.is_empty()
+            && self.library.artists.is_empty();
         self.library_error = if is_empty && !self.is_loading_library {
             providers
                 .iter()
@@ -2729,7 +2732,12 @@ impl AppState {
             self.active_tab = tab;
             self.search_liked_songs_expanded = false;
         }
-        if !self.is_demo_scene && matches!(tab, NavTab::LikedSongs | NavTab::Playlists) {
+        if !self.is_demo_scene
+            && matches!(
+                tab,
+                NavTab::LikedSongs | NavTab::Playlists | NavTab::Albums | NavTab::Artists
+            )
+        {
             for provider in self.connected_providers() {
                 if provider == MusicProvider::YouTubeMusic && self.is_resolving_auth {
                     continue;
@@ -6502,6 +6510,14 @@ impl AppState {
             },
         ];
 
+        let ytm_albums: Vec<BrowseSummary> = listen_again
+            .iter()
+            .filter_map(|item| match item {
+                ShelfItem::Browse(b) if b.kind == BrowseKind::Album => Some(b.clone()),
+                _ => None,
+            })
+            .collect();
+
         self.ytm_cache.home_shelves = vec![
             HomeShelf {
                 title: "Quick picks".to_string(),
@@ -6531,6 +6547,8 @@ impl AppState {
                 .cloned()
                 .collect(),
             playlists: playlist_summaries,
+            albums: ytm_albums,
+            artists: demo_ytm_artists(),
         };
         self.ytm_cache.has_loaded_library = true;
 
@@ -6568,6 +6586,13 @@ impl AppState {
         let sp_tracks = demo_spotify_tracks();
         let sp_playlists = demo_spotify_playlists();
         let sp_artists = demo_spotify_artists();
+        let sp_artist_summaries: Vec<BrowseSummary> = sp_artists
+            .iter()
+            .filter_map(|item| match item {
+                ShelfItem::Browse(b) if b.kind == BrowseKind::Artist => Some(b.clone()),
+                _ => None,
+            })
+            .collect();
 
         self.spotify_cache.home_shelves = vec![
             HomeShelf {
@@ -6593,6 +6618,8 @@ impl AppState {
         self.spotify_cache.library = LibraryData {
             liked_songs: sp_tracks.iter().filter(|t| t.is_liked).cloned().collect(),
             playlists: sp_playlists,
+            albums: demo_spotify_albums(),
+            artists: sp_artist_summaries,
         };
         self.spotify_cache.has_loaded_library = true;
 
@@ -6686,6 +6713,13 @@ impl AppState {
         let recently_played = demo_spotify_tracks();
         let spotify_playlists = demo_spotify_playlists();
         let top_artists = demo_spotify_artists();
+        let spotify_artist_summaries: Vec<BrowseSummary> = top_artists
+            .iter()
+            .filter_map(|item| match item {
+                ShelfItem::Browse(b) if b.kind == BrowseKind::Artist => Some(b.clone()),
+                _ => None,
+            })
+            .collect();
 
         self.spotify_cache.library = LibraryData {
             liked_songs: recently_played
@@ -6694,6 +6728,8 @@ impl AppState {
                 .cloned()
                 .collect(),
             playlists: spotify_playlists.clone(),
+            albums: demo_spotify_albums(),
+            artists: spotify_artist_summaries,
         };
         self.spotify_cache.has_loaded_library = true;
 
@@ -7944,6 +7980,8 @@ pub fn pool_library_data(ytm: &LibraryData, spotify: &LibraryData) -> LibraryDat
     LibraryData {
         liked_songs: interleave_tracks(&ytm.liked_songs, &spotify.liked_songs),
         playlists: interleave_browses(&ytm.playlists, &spotify.playlists),
+        albums: interleave_browses(&ytm.albums, &spotify.albums),
+        artists: interleave_browses(&ytm.artists, &spotify.artists),
     }
 }
 
@@ -8371,12 +8409,12 @@ fn collect_collection_artwork(detail: &CollectionDetail) -> Vec<String> {
     if let Some(ref url) = detail.thumbnail_url {
         urls.push(url.clone());
     }
-    for track in &detail.tracks {
+    for track in detail.tracks.iter().take(60) {
         if let Some(ref url) = track.thumbnail_url {
             urls.push(url.clone());
         }
     }
-    for album in &detail.albums {
+    for album in detail.albums.iter().take(40) {
         if let Some(ref url) = album.thumbnail_url {
             urls.push(url.clone());
         }
@@ -8386,12 +8424,22 @@ fn collect_collection_artwork(detail: &CollectionDetail) -> Vec<String> {
 
 fn collect_library_artwork(library: &LibraryData) -> Vec<String> {
     let mut urls = Vec::new();
-    for track in &library.liked_songs {
+    for track in library.liked_songs.iter().take(60) {
         if let Some(ref url) = track.thumbnail_url {
             urls.push(url.clone());
         }
     }
-    for item in &library.playlists {
+    for item in library.playlists.iter().take(40) {
+        if let Some(ref url) = item.thumbnail_url {
+            urls.push(url.clone());
+        }
+    }
+    for item in library.albums.iter().take(40) {
+        if let Some(ref url) = item.thumbnail_url {
+            urls.push(url.clone());
+        }
+    }
+    for item in library.artists.iter().take(40) {
         if let Some(ref url) = item.thumbnail_url {
             urls.push(url.clone());
         }
@@ -8868,6 +8916,148 @@ fn demo_spotify_artists() -> Vec<ShelfItem> {
             artist_browse_id: None,
             artist_name: None,
         }),
+    ]
+}
+
+fn demo_ytm_artists() -> Vec<BrowseSummary> {
+    vec![
+        BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC_demo_daft_punk".to_string(),
+            title: "Daft Punk".to_string(),
+            subtitle: "Artist · Electronic".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: Some("demo://cover-1".to_string()),
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        },
+        BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC_demo_tame_impala".to_string(),
+            title: "Tame Impala".to_string(),
+            subtitle: "Artist · Psychedelic Pop".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: Some("demo://cover-2".to_string()),
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        },
+        BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC_demo_nujabes".to_string(),
+            title: "Nujabes".to_string(),
+            subtitle: "Artist · Jazz Hop".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: Some("demo://cover-3".to_string()),
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        },
+        BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC_demo_khruangbin".to_string(),
+            title: "Khruangbin".to_string(),
+            subtitle: "Artist · Psychedelic Funk".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: Some("demo://cover-4".to_string()),
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        },
+        BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC_demo_radiohead".to_string(),
+            title: "Radiohead".to_string(),
+            subtitle: "Artist · Alternative Rock".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: Some("demo://cover-5".to_string()),
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        },
+        BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC_demo_bonobo".to_string(),
+            title: "Bonobo".to_string(),
+            subtitle: "Artist · Downtempo".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: Some("demo://cover-7".to_string()),
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        },
+    ]
+}
+
+fn demo_spotify_albums() -> Vec<BrowseSummary> {
+    vec![
+        BrowseSummary {
+            provider: MusicProvider::Spotify,
+            browse_id: "spotify:album:demo_hurry_up_were_dreaming".to_string(),
+            title: "Hurry Up, We're Dreaming".to_string(),
+            subtitle: "Album · M83".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: Some("demo://sp-cover-1".to_string()),
+            playlist_id: None,
+            artist_browse_id: Some("spotify:artist:63MQldklfxkjYDoUE4Tppz".to_string()),
+            artist_name: Some("M83".to_string()),
+        },
+        BrowseSummary {
+            provider: MusicProvider::Spotify,
+            browse_id: "spotify:album:demo_awaken_my_love".to_string(),
+            title: "\"Awaken, My Love!\"".to_string(),
+            subtitle: "Album · Childish Gambino".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: Some("demo://sp-cover-2".to_string()),
+            playlist_id: None,
+            artist_browse_id: Some("spotify:artist:73sIBHcqh3Z3NyqHKZ7FOL".to_string()),
+            artist_name: Some("Childish Gambino".to_string()),
+        },
+        BrowseSummary {
+            provider: MusicProvider::Spotify,
+            browse_id: "spotify:album:demo_blonde".to_string(),
+            title: "Blonde".to_string(),
+            subtitle: "Album · Frank Ocean".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: Some("demo://sp-cover-3".to_string()),
+            playlist_id: None,
+            artist_browse_id: Some("spotify:artist:2h93pZq0e7k5yf4dywlkpM".to_string()),
+            artist_name: Some("Frank Ocean".to_string()),
+        },
+        BrowseSummary {
+            provider: MusicProvider::Spotify,
+            browse_id: "spotify:album:demo_the_slow_rush".to_string(),
+            title: "The Slow Rush".to_string(),
+            subtitle: "Album · Tame Impala".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: Some("demo://sp-cover-4".to_string()),
+            playlist_id: None,
+            artist_browse_id: Some("spotify:artist:5INjqkS1o8h1imAzPqGZBb".to_string()),
+            artist_name: Some("Tame Impala".to_string()),
+        },
+        BrowseSummary {
+            provider: MusicProvider::Spotify,
+            browse_id: "spotify:album:demo_bubba".to_string(),
+            title: "BUBBA".to_string(),
+            subtitle: "Album · KAYTRANADA".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: Some("demo://sp-cover-15".to_string()),
+            playlist_id: None,
+            artist_browse_id: Some("spotify:artist:6qgnBH6iDM91ipVXv28OMu".to_string()),
+            artist_name: Some("KAYTRANADA".to_string()),
+        },
+        BrowseSummary {
+            provider: MusicProvider::Spotify,
+            browse_id: "spotify:album:demo_actual_life_3".to_string(),
+            title: "Actual Life 3".to_string(),
+            subtitle: "Album · Fred again..".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: Some("demo://sp-cover-14".to_string()),
+            playlist_id: None,
+            artist_browse_id: Some("spotify:artist:4oLeXFyACqeem2VImYeBFe".to_string()),
+            artist_name: Some("Fred again..".to_string()),
+        },
     ]
 }
 
@@ -9938,6 +10128,41 @@ mod tests {
                 artist_browse_id: None,
                 artist_name: None,
             }],
+            albums: vec![
+                BrowseSummary {
+                    provider: MusicProvider::YouTubeMusic,
+                    browse_id: "MPREb_yt_1".to_string(),
+                    title: "YT Album 1".to_string(),
+                    subtitle: "Album · Artist".to_string(),
+                    kind: BrowseKind::Album,
+                    thumbnail_url: None,
+                    playlist_id: None,
+                    artist_browse_id: None,
+                    artist_name: None,
+                },
+                BrowseSummary {
+                    provider: MusicProvider::YouTubeMusic,
+                    browse_id: "MPREb_yt_1".to_string(),
+                    title: "YT Album 1 Dup".to_string(),
+                    subtitle: "Album · Artist".to_string(),
+                    kind: BrowseKind::Album,
+                    thumbnail_url: None,
+                    playlist_id: None,
+                    artist_browse_id: None,
+                    artist_name: None,
+                },
+            ],
+            artists: vec![BrowseSummary {
+                provider: MusicProvider::YouTubeMusic,
+                browse_id: "UC_yt_1".to_string(),
+                title: "YT Artist 1".to_string(),
+                subtitle: "Artist".to_string(),
+                kind: BrowseKind::Artist,
+                thumbnail_url: None,
+                playlist_id: None,
+                artist_browse_id: None,
+                artist_name: None,
+            }],
         };
         let spotify = LibraryData {
             liked_songs: vec![
@@ -9968,6 +10193,41 @@ mod tests {
                     artist_name: None,
                 },
             ],
+            albums: vec![BrowseSummary {
+                provider: MusicProvider::Spotify,
+                browse_id: "spotify:album:sp_alb_1".to_string(),
+                title: "SP Album 1".to_string(),
+                subtitle: "Album · Artist".to_string(),
+                kind: BrowseKind::Album,
+                thumbnail_url: None,
+                playlist_id: None,
+                artist_browse_id: None,
+                artist_name: None,
+            }],
+            artists: vec![
+                BrowseSummary {
+                    provider: MusicProvider::Spotify,
+                    browse_id: "spotify:artist:sp_art_1".to_string(),
+                    title: "SP Artist 1".to_string(),
+                    subtitle: "Artist".to_string(),
+                    kind: BrowseKind::Artist,
+                    thumbnail_url: None,
+                    playlist_id: None,
+                    artist_browse_id: None,
+                    artist_name: None,
+                },
+                BrowseSummary {
+                    provider: MusicProvider::Spotify,
+                    browse_id: "spotify:artist:sp_art_1".to_string(),
+                    title: "SP Artist 1 Dup".to_string(),
+                    subtitle: "Artist".to_string(),
+                    kind: BrowseKind::Artist,
+                    thumbnail_url: None,
+                    playlist_id: None,
+                    artist_browse_id: None,
+                    artist_name: None,
+                },
+            ],
         };
 
         let pooled = pool_library_data(&ytm, &spotify);
@@ -9984,6 +10244,104 @@ mod tests {
             .map(|p| p.browse_id.as_str())
             .collect();
         assert_eq!(pl_ids, vec!["yt-pl-1", "sp-pl-1"]);
+
+        let album_ids: Vec<&str> = pooled.albums.iter().map(|a| a.browse_id.as_str()).collect();
+        assert_eq!(album_ids, vec!["MPREb_yt_1", "spotify:album:sp_alb_1"]);
+
+        let artist_ids: Vec<&str> = pooled.artists.iter().map(|a| a.browse_id.as_str()).collect();
+        assert_eq!(artist_ids, vec!["UC_yt_1", "spotify:artist:sp_art_1"]);
+    }
+
+    #[test]
+    fn albums_and_artists_tabs_auto_load_library_and_preserve_back_stack() {
+        let mut state = test_state();
+        state.is_demo_scene = false;
+        state.auth = Some(AuthCredentials {
+            cookie: "SAPISID=test".to_string(),
+            account_label: Some("User".to_string()),
+            auth_user: None,
+        });
+
+        state.select_tab(NavTab::Albums);
+        assert_eq!(state.active_tab, NavTab::Albums);
+        assert!(state.is_loading_library_for(MusicProvider::YouTubeMusic));
+
+        let album = BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "MPREb_test_album".to_string(),
+            title: "Test Album".to_string(),
+            subtitle: "Album · Test Artist".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: None,
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: Some("Test Artist".to_string()),
+        };
+        state.open_browse_summary(&album);
+        assert_eq!(state.active_tab, NavTab::Collection);
+        state.navigate_back();
+        assert_eq!(state.active_tab, NavTab::Albums);
+
+        state.ytm_cache.is_loading_library = false;
+        state.ytm_cache.has_loaded_library = false;
+        state.select_tab(NavTab::Artists);
+        assert_eq!(state.active_tab, NavTab::Artists);
+        assert!(state.is_loading_library_for(MusicProvider::YouTubeMusic));
+
+        let artist = BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC_test_artist".to_string(),
+            title: "Test Artist".to_string(),
+            subtitle: "Artist".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: None,
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        };
+        state.open_browse_summary(&artist);
+        assert_eq!(state.active_tab, NavTab::Collection);
+        state.navigate_back();
+        assert_eq!(state.active_tab, NavTab::Artists);
+    }
+
+    #[test]
+    fn collect_library_artwork_includes_albums_and_artists_with_caps() {
+        let make_browse = |kind: BrowseKind, prefix: &str, count: usize| -> Vec<BrowseSummary> {
+            (0..count)
+                .map(|i| BrowseSummary {
+                    provider: MusicProvider::YouTubeMusic,
+                    browse_id: format!("{prefix}-{i}"),
+                    title: format!("Item {i}"),
+                    subtitle: String::new(),
+                    kind,
+                    thumbnail_url: Some(format!("https://img.example/{prefix}-{i}.jpg")),
+                    playlist_id: None,
+                    artist_browse_id: None,
+                    artist_name: None,
+                })
+                .collect()
+        };
+        let liked_songs: Vec<Track> = (0..100)
+            .map(|i| {
+                let mut t = make_track_for(MusicProvider::YouTubeMusic, &format!("v-{i}"), "Song");
+                t.thumbnail_url = Some(format!("https://img.example/liked-{i}.jpg"));
+                t
+            })
+            .collect();
+        let lib = LibraryData {
+            liked_songs,
+            playlists: make_browse(BrowseKind::Playlist, "pl", 55),
+            albums: make_browse(BrowseKind::Album, "alb", 55),
+            artists: make_browse(BrowseKind::Artist, "art", 55),
+        };
+        let urls = collect_library_artwork(&lib);
+        assert_eq!(urls.len(), 60 + 40 + 40 + 40);
+        assert!(urls.iter().any(|u| u == "https://img.example/alb-0.jpg"));
+        assert!(urls.iter().any(|u| u == "https://img.example/art-0.jpg"));
+        assert!(!urls.iter().any(|u| u == "https://img.example/liked-60.jpg"));
+        assert!(!urls.iter().any(|u| u == "https://img.example/alb-40.jpg"));
+        assert!(!urls.iter().any(|u| u == "https://img.example/art-40.jpg"));
     }
 
     #[test]

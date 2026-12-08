@@ -885,6 +885,8 @@ impl IosRuntime {
         Ok(GetLibraryResult {
             liked_songs: library.liked_songs,
             playlists: library.playlists,
+            albums: library.albums,
+            artists: library.artists,
         })
     }
 
@@ -1551,6 +1553,8 @@ struct SearchResponse {
 struct GetLibraryResult {
     liked_songs: Vec<Track>,
     playlists: Vec<BrowseSummary>,
+    albums: Vec<BrowseSummary>,
+    artists: Vec<BrowseSummary>,
 }
 
 #[derive(Serialize)]
@@ -2467,5 +2471,67 @@ mod tests {
 
         rt.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_library_result_serializes_liked_songs_playlists_albums_and_artists() {
+        let track = sample_track(
+            MusicProvider::YouTubeMusic,
+            "vid_lib_1",
+            "Liked Song",
+            "Artist One",
+        );
+        let playlist = BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "VLPL123".to_string(),
+            title: "My Playlist".to_string(),
+            subtitle: "Playlist · 12 tracks".to_string(),
+            kind: BrowseKind::Playlist,
+            thumbnail_url: Some("https://img.example/pl.jpg".to_string()),
+            playlist_id: Some("PL123".to_string()),
+            artist_browse_id: None,
+            artist_name: None,
+        };
+        let album = BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "MPREb_123".to_string(),
+            title: "Saved Album".to_string(),
+            subtitle: "Album · Artist One".to_string(),
+            kind: BrowseKind::Album,
+            thumbnail_url: Some("https://img.example/alb.jpg".to_string()),
+            playlist_id: None,
+            artist_browse_id: Some("UC123".to_string()),
+            artist_name: Some("Artist One".to_string()),
+        };
+        let artist = BrowseSummary {
+            provider: MusicProvider::YouTubeMusic,
+            browse_id: "UC123".to_string(),
+            title: "Artist One".to_string(),
+            subtitle: "Artist".to_string(),
+            kind: BrowseKind::Artist,
+            thumbnail_url: Some("https://img.example/art.jpg".to_string()),
+            playlist_id: None,
+            artist_browse_id: None,
+            artist_name: None,
+        };
+
+        let result = GetLibraryResult {
+            liked_songs: vec![track],
+            playlists: vec![playlist],
+            albums: vec![album],
+            artists: vec![artist],
+        };
+
+        let val = to_json(result).expect("serialize GetLibraryResult");
+        assert_eq!(val["liked_songs"].as_array().unwrap().len(), 1);
+        assert_eq!(val["liked_songs"][0]["video_id"], "vid_lib_1");
+        assert_eq!(val["playlists"].as_array().unwrap().len(), 1);
+        assert_eq!(val["playlists"][0]["browse_id"], "VLPL123");
+        assert_eq!(val["albums"].as_array().unwrap().len(), 1);
+        assert_eq!(val["albums"][0]["browse_id"], "MPREb_123");
+        assert_eq!(val["albums"][0]["kind"], "Album");
+        assert_eq!(val["artists"].as_array().unwrap().len(), 1);
+        assert_eq!(val["artists"][0]["browse_id"], "UC123");
+        assert_eq!(val["artists"][0]["kind"], "Artist");
     }
 }

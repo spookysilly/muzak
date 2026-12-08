@@ -5,6 +5,8 @@ import UIKit
 enum LibraryViewportSection: Hashable, Sendable {
     case likedSongs
     case playlists
+    case albums
+    case artists
     case history
 }
 
@@ -106,6 +108,8 @@ final class AppState: ObservableObject {
     // Library
     @Published var likedSongs: [Track] = []
     @Published var playlists: [BrowseSummary] = []
+    @Published var libraryAlbums: [BrowseSummary] = []
+    @Published var libraryArtists: [BrowseSummary] = []
     @Published var historySections: [HistorySection] = []
     @Published var isLoadingLibrary: Bool = false
     @Published private(set) var likeOverrides: [String: Bool] = [:]
@@ -280,11 +284,15 @@ final class AppState: ObservableObject {
             likedSongs = cachedLibrary.likedSongs
             likedTrackKeys = Set(cachedLibrary.likedSongs.map(\.trackKey))
             playlists = cachedLibrary.playlists
+            libraryAlbums = cachedLibrary.albums
+            libraryArtists = cachedLibrary.artists
         } else {
             likeOverrides.removeAll()
             likedSongs = []
             likedTrackKeys = []
             playlists = []
+            libraryAlbums = []
+            libraryArtists = []
         }
 
         if let cachedHistory = MuzakDiskCache.shared.loadHistory(provider: provider) {
@@ -315,6 +323,8 @@ final class AppState: ObservableObject {
         likedSongs = DemoData.likedSongs
         likedTrackKeys = Set(DemoData.likedSongs.map(\.trackKey))
         playlists = DemoData.playlists
+        libraryAlbums = DemoData.libraryAlbums
+        libraryArtists = DemoData.libraryArtists
         historySections = DemoData.historySections
 
         queue = [
@@ -593,8 +603,18 @@ final class AppState: ObservableObject {
             likedSongs = libRes.likedSongs
             likedTrackKeys = Set(libRes.likedSongs.map(\.trackKey))
             playlists = libRes.playlists
+            libraryAlbums = libRes.albums
+            libraryArtists = libRes.artists
             isLoadingLibrary = false
-            MuzakDiskCache.shared.saveLibrary(libRes, provider: requestedProvider)
+            MuzakDiskCache.shared.saveLibrary(
+                LibraryResponse(
+                    likedSongs: likedSongs,
+                    playlists: playlists,
+                    albums: libraryAlbums,
+                    artists: libraryArtists
+                ),
+                provider: requestedProvider
+            )
             if currentActiveScope == .library {
                 scheduleActiveViewportPrewarm(immediate: true)
             }
@@ -1398,7 +1418,7 @@ final class AppState: ObservableObject {
                 return likedSongs
             case .history:
                 return historySections.flatMap(\.tracks)
-            case .playlists:
+            case .playlists, .albums, .artists:
                 return []
             }
         case .collection(_):
@@ -1614,7 +1634,12 @@ final class AppState: ObservableObject {
                 applyLikeLocally(track: track, liked: res.liked)
                 if track.provider == activeProvider {
                     MuzakDiskCache.shared.saveLibrary(
-                        LibraryResponse(likedSongs: likedSongs, playlists: playlists),
+                        LibraryResponse(
+                            likedSongs: likedSongs,
+                            playlists: playlists,
+                            albums: libraryAlbums,
+                            artists: libraryArtists
+                        ),
                         provider: activeProvider
                     )
                 }
@@ -1721,7 +1746,12 @@ final class AppState: ObservableObject {
         playlists.insert(response.playlist, at: 0)
         if provider == activeProvider {
             MuzakDiskCache.shared.saveLibrary(
-                LibraryResponse(likedSongs: likedSongs, playlists: playlists),
+                LibraryResponse(
+                    likedSongs: likedSongs,
+                    playlists: playlists,
+                    albums: libraryAlbums,
+                    artists: libraryArtists
+                ),
                 provider: activeProvider
             )
         }
@@ -1896,6 +1926,8 @@ final class AppState: ObservableObject {
                 likedSongs = []
                 likedTrackKeys = []
                 playlists = []
+                libraryAlbums = []
+                libraryArtists = []
                 historySections = []
             }
             showToast("Signed out of YouTube Music")
@@ -1953,6 +1985,8 @@ final class AppState: ObservableObject {
                 likedSongs = []
                 likedTrackKeys = []
                 playlists = []
+                libraryAlbums = []
+                libraryArtists = []
                 historySections = []
             }
             showToast("Signed out of Spotify")

@@ -63,6 +63,10 @@ pub fn sidebar(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
         (!active_library.liked_songs.is_empty()).then(|| active_library.liked_songs.len().to_string());
     let playlists_count =
         (!active_library.playlists.is_empty()).then(|| active_library.playlists.len().to_string());
+    let albums_count =
+        (!active_library.albums.is_empty()).then(|| active_library.albums.len().to_string());
+    let artists_count =
+        (!active_library.artists.is_empty()).then(|| active_library.artists.len().to_string());
     let history_count = {
         let count = s.history_track_count();
         (count > 0).then(|| count.to_string())
@@ -135,6 +139,26 @@ pub fn sidebar(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
         playlists_count,
         new_playlist_btn,
     );
+    let albums_row = nav_row(
+        k,
+        "nav-albums",
+        "Albums",
+        &icons::ALBUM,
+        NavTab::Albums,
+        s.active_tab == NavTab::Albums,
+        albums_count,
+        None,
+    );
+    let artists_row = nav_row(
+        k,
+        "nav-artists",
+        "Artists",
+        &icons::ARTIST,
+        NavTab::Artists,
+        s.active_tab == NavTab::Artists,
+        artists_count,
+        None,
+    );
     let history_row = nav_row(
         k,
         "nav-history",
@@ -150,6 +174,8 @@ pub fn sidebar(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
         .key("sidebar-library")
         .row(liked_row)
         .row(playlists_row)
+        .row(albums_row)
+        .row(artists_row)
         .row(history_row);
 
     let has_connected = s.has_any_connected_provider();
