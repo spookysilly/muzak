@@ -62,6 +62,7 @@ pub(crate) fn cover_art(
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_muted);
 
+    // ArtworkManager::pixels queues uncached HTTP URLs at high priority on miss.
     if let Some(px) = url.and_then(|u| s.artwork.pixels(u)) {
         base.pixels_fit(px, SurfaceFit::Fill)
     } else {

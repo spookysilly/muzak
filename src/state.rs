@@ -1609,7 +1609,7 @@ impl AppState {
                     match result {
                         Ok(results) => {
                             let urls = collect_search_artwork(&results);
-                            self.artwork.request_urls(urls);
+                            self.artwork.request_urls_high(urls);
                             if provider == MusicProvider::YouTubeMusic {
                                 let prewarm_ids = collect_search_track_ids(&results);
                                 self.prewarm_visible_tracks(prewarm_ids);
@@ -1647,7 +1647,7 @@ impl AppState {
                                 self.is_loading_artist_more_tracks = false;
                                 self.collection_error = None;
                                 let urls = collect_collection_artwork(&detail);
-                                self.artwork.request_urls(urls);
+                                self.artwork.request_urls_high(urls);
                                 if detail.provider == MusicProvider::YouTubeMusic {
                                     self.prewarm_visible_tracks(
                                         detail.tracks.iter().map(|t| t.video_id.clone()),
@@ -1714,7 +1714,7 @@ impl AppState {
                             }
                             if let Some((urls, video_ids, detail_snapshot)) = active_added {
                                 self.is_loading_artist_more_tracks = false;
-                                self.artwork.request_urls(urls);
+                                self.artwork.request_urls_high(urls);
                                 self.prewarm_visible_tracks(video_ids);
                                 self.store_cached_collection(&detail_snapshot);
                             } else if let Some((_, cached)) = self
@@ -1901,7 +1901,7 @@ impl AppState {
                     match result {
                         Ok(track) => {
                             if let Some(ref url) = track.thumbnail_url {
-                                self.artwork.request_url(url);
+                                self.artwork.request_url_high(url);
                             }
                             if let Some(ref mut offer) = self.clipboard_offer {
                                 offer.track = Some(track);
@@ -1932,11 +1932,11 @@ impl AppState {
                     match result {
                         Ok(playlist) => {
                             if let Some(ref url) = playlist.thumbnail_url {
-                                self.artwork.request_url(url);
+                                self.artwork.request_url_high(url);
                             } else if let Some(url) =
                                 playlist.tracks.first().and_then(|t| t.thumbnail_url.as_ref())
                             {
-                                self.artwork.request_url(url);
+                                self.artwork.request_url_high(url);
                             }
                             if let Some(ref mut offer) = self.clipboard_offer {
                                 offer.playlist = Some(playlist);
@@ -2858,7 +2858,7 @@ impl AppState {
             self.artist_liked_songs_expanded = false;
             self.store_cached_collection(&playlist);
             let urls = collect_collection_artwork(&playlist);
-            self.artwork.request_urls(urls);
+            self.artwork.request_urls_high(urls);
             if playlist.provider == MusicProvider::YouTubeMusic {
                 self.prewarm_visible_tracks(playlist.tracks.iter().map(|t| t.video_id.clone()));
             }
@@ -2914,6 +2914,7 @@ impl AppState {
             }
             self.active_tab = tab;
             self.search_liked_songs_expanded = false;
+            self.artwork.begin_visible_batch();
         }
         if !self.is_demo_scene
             && matches!(
@@ -3873,7 +3874,7 @@ impl AppState {
 
         if let Some(cached) = self.get_cached_collection(provider, &norm_id, effective_kind) {
             let urls = collect_collection_artwork(&cached);
-            self.artwork.request_urls(urls);
+            self.artwork.request_urls_high(urls);
             self.collection = Some(cached);
             self.is_loading_collection = false;
             return;
@@ -3981,7 +3982,7 @@ impl AppState {
             && !hint.title.trim().is_empty()
         {
             if let Some(ref url) = hint.thumbnail_url {
-                self.artwork.request_url(url);
+                self.artwork.request_url_high(url);
             }
             self.collection = Some(CollectionDetail {
                 provider,
@@ -4212,7 +4213,7 @@ impl AppState {
                 if has_loaded {
                     if let Some(ref detail) = restored {
                         let urls = collect_collection_artwork(detail);
-                        self.artwork.request_urls(urls);
+                        self.artwork.request_urls_high(urls);
                     }
                     self.collection = restored;
                     self.is_loading_collection = false;
@@ -4303,7 +4304,7 @@ impl AppState {
     ) {
         self.record_track_switch_or_replay(track.provider, &track.video_id, "track_switch", false);
         if let Some(ref url) = track.thumbnail_url {
-            self.artwork.request_url(url);
+            self.artwork.request_url_high(url);
         }
         let seed_provider = track.provider;
         let seed_video_id = track.video_id.clone();
@@ -4399,8 +4400,13 @@ impl AppState {
     }
 
     pub fn play_next_with_source(&mut self, track: Track, source: QueueSource) -> bool {
+        let will_play_now = self.queue.is_empty() || self.queue_index.is_none();
         if let Some(ref url) = track.thumbnail_url {
-            self.artwork.request_url(url);
+            if will_play_now {
+                self.artwork.request_url_high(url);
+            } else {
+                self.artwork.request_url(url);
+            }
         }
         if self.queue.is_empty() {
             self.play_track_with_options_and_source(track, true, source);
@@ -4430,7 +4436,11 @@ impl AppState {
         if tracks.is_empty() {
             return 0;
         }
-        let urls: Vec<String> = tracks
+        if play_now && let Some(ref url) = tracks[0].thumbnail_url {
+            self.artwork.request_url_high(url);
+        }
+        let rest_start = usize::from(play_now);
+        let urls: Vec<String> = tracks[rest_start..]
             .iter()
             .filter_map(|t| t.thumbnail_url.clone())
             .collect();
@@ -4539,14 +4549,19 @@ impl AppState {
         if tracks.is_empty() {
             return;
         }
+        let idx = start_index.min(tracks.len() - 1);
+        if let Some(ref url) = tracks[idx].thumbnail_url {
+            self.artwork.request_url_high(url);
+        }
         let urls: Vec<String> = tracks
             .iter()
-            .filter_map(|t| t.thumbnail_url.clone())
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .filter_map(|(_, t)| t.thumbnail_url.clone())
             .collect();
         if !urls.is_empty() {
             self.artwork.request_urls(urls);
         }
-        let idx = start_index.min(tracks.len() - 1);
         if play_now {
             let next_provider = tracks[idx].provider;
             let next_video_id = tracks[idx].video_id.clone();
@@ -6171,7 +6186,7 @@ impl AppState {
             cache.is_searching = false;
         }
         let urls = collect_search_artwork(&results);
-        self.artwork.request_urls(urls);
+        self.artwork.request_urls_high(urls);
         if provider == MusicProvider::YouTubeMusic {
             let prewarm_ids = collect_search_track_ids(&results);
             self.prewarm_visible_tracks(prewarm_ids);
@@ -6211,7 +6226,7 @@ impl AppState {
         }
         if let Some(results) = ytm {
             let urls = collect_search_artwork(&results);
-            self.artwork.request_urls(urls);
+            self.artwork.request_urls_high(urls);
             let prewarm_ids = collect_search_track_ids(&results);
             self.prewarm_visible_tracks(prewarm_ids);
             self.ytm_cache.search_seq = seq;
@@ -6219,7 +6234,7 @@ impl AppState {
         }
         if let Some(results) = spotify {
             let urls = collect_search_artwork(&results);
-            self.artwork.request_urls(urls);
+            self.artwork.request_urls_high(urls);
             self.spotify_cache.search_seq = seq;
             self.spotify_cache.search_results = Some(results);
         }
@@ -6361,7 +6376,7 @@ impl AppState {
         self.artist_liked_songs_expanded = false;
         self.store_cached_collection(&detail);
         let urls = collect_collection_artwork(&detail);
-        self.artwork.request_urls(urls);
+        self.artwork.request_urls_high(urls);
         if play && !detail.tracks.is_empty() {
             self.play_tracks_from_with_source(detail.tracks.clone(), start_index, QueueSource::Mcp);
         } else if !play && detail.provider == MusicProvider::YouTubeMusic {
@@ -8036,6 +8051,9 @@ impl AppState {
             return;
         }
 
+        if let Some(ref url) = track.thumbnail_url {
+            self.artwork.request_url_high(url);
+        }
         self.record_play_to_history(track.clone());
         self.playback.status = PlaybackStatus::Buffering;
         self.audio
@@ -10110,6 +10128,7 @@ mod tests {
 
     fn test_state() -> AppState {
         let mut state = AppState::new_with_theme_overrides(None, None);
+        state.artwork.settle_brand_icon_for_test();
         state.is_demo_scene = true;
         state.active_provider = MusicProvider::YouTubeMusic;
         state.audio_quality = AudioQuality::Best;

@@ -1,16 +1,29 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const WORKER_COUNT: usize = 4;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DISK_WORKER_COUNT: usize = 2;
+const HTTP_WORKER_COUNT: usize = 10;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const POOL_MAX_IDLE_PER_HOST: usize = 12;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const COVER_TARGET_PT: f32 = 320.0;
+const COVER_TARGET_SCALE: f32 = 2.0;
+const MAX_IN_MEMORY_IMAGES: usize = 600;
+const MAX_FAILURE_ENTRIES: usize = 1024;
 const PROCEDURAL_SIZE: u32 = 256;
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SIDEBAR_ICON_PROD: &[u8] = include_bytes!("../assets/SidebarIcon.png");
 const SIDEBAR_ICON_DEV: &[u8] = include_bytes!("../assets/SidebarIconDev.png");
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn brand_icon_bytes(is_dev: bool) -> &'static [u8] {
     if is_dev {
@@ -20,9 +33,164 @@ fn brand_icon_bytes(is_dev: bool) -> &'static [u8] {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchPriority {
+    Normal,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    Transient,
+    NotFound,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FailureState {
+    attempts: u32,
+    retry_after: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BackoffPolicy {
+    transient: [Duration; 4],
+    not_found: Duration,
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        Self {
+            transient: [
+                Duration::from_secs(3),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ],
+            not_found: Duration::from_secs(300),
+        }
+    }
+}
+
+impl BackoffPolicy {
+    fn delay_for(self, kind: FailureKind, attempts: u32) -> Duration {
+        match kind {
+            FailureKind::NotFound => self.not_found,
+            FailureKind::Transient => {
+                let idx = (attempts.saturating_sub(1) as usize).min(self.transient.len() - 1);
+                self.transient[idx]
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueuedUrl {
+    url: String,
+    batch_id: u64,
+    order: u64,
+}
+
+impl QueuedUrl {
+    fn rank(&self) -> (u64, Reverse<u64>) {
+        (self.batch_id, Reverse(self.order))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InFlightEntry {
+    priority: FetchPriority,
+    batch_id: u64,
+    order: u64,
+}
+
+struct QueueInner {
+    disk_high: Vec<QueuedUrl>,
+    disk_normal: Vec<QueuedUrl>,
+    http_high: Vec<QueuedUrl>,
+    http_normal: Vec<QueuedUrl>,
+    in_flight: HashMap<String, InFlightEntry>,
+    failures: HashMap<String, FailureState>,
+    current_high_batch: u64,
+    current_high_order: u64,
+    next_batch_id: u64,
+    closed: bool,
+}
+
+impl QueueInner {
+    fn new() -> Self {
+        Self {
+            disk_high: Vec::new(),
+            disk_normal: Vec::new(),
+            http_high: Vec::new(),
+            http_normal: Vec::new(),
+            in_flight: HashMap::new(),
+            failures: HashMap::new(),
+            current_high_batch: 1,
+            current_high_order: 0,
+            next_batch_id: 2,
+            closed: false,
+        }
+    }
+
+    fn alloc_batch_id(&mut self) -> u64 {
+        let id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.saturating_add(1);
+        id
+    }
+
+    fn begin_high_batch(&mut self) -> u64 {
+        let batch_id = self.alloc_batch_id();
+        self.current_high_batch = batch_id;
+        self.current_high_order = 0;
+        batch_id
+    }
+
+    fn next_high_order(&mut self) -> u64 {
+        let order = self.current_high_order;
+        self.current_high_order = self.current_high_order.saturating_add(1);
+        order
+    }
+}
+
+struct FetchQueue {
+    inner: Mutex<QueueInner>,
+    disk_cv: Condvar,
+    http_cv: Condvar,
+}
+
+impl FetchQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(QueueInner::new()),
+            disk_cv: Condvar::new(),
+            http_cv: Condvar::new(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+}
+
+type FetchFn = Arc<dyn Fn(&str) -> Result<Vec<u8>, FailureKind> + Send + Sync>;
+
+struct ArtworkConfig {
+    cache_dir: Option<PathBuf>,
+    disk_workers: usize,
+    http_workers: usize,
+    max_in_memory_images: usize,
+    backoff: BackoffPolicy,
+    fetcher: FetchFn,
+}
+
 struct FetchResult {
     url: String,
-    bytes: Option<Vec<u8>>,
+    outcome: Result<Vec<u8>, FailureKind>,
+}
+
+struct ImageEntry {
+    image: rune::Image,
+    last_access: AtomicU64,
 }
 
 struct WakerSlot {
@@ -33,13 +201,16 @@ struct WakerSlot {
 pub struct ArtworkManager {
     cache: rune::ImageCache,
     brand_icon: rune::Image,
+    brand_icon_settled: bool,
     cache_dir: Option<PathBuf>,
     waker_slot: Arc<Mutex<WakerSlot>>,
-    images: HashMap<String, rune::Image>,
+    images: HashMap<String, ImageEntry>,
+    decoding: HashSet<String>,
     procedural: HashMap<String, rune::Pixels>,
-    in_flight: HashSet<String>,
-    failed: HashSet<String>,
-    job_tx: mpsc::Sender<String>,
+    access_counter: AtomicU64,
+    max_in_memory_images: usize,
+    backoff: BackoffPolicy,
+    queue: Arc<FetchQueue>,
     result_rx: mpsc::Receiver<FetchResult>,
 }
 
@@ -49,8 +220,40 @@ impl Default for ArtworkManager {
     }
 }
 
+impl Drop for ArtworkManager {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed = true;
+        }
+        self.queue.disk_cv.notify_all();
+        self.queue.http_cv.notify_all();
+    }
+}
+
 impl ArtworkManager {
     pub fn new() -> Self {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .user_agent(USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+
+        let fetcher: FetchFn = Arc::new(move |url| fetch_http(url, &client));
+
+        Self::with_config(ArtworkConfig {
+            cache_dir: disk_cache_dir(),
+            disk_workers: DISK_WORKER_COUNT,
+            http_workers: HTTP_WORKER_COUNT,
+            max_in_memory_images: MAX_IN_MEMORY_IMAGES,
+            backoff: BackoffPolicy::default(),
+            fetcher,
+        })
+    }
+
+    fn with_config(config: ArtworkConfig) -> Self {
         let waker_slot = Arc::new(Mutex::new(WakerSlot {
             waker: None,
             missed: false,
@@ -76,45 +279,55 @@ impl ArtworkManager {
 
         let cache = rune::ImageCache::new(Arc::clone(&forward_waker));
         let brand_icon = cache.load(brand_icon_bytes(crate::app_env::is_dev_mode()).to_vec());
-        let (job_tx, job_rx) = mpsc::channel::<String>();
-        let (result_tx, result_rx) = mpsc::channel::<FetchResult>();
-        let shared_rx = Arc::new(Mutex::new(job_rx));
+        let brand_icon_settled = brand_icon.is_ready();
 
-        let cache_dir = disk_cache_dir();
-        if let Some(ref dir) = cache_dir {
+        let queue = Arc::new(FetchQueue::new());
+        let (result_tx, result_rx) = mpsc::channel::<FetchResult>();
+
+        if let Some(ref dir) = config.cache_dir {
             let _ = fs::create_dir_all(dir);
         }
 
-        let client = reqwest::blocking::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
-
-        for idx in 0..WORKER_COUNT {
-            let rx = Arc::clone(&shared_rx);
+        for idx in 0..config.disk_workers {
+            let worker_queue = Arc::clone(&queue);
             let tx = result_tx.clone();
-            let worker_client = client.clone();
-            let worker_dir = cache_dir.clone();
+            let worker_dir = config.cache_dir.clone();
             let worker_waker = Arc::clone(&forward_waker);
 
             let _ = thread::Builder::new()
-                .name(format!("artwork-worker-{idx}"))
+                .name(format!("artwork-disk-{idx}"))
                 .spawn(move || {
-                    worker_loop(rx, tx, worker_client, worker_dir, worker_waker);
+                    disk_worker_loop(worker_queue, tx, worker_dir, worker_waker);
+                });
+        }
+
+        for idx in 0..config.http_workers {
+            let worker_queue = Arc::clone(&queue);
+            let tx = result_tx.clone();
+            let worker_dir = config.cache_dir.clone();
+            let worker_fetcher = Arc::clone(&config.fetcher);
+            let worker_waker = Arc::clone(&forward_waker);
+
+            let _ = thread::Builder::new()
+                .name(format!("artwork-http-{idx}"))
+                .spawn(move || {
+                    http_worker_loop(worker_queue, tx, worker_dir, worker_fetcher, worker_waker);
                 });
         }
 
         Self {
             cache,
             brand_icon,
-            cache_dir,
+            brand_icon_settled,
+            cache_dir: config.cache_dir,
             waker_slot,
             images: HashMap::new(),
+            decoding: HashSet::new(),
             procedural: HashMap::new(),
-            in_flight: HashSet::new(),
-            failed: HashSet::new(),
-            job_tx,
+            access_counter: AtomicU64::new(0),
+            max_in_memory_images: config.max_in_memory_images,
+            backoff: config.backoff,
+            queue,
             result_rx,
         }
     }
@@ -130,66 +343,197 @@ impl ArtworkManager {
         }
     }
 
-    /// Queue a batch of thumbnail URLs to fetch in background (no-op if cached, failed, or in-flight).
     pub fn request_urls<I, S>(&mut self, urls: I)
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        for url in urls {
-            self.request_url(url.as_ref());
-        }
+        self.enqueue_batch(urls, FetchPriority::Normal);
     }
 
-    /// Queue a single URL to fetch in background.
+    pub fn request_urls_high<I, S>(&mut self, urls: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.enqueue_batch(urls, FetchPriority::High);
+    }
+
     pub fn request_url(&mut self, url: &str) {
-        if url.is_empty()
+        self.enqueue_one(url, FetchPriority::Normal);
+    }
+
+    pub fn request_url_high(&mut self, url: &str) {
+        self.enqueue_one(url, FetchPriority::High);
+    }
+
+    pub fn begin_visible_batch(&mut self) {
+        let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.begin_high_batch();
+    }
+
+    pub fn request_visible(&self, url: &str) {
+        if !is_fetchable_url(url)
             || self.procedural.contains_key(url)
             || self.images.contains_key(url)
-            || self.in_flight.contains(url)
-            || self.failed.contains(url)
         {
             return;
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return;
-        }
 
-        let owned = url.to_string();
-        if self.job_tx.send(owned.clone()).is_ok() {
-            self.in_flight.insert(owned);
+        let (notify_disk, notify_http) = {
+            let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let batch_id = inner.current_high_batch;
+            if let Some(existing) = inner.in_flight.get(url)
+                && existing.priority == FetchPriority::High
+                && existing.batch_id >= batch_id
+            {
+                return;
+            }
+            let now = Instant::now();
+            if !inner.in_flight.contains_key(url)
+                && inner
+                    .failures
+                    .get(url)
+                    .is_some_and(|failure| now < failure.retry_after)
+            {
+                return;
+            }
+            let order = inner.next_high_order();
+            enqueue_locked(&mut inner, url, FetchPriority::High, batch_id, order, now)
+        };
+
+        if notify_disk {
+            self.queue.disk_cv.notify_one();
+        }
+        if notify_http {
+            self.queue.http_cv.notify_one();
         }
     }
 
-    /// Drain newly fetched image bytes from background workers into Rune's ImageCache.
-    /// Returns true if any new image was inserted.
     pub fn poll(&mut self) -> bool {
-        let mut inserted = false;
+        let mut changed = false;
+
+        if !self.brand_icon_settled && self.brand_icon.is_ready() {
+            self.brand_icon_settled = true;
+            changed = true;
+        }
+
+        let mut drained = Vec::new();
         while let Ok(result) = self.result_rx.try_recv() {
-            self.in_flight.remove(&result.url);
-            match result.bytes {
-                Some(bytes) if !bytes.is_empty() => {
-                    let image = self.cache.load(bytes);
-                    self.images.insert(result.url, image);
-                    inserted = true;
+            drained.push(result);
+        }
+
+        if !drained.is_empty() {
+            let now = Instant::now();
+            let mut ready_payloads = Vec::new();
+            {
+                let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for result in drained {
+                    inner.in_flight.remove(&result.url);
+                    match result.outcome {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            ready_payloads.push((result.url, bytes));
+                        }
+                        Ok(_) => {
+                            record_failure(
+                                &mut inner,
+                                self.backoff,
+                                result.url,
+                                FailureKind::Transient,
+                                now,
+                            );
+                        }
+                        Err(kind) => {
+                            record_failure(&mut inner, self.backoff, result.url, kind, now);
+                        }
+                    }
                 }
-                _ => {
-                    self.failed.insert(result.url);
+            }
+
+            for (url, bytes) in ready_payloads {
+                let image = self
+                    .cache
+                    .load_scaled(bytes, COVER_TARGET_PT, COVER_TARGET_SCALE);
+                let seq = self.next_access_seq();
+                self.images.insert(
+                    url.clone(),
+                    ImageEntry {
+                        image,
+                        last_access: AtomicU64::new(seq),
+                    },
+                );
+                self.decoding.insert(url);
+            }
+        }
+
+        if !self.decoding.is_empty() {
+            let settled: Vec<(String, Option<bool>)> = self
+                .decoding
+                .iter()
+                .filter_map(|url| match self.images.get(url) {
+                    None => Some((url.clone(), None)),
+                    Some(entry) if entry.image.is_ready() => {
+                        Some((url.clone(), Some(entry.image.size().is_some())))
+                    }
+                    Some(_) => None,
+                })
+                .collect();
+
+            let mut succeeded_urls = Vec::new();
+            let mut decode_failures = Vec::new();
+            for (url, outcome) in settled {
+                self.decoding.remove(&url);
+                match outcome {
+                    None => {}
+                    Some(true) => {
+                        changed = true;
+                        succeeded_urls.push(url);
+                    }
+                    Some(false) => {
+                        self.images.remove(&url);
+                        if let Some(ref dir) = self.cache_dir {
+                            let _ = fs::remove_file(cache_file_path(dir, &url));
+                        }
+                        decode_failures.push(url);
+                    }
+                }
+            }
+
+            if !succeeded_urls.is_empty() || !decode_failures.is_empty() {
+                let now = Instant::now();
+                let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for url in succeeded_urls {
+                    inner.failures.remove(&url);
+                }
+                for url in decode_failures {
+                    record_failure(
+                        &mut inner,
+                        self.backoff,
+                        url,
+                        FailureKind::Transient,
+                        now,
+                    );
                 }
             }
         }
-        inserted
+
+        self.evict_lru_if_needed();
+
+        changed
     }
 
-    /// Immutable lookup for view rendering. Returns Some(&Pixels) once the image is ready or registered.
     pub fn pixels(&self, url: &str) -> Option<&rune::Pixels> {
         if let Some(pixels) = self.procedural.get(url) {
             return Some(pixels);
         }
-        self.images
-            .get(url)
-            .filter(|img| img.size().is_some())
-            .map(|img| img.pixels())
+        if let Some(entry) = self.images.get(url) {
+            entry
+                .last_access
+                .store(self.next_access_seq(), Ordering::Relaxed);
+            return entry.image.size().is_some().then(|| entry.image.pixels());
+        }
+        self.request_visible(url);
+        None
     }
 
     pub fn brand_icon_pixels(&self) -> Option<&rune::Pixels> {
@@ -199,84 +543,446 @@ impl ArtworkManager {
             .then(|| self.brand_icon.pixels())
     }
 
-    /// Return the on-disk cached artwork path for `url` if already downloaded and valid.
     pub fn cached_file_path(&self, url: &str) -> Option<PathBuf> {
-        if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        if !is_fetchable_url(url) {
             return None;
         }
-        let path = self
-            .cache_dir
-            .as_ref()?
-            .join(format!("{:016x}.bin", fnv1a_64(url.as_bytes())));
+        let path = cache_file_path(self.cache_dir.as_ref()?, url);
         fs::metadata(&path)
-            .is_ok_and(|m| m.is_file() && m.len() >= 16)
+            .is_ok_and(|m| m.is_file() && m.len() >= 16 && m.len() <= MAX_IMAGE_BYTES as u64)
             .then_some(path)
     }
 
-    /// Synchronously generate and insert a high-craft procedural 256x256 album cover RGBA buffer
-    /// under `key` (used for deterministic offline/headless showcase scenes and placeholders).
     pub fn insert_procedural_cover(&mut self, key: &str, seed: usize) {
         let rgba = render_procedural_cover(PROCEDURAL_SIZE, seed);
         let pixels = rune::Pixels::new();
         pixels.set(PROCEDURAL_SIZE, PROCEDURAL_SIZE, rgba);
         self.procedural.insert(key.to_string(), pixels);
     }
+
+    fn next_access_seq(&self) -> u64 {
+        self.access_counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn enqueue_one(&self, url: &str, priority: FetchPriority) {
+        if !is_fetchable_url(url)
+            || self.procedural.contains_key(url)
+            || self.images.contains_key(url)
+        {
+            return;
+        }
+
+        let (notify_disk, notify_http) = {
+            let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if inner.closed
+                || (!inner.in_flight.contains_key(url)
+                    && inner
+                        .failures
+                        .get(url)
+                        .is_some_and(|failure| now < failure.retry_after))
+            {
+                return;
+            }
+            let (batch_id, order) = match priority {
+                FetchPriority::High => {
+                    let batch_id = inner.begin_high_batch();
+                    let order = inner.next_high_order();
+                    (batch_id, order)
+                }
+                FetchPriority::Normal => (inner.alloc_batch_id(), 0),
+            };
+            enqueue_locked(&mut inner, url, priority, batch_id, order, now)
+        };
+
+        if notify_disk {
+            self.queue.disk_cv.notify_one();
+        }
+        if notify_http {
+            self.queue.http_cv.notify_one();
+        }
+    }
+
+    fn enqueue_batch<I, S>(&self, urls: I, priority: FetchPriority)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let collected: Vec<S> = urls.into_iter().collect();
+        let mut batch: Vec<&str> = Vec::with_capacity(collected.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(collected.len());
+        for item in &collected {
+            let url = item.as_ref();
+            if !is_fetchable_url(url)
+                || self.procedural.contains_key(url)
+                || self.images.contains_key(url)
+            {
+                continue;
+            }
+            if seen.insert(url) {
+                batch.push(url);
+            }
+        }
+        if batch.is_empty() {
+            if priority == FetchPriority::High && !collected.is_empty() {
+                let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.begin_high_batch();
+            }
+            return;
+        }
+
+        let (disk_added, http_added) = {
+            let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let batch_id = match priority {
+                FetchPriority::High => {
+                    let id = inner.begin_high_batch();
+                    inner.current_high_order = batch.len() as u64;
+                    id
+                }
+                FetchPriority::Normal => inner.alloc_batch_id(),
+            };
+            let now = Instant::now();
+            let mut disk_count = 0usize;
+            let mut http_count = 0usize;
+            for (order, url) in batch.into_iter().enumerate().rev() {
+                let (d, h) = enqueue_locked(&mut inner, url, priority, batch_id, order as u64, now);
+                if d {
+                    disk_count += 1;
+                }
+                if h {
+                    http_count += 1;
+                }
+            }
+            (disk_count, http_count)
+        };
+
+        match disk_added {
+            0 => {}
+            1 => self.queue.disk_cv.notify_one(),
+            _ => self.queue.disk_cv.notify_all(),
+        }
+        match http_added {
+            0 => {}
+            1 => self.queue.http_cv.notify_one(),
+            _ => self.queue.http_cv.notify_all(),
+        }
+    }
+
+    fn evict_lru_if_needed(&mut self) {
+        while self.images.len() > self.max_in_memory_images {
+            let candidate = self
+                .images
+                .iter()
+                .filter(|(url, _)| !self.decoding.contains(*url))
+                .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+                .or_else(|| {
+                    self.images
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+                })
+                .map(|(url, _)| url.clone());
+
+            let Some(evict_url) = candidate else {
+                break;
+            };
+            self.images.remove(&evict_url);
+            self.decoding.remove(&evict_url);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn settle_brand_icon_for_test(&mut self) {
+        let _ = self.brand_icon.wait();
+        self.brand_icon_settled = true;
+    }
+
+    #[cfg(test)]
+    fn with_test_config(
+        cache_dir: Option<PathBuf>,
+        disk_workers: usize,
+        http_workers: usize,
+        max_in_memory_images: usize,
+        backoff: BackoffPolicy,
+        fetcher: FetchFn,
+    ) -> Self {
+        Self::with_config(ArtworkConfig {
+            cache_dir,
+            disk_workers,
+            http_workers,
+            max_in_memory_images,
+            backoff,
+            fetcher,
+        })
+    }
 }
 
-fn worker_loop(
-    rx: Arc<Mutex<mpsc::Receiver<String>>>,
+fn is_fetchable_url(url: &str) -> bool {
+    !url.is_empty() && (url.starts_with("http://") || url.starts_with("https://"))
+}
+
+fn push_prioritized(queue: &mut Vec<QueuedUrl>, item: QueuedUrl) {
+    let rank = item.rank();
+    let idx = queue.partition_point(|existing| existing.rank() <= rank);
+    queue.insert(idx, item);
+}
+
+fn enqueue_locked(
+    inner: &mut QueueInner,
+    url: &str,
+    priority: FetchPriority,
+    batch_id: u64,
+    order: u64,
+    now: Instant,
+) -> (bool, bool) {
+    if inner.closed {
+        return (false, false);
+    }
+
+    if let Some(existing) = inner.in_flight.get_mut(url) {
+        if priority == FetchPriority::High {
+            if existing.priority == FetchPriority::Normal {
+                existing.priority = FetchPriority::High;
+                existing.batch_id = batch_id;
+                existing.order = order;
+                if let Some(pos) = inner.disk_normal.iter().position(|item| item.url == url) {
+                    let mut moved = inner.disk_normal.remove(pos);
+                    moved.batch_id = batch_id;
+                    moved.order = order;
+                    push_prioritized(&mut inner.disk_high, moved);
+                    return (true, false);
+                }
+                if let Some(pos) = inner.http_normal.iter().position(|item| item.url == url) {
+                    let mut moved = inner.http_normal.remove(pos);
+                    moved.batch_id = batch_id;
+                    moved.order = order;
+                    push_prioritized(&mut inner.http_high, moved);
+                    return (false, true);
+                }
+            } else if (batch_id, Reverse(order)) > (existing.batch_id, Reverse(existing.order)) {
+                existing.batch_id = batch_id;
+                existing.order = order;
+                if let Some(pos) = inner.disk_high.iter().position(|item| item.url == url) {
+                    let mut moved = inner.disk_high.remove(pos);
+                    moved.batch_id = batch_id;
+                    moved.order = order;
+                    push_prioritized(&mut inner.disk_high, moved);
+                } else if let Some(pos) = inner.http_high.iter().position(|item| item.url == url) {
+                    let mut moved = inner.http_high.remove(pos);
+                    moved.batch_id = batch_id;
+                    moved.order = order;
+                    push_prioritized(&mut inner.http_high, moved);
+                }
+            }
+        }
+        return (false, false);
+    }
+
+    if let Some(failure) = inner.failures.get(url)
+        && now < failure.retry_after
+    {
+        return (false, false);
+    }
+
+    let owned = url.to_string();
+    inner.in_flight.insert(
+        owned.clone(),
+        InFlightEntry {
+            priority,
+            batch_id,
+            order,
+        },
+    );
+    let item = QueuedUrl {
+        url: owned,
+        batch_id,
+        order,
+    };
+    match priority {
+        FetchPriority::High => push_prioritized(&mut inner.disk_high, item),
+        FetchPriority::Normal => push_prioritized(&mut inner.disk_normal, item),
+    }
+    (true, false)
+}
+
+fn record_failure(
+    inner: &mut QueueInner,
+    policy: BackoffPolicy,
+    url: String,
+    kind: FailureKind,
+    now: Instant,
+) {
+    let is_new = !inner.failures.contains_key(&url);
+    if is_new && inner.failures.len() >= MAX_FAILURE_ENTRIES {
+        inner.failures.retain(|_, state| now < state.retry_after);
+        if inner.failures.len() >= MAX_FAILURE_ENTRIES
+            && let Some(evict_url) = inner
+                .failures
+                .iter()
+                .min_by_key(|(_, state)| state.retry_after)
+                .map(|(k, _)| k.clone())
+        {
+            inner.failures.remove(&evict_url);
+        }
+    }
+    let attempts = inner
+        .failures
+        .get(&url)
+        .map_or(1, |prev| prev.attempts.saturating_add(1));
+    let delay = policy.delay_for(kind, attempts);
+    inner.failures.insert(
+        url,
+        FailureState {
+            attempts,
+            retry_after: now + delay,
+        },
+    );
+}
+
+fn disk_worker_loop(
+    queue: Arc<FetchQueue>,
     tx: mpsc::Sender<FetchResult>,
-    client: reqwest::blocking::Client,
     cache_dir: Option<PathBuf>,
     waker: rune::Waker,
 ) {
     loop {
-        let url = {
-            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.recv() {
-                Ok(url) => url,
-                Err(_) => break,
+        let queued = {
+            let mut inner = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if inner.closed {
+                    return;
+                }
+                if let Some(item) = inner.disk_high.pop().or_else(|| inner.disk_normal.pop()) {
+                    break item;
+                }
+                inner = queue.disk_cv.wait(inner).unwrap_or_else(|e| e.into_inner());
             }
         };
 
-        let bytes = load_or_fetch(&url, &client, cache_dir.as_deref());
-        let send_res = tx.send(FetchResult { url, bytes });
-        if send_res.is_err() {
-            break;
+        if let Some(bytes) = read_cached_image(&queued.url, cache_dir.as_deref()) {
+            if tx
+                .send(FetchResult {
+                    url: queued.url,
+                    outcome: Ok(bytes),
+                })
+                .is_err()
+            {
+                return;
+            }
+            waker();
+        } else {
+            let queued_http = {
+                let mut inner = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.closed {
+                    return;
+                }
+                let meta = inner
+                    .in_flight
+                    .get(&queued.url)
+                    .copied()
+                    .unwrap_or(InFlightEntry {
+                        priority: FetchPriority::Normal,
+                        batch_id: queued.batch_id,
+                        order: queued.order,
+                    });
+                let next_item = QueuedUrl {
+                    url: queued.url,
+                    batch_id: meta.batch_id,
+                    order: meta.order,
+                };
+                match meta.priority {
+                    FetchPriority::High => push_prioritized(&mut inner.http_high, next_item),
+                    FetchPriority::Normal => push_prioritized(&mut inner.http_normal, next_item),
+                }
+                true
+            };
+            if queued_http {
+                queue.http_cv.notify_one();
+            }
+        }
+    }
+}
+
+fn http_worker_loop(
+    queue: Arc<FetchQueue>,
+    tx: mpsc::Sender<FetchResult>,
+    cache_dir: Option<PathBuf>,
+    fetcher: FetchFn,
+    waker: rune::Waker,
+) {
+    loop {
+        let url = {
+            let mut inner = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if inner.closed {
+                    return;
+                }
+                if let Some(item) = inner.http_high.pop().or_else(|| inner.http_normal.pop()) {
+                    break item.url;
+                }
+                inner = queue.http_cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let outcome = match fetcher(&url) {
+            Ok(bytes) if (16..=MAX_IMAGE_BYTES).contains(&bytes.len()) => {
+                if let Some(ref dir) = cache_dir
+                    && !queue.is_closed()
+                {
+                    let path = cache_file_path(dir, &url);
+                    write_cache_atomic(&path, &bytes);
+                }
+                Ok(bytes)
+            }
+            Ok(_) => Err(FailureKind::Transient),
+            Err(kind) => Err(kind),
+        };
+
+        if tx.send(FetchResult { url, outcome }).is_err() {
+            return;
         }
         waker();
     }
 }
 
-fn load_or_fetch(
-    url: &str,
-    client: &reqwest::blocking::Client,
-    cache_dir: Option<&Path>,
-) -> Option<Vec<u8>> {
-    let cache_path = cache_dir.map(|dir| dir.join(format!("{:016x}.bin", fnv1a_64(url.as_bytes()))));
-
-    if let Some(ref path) = cache_path
-        && let Ok(bytes) = fs::read(path)
-        && bytes.len() >= 16
-        && bytes.len() <= MAX_IMAGE_BYTES
+fn fetch_http(url: &str, client: &reqwest::blocking::Client) -> Result<Vec<u8>, FailureKind> {
+    let response = client.get(url).send().map_err(|_| FailureKind::Transient)?;
+    let status = response.status();
+    if !status.is_success() {
+        if matches!(status.as_u16(), 404 | 410) {
+            return Err(FailureKind::NotFound);
+        }
+        return Err(FailureKind::Transient);
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_IMAGE_BYTES as u64)
     {
-        return Some(bytes);
+        return Err(FailureKind::Transient);
     }
+    let initial_cap = response
+        .content_length()
+        .map_or(0, |len| (len as usize).min(MAX_IMAGE_BYTES));
+    let mut bytes = Vec::with_capacity(initial_cap);
+    response
+        .take((MAX_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| FailureKind::Transient)?;
+    if !(16..=MAX_IMAGE_BYTES).contains(&bytes.len()) {
+        return Err(FailureKind::Transient);
+    }
+    Ok(bytes)
+}
 
-    let response = client.get(url).send().ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let bytes = response.bytes().ok()?.to_vec();
-    if bytes.len() < 16 || bytes.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
+fn cache_file_path(cache_dir: &Path, url: &str) -> PathBuf {
+    cache_dir.join(format!("{:016x}.bin", fnv1a_64(url.as_bytes())))
+}
 
-    if let Some(ref path) = cache_path {
-        write_cache_atomic(path, &bytes);
-    }
-
-    Some(bytes)
+fn read_cached_image(url: &str, cache_dir: Option<&Path>) -> Option<Vec<u8>> {
+    let path = cache_file_path(cache_dir?, url);
+    let bytes = fs::read(&path).ok()?;
+    (16..=MAX_IMAGE_BYTES)
+        .contains(&bytes.len())
+        .then_some(bytes)
 }
 
 fn write_cache_atomic(path: &Path, bytes: &[u8]) {
@@ -284,8 +990,13 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) {
         return;
     };
     let _ = fs::create_dir_all(parent);
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, path).is_err() {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
         let _ = fs::remove_file(&tmp);
     }
 }
@@ -680,7 +1391,185 @@ fn to_u8(v: f32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::brand_icon_bytes;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        ArtworkManager, BackoffPolicy, FailureKind, FailureState, FetchFn, MAX_FAILURE_ENTRIES,
+        QueueInner, brand_icon_bytes, cache_file_path, record_failure, write_cache_atomic,
+    };
+
+    static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "muzak-artwork-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct WakeSignal {
+        count: Mutex<usize>,
+        cv: Condvar,
+    }
+
+    impl WakeSignal {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                count: Mutex::new(0),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn waker(self: &Arc<Self>) -> rune::Waker {
+            let signal = Arc::clone(self);
+            Arc::new(move || {
+                let mut count = signal.count.lock().unwrap_or_else(|e| e.into_inner());
+                *count = count.saturating_add(1);
+                signal.cv.notify_all();
+            })
+        }
+
+        fn snapshot(&self) -> usize {
+            *self.count.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn wait_since(&self, seen: usize, timeout: Duration) -> usize {
+            let guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard > seen {
+                return *guard;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout_while(guard, timeout, |c| *c == seen)
+                .unwrap_or_else(|e| e.into_inner());
+            *guard
+        }
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in bytes {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(chunk_type);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
+    }
+
+    fn make_test_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+
+        let raw_scanline = [0u8, r, g, b, 255u8];
+        let len = raw_scanline.len() as u16;
+        let mut zlib = Vec::with_capacity(2 + 5 + raw_scanline.len() + 4);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        zlib.push(0x01); // final stored block
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanline);
+        zlib.extend_from_slice(&adler32(&raw_scanline).to_be_bytes());
+        push_png_chunk(&mut out, b"IDAT", &zlib);
+
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn poll_until<F>(manager: &mut ArtworkManager, signal: &WakeSignal, timeout: Duration, mut cond: F) -> bool
+    where
+        F: FnMut(&ArtworkManager, bool) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let seen = signal.snapshot();
+            let changed = manager.poll();
+            if cond(manager, changed) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            signal.wait_since(seen, remaining.min(Duration::from_millis(25)));
+        }
+    }
+
+    struct ReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+
+    impl ReleaseGuard {
+        fn new(gate: &Arc<(Mutex<bool>, Condvar)>) -> Self {
+            Self(Arc::clone(gate))
+        }
+
+        fn release(&self) {
+            let mut released = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !*released {
+                *released = true;
+                self.0.1.notify_all();
+            }
+        }
+    }
+
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
 
     #[test]
     fn brand_icon_payloads_are_distinct_valid_pngs() {
@@ -694,5 +1583,796 @@ mod tests {
         assert!(prod.starts_with(PNG_MAGIC));
         assert!(dev.starts_with(PNG_MAGIC));
         assert_ne!(prod, dev);
+    }
+
+    #[test]
+    fn async_decode_completion_triggers_poll_and_exposes_pixels() {
+        let png = make_test_png(12, 34, 56);
+        let fetcher: FetchFn = Arc::new(move |_| Ok(png.clone()));
+        let signal = WakeSignal::new();
+
+        let mut manager = ArtworkManager::with_test_config(
+            None,
+            1,
+            1,
+            16,
+            BackoffPolicy::default(),
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        let url = "https://example.test/async-decode.png";
+        manager.request_url(url);
+
+        let mut saw_poll_true = false;
+        let ready = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, changed| {
+            if changed {
+                saw_poll_true = true;
+            }
+            saw_poll_true && m.images.get(url).is_some_and(|e| e.image.size().is_some())
+        });
+
+        assert!(ready, "cover did not finish async decoding");
+        assert!(saw_poll_true, "poll() must return true when Rune finishes decoding");
+        assert!(manager.pixels(url).is_some());
+        assert!(!manager.poll(), "subsequent poll() should be false once settled");
+    }
+
+    #[test]
+    fn corrupt_bytes_fail_decode_delete_disk_cache_and_retry_after_backoff() {
+        let dir = TempDir::new("corrupt-retry");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let valid_png = make_test_png(90, 140, 210);
+        let fetcher: FetchFn = {
+            let attempts = Arc::clone(&attempts);
+            Arc::new(move |_| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    Ok(b"not-a-valid-png-corrupt-disk-cache-payload".to_vec())
+                } else {
+                    Ok(valid_png.clone())
+                }
+            })
+        };
+
+        let backoff = BackoffPolicy {
+            transient: [
+                Duration::from_millis(120),
+                Duration::from_millis(260),
+                Duration::from_millis(500),
+                Duration::from_millis(1000),
+            ],
+            not_found: Duration::from_millis(150),
+        };
+
+        let signal = WakeSignal::new();
+        let mut manager = ArtworkManager::with_test_config(
+            Some(dir.path.clone()),
+            1,
+            1,
+            16,
+            backoff,
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        let url = "https://example.test/corrupt.png";
+        manager.request_url(url);
+
+        let first_failed = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            let inner = m.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            attempts.load(Ordering::SeqCst) == 1
+                && !m.images.contains_key(url)
+                && !m.decoding.contains(url)
+                && inner.in_flight.is_empty()
+                && inner.failures.get(url).is_some_and(|s| s.attempts == 1)
+        });
+        assert!(first_failed, "first corrupt decode failure was not processed");
+        assert!(
+            manager.cached_file_path(url).is_none(),
+            "corrupt disk-cache .bin file should be deleted"
+        );
+        assert!(manager.pixels(url).is_none());
+        {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                inner.in_flight.is_empty(),
+                "pixels() must not re-enqueue while still in 1st backoff window"
+            );
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Wait past 1st cooldown (120ms) and trigger 2nd corrupt decode failure.
+        thread::sleep(Duration::from_millis(140));
+        assert!(manager.pixels(url).is_none());
+
+        let second_failed = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            let inner = m.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            attempts.load(Ordering::SeqCst) == 2
+                && !m.images.contains_key(url)
+                && !m.decoding.contains(url)
+                && inner.in_flight.is_empty()
+                && inner.failures.get(url).is_some_and(|s| s.attempts == 2)
+        });
+        assert!(
+            second_failed,
+            "second corrupt decode failure should escalate attempts to 2"
+        );
+        assert!(
+            manager.cached_file_path(url).is_none(),
+            "corrupt disk-cache .bin file should be deleted after 2nd failure"
+        );
+
+        // Sleep longer than 1st cooldown (120ms) but inside escalated 2nd cooldown (260ms).
+        thread::sleep(Duration::from_millis(140));
+        assert!(manager.pixels(url).is_none());
+        {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                inner.in_flight.is_empty(),
+                "escalated 2nd backoff window must still block retries after 140ms"
+            );
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Wait past 2nd cooldown (260ms total) and recover with valid PNG.
+        thread::sleep(Duration::from_millis(150));
+        assert!(manager.pixels(url).is_none());
+
+        let mut saw_poll_true = false;
+        let recovered = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, changed| {
+            if changed {
+                saw_poll_true = true;
+            }
+            saw_poll_true && m.images.get(url).is_some_and(|e| e.image.size().is_some())
+        });
+        assert!(recovered, "retry after escalated backoff did not recover");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(manager.pixels(url).is_some());
+        assert!(manager.cached_file_path(url).is_some());
+        assert!(
+            !manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .failures
+                .contains_key(url),
+            "failure entry should clear once Rune decode succeeds"
+        );
+    }
+
+    #[test]
+    fn on_demand_request_visible_filters_dedups_and_prioritizes_high_over_normal() {
+        let gate_url = "https://example.test/gate.png";
+        let gate_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_guard = ReleaseGuard::new(&gate_release);
+        let fetch_order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let fetcher: FetchFn = {
+            let gate_entered = Arc::clone(&gate_entered);
+            let gate_release = Arc::clone(&gate_release);
+            let fetch_order = Arc::clone(&fetch_order);
+            Arc::new(move |url| {
+                fetch_order
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(url.to_string());
+                if url == gate_url {
+                    {
+                        let mut entered = gate_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *entered = true;
+                        gate_entered.1.notify_all();
+                    }
+                    let mut released = gate_release.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*released {
+                        released = gate_release
+                            .1
+                            .wait(released)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                let seed = (url.len() as u8).wrapping_mul(37);
+                Ok(make_test_png(seed, seed.wrapping_add(40), seed.wrapping_add(80)))
+            })
+        };
+
+        let signal = WakeSignal::new();
+        let mut manager = ArtworkManager::with_test_config(
+            None,
+            1,
+            1,
+            32,
+            BackoffPolicy::default(),
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        assert!(manager.pixels("").is_none());
+        assert!(manager.pixels("demo://cover-1").is_none());
+        assert!(manager.pixels("ftp://example.test/cover.png").is_none());
+        manager.request_visible("");
+        manager.request_visible("demo://cover-2");
+        manager.request_visible("file:///tmp/cover.png");
+        assert!(
+            manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .is_empty()
+        );
+
+        manager.request_url_high(gate_url);
+        {
+            let mut entered = gate_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*entered {
+                entered = gate_entered
+                    .1
+                    .wait(entered)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let n1 = "https://example.test/normal-1.png";
+        let n2 = "https://example.test/normal-2.png";
+        let n3 = "https://example.test/normal-3.png";
+        let visible = "https://example.test/visible-new.png";
+
+        manager.request_urls([n1, n2, n3, n1]);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inner.http_normal.len() == 3 && inner.disk_normal.is_empty() {
+                break;
+            }
+            drop(inner);
+            assert!(Instant::now() < deadline, "timed out waiting for disk->http handoff");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Promote normal-3 -> High via &self pixels() lookup, then deduplicate repeated call.
+        assert!(manager.pixels(n3).is_none());
+        assert!(manager.pixels(n3).is_none());
+        // Request a new visible URL at High priority (must follow n3 in top-to-bottom order).
+        assert!(manager.pixels(visible).is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inner.http_high.len() == 2 && inner.disk_high.is_empty() {
+                let high_urls: Vec<&str> = inner.http_high.iter().map(|q| q.url.as_str()).collect();
+                let normal_urls: Vec<&str> =
+                    inner.http_normal.iter().map(|q| q.url.as_str()).collect();
+                assert_eq!(high_urls, vec![visible, n3]);
+                assert_eq!(normal_urls, vec![n2, n1]);
+                break;
+            }
+            drop(inner);
+            assert!(Instant::now() < deadline, "timed out waiting for visible promotion");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        release_guard.release();
+
+        let expected = [gate_url, n3, visible, n1, n2];
+        let all_ready = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            expected
+                .iter()
+                .all(|u| m.images.get(*u).is_some_and(|e| e.image.size().is_some()))
+        });
+        assert!(all_ready, "not all queued covers finished decoding");
+
+        let recorded = fetch_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            recorded,
+            expected.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn visible_requests_append_top_to_bottom_and_new_batches_preempt() {
+        let gate_url = "https://example.test/batch-gate.png";
+        let gate_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_guard = ReleaseGuard::new(&gate_release);
+        let fetch_order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let fetcher: FetchFn = {
+            let gate_entered = Arc::clone(&gate_entered);
+            let gate_release = Arc::clone(&gate_release);
+            let fetch_order = Arc::clone(&fetch_order);
+            Arc::new(move |url| {
+                fetch_order
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(url.to_string());
+                if url == gate_url {
+                    {
+                        let mut entered = gate_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *entered = true;
+                        gate_entered.1.notify_all();
+                    }
+                    let mut released = gate_release.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*released {
+                        released = gate_release
+                            .1
+                            .wait(released)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                Ok(make_test_png(30, 60, 90))
+            })
+        };
+
+        let signal = WakeSignal::new();
+        let mut manager = ArtworkManager::with_test_config(
+            None,
+            1,
+            1,
+            32,
+            BackoffPolicy::default(),
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        manager.request_url_high(gate_url);
+        {
+            let mut entered = gate_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*entered {
+                entered = gate_entered
+                    .1
+                    .wait(entered)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let h0 = "https://example.test/high-0.png";
+        let h1 = "https://example.test/high-1.png";
+        let v0 = "https://example.test/vis-0.png";
+        let v1 = "https://example.test/vis-1.png";
+        let tab2_a = "https://example.test/tab2-a.png";
+        let tab2_b = "https://example.test/tab2-b.png";
+
+        // Collection/screen High batch: h0 then h1.
+        manager.request_urls_high([h0, h1]);
+        // Render-loop pixels() misses append into the SAME High batch: v0 then v1 after h0, h1.
+        assert!(manager.pixels(v0).is_none());
+        assert!(manager.pixels(v1).is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inner.http_high.len() == 4 && inner.disk_high.is_empty() {
+                let high_urls: Vec<&str> = inner.http_high.iter().map(|q| q.url.as_str()).collect();
+                assert_eq!(high_urls, vec![v1, v0, h1, h0]);
+                break;
+            }
+            drop(inner);
+            assert!(Instant::now() < deadline, "timed out waiting for initial high batch");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Tab switch starts a new High batch that preempts the older batch while staying FIFO.
+        manager.begin_visible_batch();
+        assert!(manager.pixels(tab2_a).is_none());
+        assert!(manager.pixels(tab2_b).is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inner.http_high.len() == 6 && inner.disk_high.is_empty() {
+                let high_urls: Vec<&str> = inner.http_high.iter().map(|q| q.url.as_str()).collect();
+                assert_eq!(high_urls, vec![v1, v0, h1, h0, tab2_b, tab2_a]);
+                break;
+            }
+            drop(inner);
+            assert!(Instant::now() < deadline, "timed out waiting for tab2 visible batch");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now Playing request_url_high on an already-queued URL bumps it ahead of everything.
+        manager.request_url_high(h1);
+        {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let high_urls: Vec<&str> = inner.http_high.iter().map(|q| q.url.as_str()).collect();
+            assert_eq!(high_urls, vec![v1, v0, h0, tab2_b, tab2_a, h1]);
+        }
+
+        release_guard.release();
+
+        let expected = [gate_url, h1, tab2_a, tab2_b, h0, v0, v1];
+        let all_ready = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            expected
+                .iter()
+                .all(|u| m.images.get(*u).is_some_and(|e| e.image.size().is_some()))
+        });
+        assert!(all_ready, "not all prioritized covers finished decoding");
+
+        let recorded = fetch_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            recorded,
+            expected.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn record_failure_bounds_map_by_pruning_expired_then_earliest_retry() {
+        let policy = BackoffPolicy::default();
+        let base = Instant::now();
+        let mut inner = QueueInner::new();
+
+        // Fill to MAX_FAILURE_ENTRIES with 2 expired entries and the rest active.
+        for i in 0..MAX_FAILURE_ENTRIES {
+            let retry_after = if i < 2 {
+                base + Duration::from_secs(1)
+            } else {
+                base + Duration::from_secs(100 + i as u64)
+            };
+            inner.failures.insert(
+                format!("https://example.test/fail-{i}.png"),
+                FailureState {
+                    attempts: 1,
+                    retry_after,
+                },
+            );
+        }
+
+        // At base + 2s, the 2 expired entries are pruned before inserting the new URL.
+        let prune_now = base + Duration::from_secs(2);
+        record_failure(
+            &mut inner,
+            policy,
+            "https://example.test/new-after-prune.png".to_string(),
+            FailureKind::Transient,
+            prune_now,
+        );
+        assert_eq!(inner.failures.len(), MAX_FAILURE_ENTRIES - 1);
+        assert!(!inner.failures.contains_key("https://example.test/fail-0.png"));
+        assert!(!inner.failures.contains_key("https://example.test/fail-1.png"));
+        assert!(inner.failures.contains_key("https://example.test/fail-2.png"));
+        assert!(
+            inner
+                .failures
+                .contains_key("https://example.test/new-after-prune.png")
+        );
+
+        // Fill back to MAX_FAILURE_ENTRIES with all active entries; fail-2 has earliest retry_after.
+        inner.failures.insert(
+            "https://example.test/active-fill.png".to_string(),
+            FailureState {
+                attempts: 1,
+                retry_after: base + Duration::from_secs(5000),
+            },
+        );
+        // Make sure new-after-prune isn't the earliest (it was prune_now + 3s = base + 5s).
+        // So new-after-prune IS the earliest active entry here!
+        assert_eq!(inner.failures.len(), MAX_FAILURE_ENTRIES);
+        record_failure(
+            &mut inner,
+            policy,
+            "https://example.test/overflow.png".to_string(),
+            FailureKind::Transient,
+            prune_now,
+        );
+        assert_eq!(inner.failures.len(), MAX_FAILURE_ENTRIES);
+        assert!(
+            !inner
+                .failures
+                .contains_key("https://example.test/new-after-prune.png"),
+            "earliest retry_after entry should be evicted when full"
+        );
+        assert!(inner.failures.contains_key("https://example.test/overflow.png"));
+        assert!(inner.failures.contains_key("https://example.test/fail-2.png"));
+    }
+
+    #[test]
+    fn disk_cache_fast_path_serves_cached_covers_while_http_workers_blocked() {
+        let dir = TempDir::new("disk-fast-path");
+        let cached_url = "https://example.test/already-cached.png";
+        let slow_url = "https://example.test/blocked-http.png";
+
+        let cached_png = make_test_png(220, 120, 40);
+        write_cache_atomic(&cache_file_path(&dir.path, cached_url), &cached_png);
+
+        let http_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let http_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_guard = ReleaseGuard::new(&http_release);
+        let cached_http_hits = Arc::new(AtomicUsize::new(0));
+
+        let fetcher: FetchFn = {
+            let http_entered = Arc::clone(&http_entered);
+            let http_release = Arc::clone(&http_release);
+            let cached_http_hits = Arc::clone(&cached_http_hits);
+            Arc::new(move |url| {
+                if url == cached_url {
+                    cached_http_hits.fetch_add(1, Ordering::SeqCst);
+                }
+                if url == slow_url {
+                    {
+                        let mut entered = http_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *entered = true;
+                        http_entered.1.notify_all();
+                    }
+                    let mut released = http_release.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*released {
+                        released = http_release
+                            .1
+                            .wait(released)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                Ok(make_test_png(15, 25, 35))
+            })
+        };
+
+        let signal = WakeSignal::new();
+        let mut manager = ArtworkManager::with_test_config(
+            Some(dir.path.clone()),
+            1,
+            1,
+            16,
+            BackoffPolicy::default(),
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        manager.request_url(slow_url);
+        {
+            let mut entered = http_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*entered {
+                entered = http_entered
+                    .1
+                    .wait(entered)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        // Single HTTP worker is now completely blocked. Cached cover must still load via disk lane.
+        assert!(manager.pixels(cached_url).is_none());
+        let loaded_from_disk = poll_until(&mut manager, &signal, Duration::from_secs(2), |m, _| {
+            m.images
+                .get(cached_url)
+                .is_some_and(|e| e.image.size().is_some())
+        });
+        assert!(
+            loaded_from_disk,
+            "disk-cached cover should load immediately while HTTP workers are blocked"
+        );
+        assert!(manager.pixels(cached_url).is_some());
+        assert_eq!(cached_http_hits.load(Ordering::SeqCst), 0);
+
+        release_guard.release();
+    }
+
+    #[test]
+    fn transient_and_not_found_failures_backoff_and_retry_successfully() {
+        let transient_url = "https://example.test/flaky.png";
+        let not_found_url = "https://example.test/missing.png";
+        let counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+
+        let fetcher: FetchFn = {
+            let counts = Arc::clone(&counts);
+            Arc::new(move |url| {
+                let n = {
+                    let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = map.entry(url.to_string()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if n == 1 {
+                    if url == not_found_url {
+                        Err(FailureKind::NotFound)
+                    } else {
+                        Err(FailureKind::Transient)
+                    }
+                } else if url == not_found_url {
+                    Ok(make_test_png(64, 128, 192))
+                } else {
+                    Ok(make_test_png(192, 128, 64))
+                }
+            })
+        };
+
+        let backoff = BackoffPolicy {
+            transient: [
+                Duration::from_millis(120),
+                Duration::from_millis(240),
+                Duration::from_millis(480),
+                Duration::from_millis(960),
+            ],
+            not_found: Duration::from_millis(150),
+        };
+
+        let signal = WakeSignal::new();
+        let mut manager = ArtworkManager::with_test_config(
+            None,
+            1,
+            2,
+            16,
+            backoff,
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        manager.request_urls([transient_url, not_found_url]);
+
+        let both_failed = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            let inner = m.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.failures.contains_key(transient_url)
+                && inner.failures.contains_key(not_found_url)
+                && inner.in_flight.is_empty()
+        });
+        assert!(both_failed, "initial failures did not record backoff");
+
+        // Requests during backoff window must be skipped without re-enqueuing.
+        assert!(manager.pixels(transient_url).is_none());
+        assert!(manager.pixels(not_found_url).is_none());
+        {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                inner.in_flight.is_empty(),
+                "pixels() must not enqueue during active backoff window"
+            );
+        }
+        {
+            let map = counts.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.get(transient_url).copied(), Some(1));
+            assert_eq!(map.get(not_found_url).copied(), Some(1));
+        }
+
+        // Wait for both backoff windows to expire and retry via on-demand pixels().
+        thread::sleep(Duration::from_millis(180));
+        assert!(manager.pixels(transient_url).is_none());
+        assert!(manager.pixels(not_found_url).is_none());
+
+        let both_recovered = poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            m.images
+                .get(transient_url)
+                .is_some_and(|e| e.image.size().is_some())
+                && m.images
+                    .get(not_found_url)
+                    .is_some_and(|e| e.image.size().is_some())
+        });
+        assert!(both_recovered, "URLs should retry and succeed after backoff");
+        assert!(manager.pixels(transient_url).is_some());
+        assert!(manager.pixels(not_found_url).is_some());
+        {
+            let inner = manager
+                .queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!inner.failures.contains_key(transient_url));
+            assert!(!inner.failures.contains_key(not_found_url));
+        }
+
+        let map = counts.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(map.get(transient_url).copied(), Some(2));
+        assert_eq!(map.get(not_found_url).copied(), Some(2));
+    }
+
+    #[test]
+    fn bounded_lru_eviction_preserves_disk_cache_and_reloads_from_disk() {
+        let dir = TempDir::new("lru-eviction");
+        let url_a = "https://example.test/lru-a.png";
+        let url_b = "https://example.test/lru-b.png";
+        let url_c = "https://example.test/lru-c.png";
+        let http_counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+
+        let fetcher: FetchFn = {
+            let http_counts = Arc::clone(&http_counts);
+            Arc::new(move |url| {
+                {
+                    let mut map = http_counts.lock().unwrap_or_else(|e| e.into_inner());
+                    *map.entry(url.to_string()).or_insert(0) += 1;
+                }
+                match url {
+                    u if u == url_a => Ok(make_test_png(255, 0, 0)),
+                    u if u == url_b => Ok(make_test_png(0, 255, 0)),
+                    _ => Ok(make_test_png(0, 0, 255)),
+                }
+            })
+        };
+
+        let signal = WakeSignal::new();
+        let mut manager = ArtworkManager::with_test_config(
+            Some(dir.path.clone()),
+            1,
+            2,
+            2,
+            BackoffPolicy::default(),
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        manager.request_url(url_a);
+        assert!(poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            m.images.get(url_a).is_some_and(|e| e.image.size().is_some())
+        }));
+
+        manager.request_url(url_b);
+        assert!(poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            m.images.get(url_b).is_some_and(|e| e.image.size().is_some())
+        }));
+
+        // Touch url_a so url_b becomes least recently used.
+        assert!(manager.pixels(url_a).is_some());
+
+        manager.request_url(url_c);
+        assert!(poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            m.images.get(url_c).is_some_and(|e| e.image.size().is_some())
+        }));
+
+        assert_eq!(manager.images.len(), 2);
+        assert!(manager.images.contains_key(url_a));
+        assert!(manager.images.contains_key(url_c));
+        assert!(!manager.images.contains_key(url_b), "LRU entry url_b should be evicted");
+        assert!(
+            manager.cached_file_path(url_b).is_some(),
+            "LRU eviction must keep .bin disk cache intact"
+        );
+
+        // Re-request evicted url_b via pixels() — must reload from disk without another HTTP call.
+        assert!(manager.pixels(url_b).is_none());
+        assert!(poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
+            m.images.get(url_b).is_some_and(|e| e.image.size().is_some())
+        }));
+        assert!(manager.pixels(url_b).is_some());
+
+        let map = http_counts.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            map.get(url_b).copied(),
+            Some(1),
+            "evicted cover should reload from disk without re-fetching over HTTP"
+        );
     }
 }
