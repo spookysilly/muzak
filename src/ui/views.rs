@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use rune::{Align, Color, Cursor, El, Icon, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
@@ -2750,14 +2749,10 @@ fn attach_track_interactions(
     let inner = if prewarm && track.provider == MusicProvider::YouTubeMusic {
         let provider = track.provider;
         let video_id = track.video_id.clone();
-        element
-            .on_hover_change(move |s: &mut AppState, inside, tx| {
-                tx.live_only();
-                if inside {
-                    s.prewarm_track_head(provider, &video_id);
-                }
-            })
-            .hover_delays(Duration::from_millis(50), Duration::ZERO)
+        element.on_hover_change(move |s: &mut AppState, inside, tx| {
+            tx.live_only();
+            s.handle_track_hover_prebuffer(provider, &video_id, inside, tx);
+        })
     } else {
         element
     };

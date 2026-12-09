@@ -36,6 +36,8 @@ void muzak_webkit_set_volume(void *handle, float volume);
 void muzak_webkit_set_muted(void *handle, bool muted);
 void muzak_webkit_set_eq(void *handle, const char *eq_json_utf8);
 void muzak_webkit_open_login_window(void *handle);
+void muzak_webkit_prewarm(void *handle);
+void muzak_webkit_prebuffer(void *handle, const char *video_id_utf8);
 
 static NSString *const kMuzakScriptHandlerName = @"muzakPlayer";
 static NSString *const kMuzakSafariUserAgentSuffix = @"Version/17.6 Safari/605.1.15";
@@ -390,6 +392,67 @@ static NSString *muzak_media_session_neutralizer_script(void) {
         @"      } catch (_) {}\n"
         @"    }\n"
         @"  } catch (_) {}\n"
+        @"  try {\n"
+        @"    window.__muzakAllowAudio = false;\n"
+        @"    window.__muzakPrebuffering = false;\n"
+        @"    if (!window.__muzakAudioGuardInstalled && typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) {\n"
+        @"      window.__muzakAudioGuardInstalled = true;\n"
+        @"      var mutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');\n"
+        @"      if (mutedDesc && typeof mutedDesc.set === 'function' && mutedDesc.configurable !== false) {\n"
+        @"        var origMutedGet = mutedDesc.get;\n"
+        @"        var origMutedSet = mutedDesc.set;\n"
+        @"        try {\n"
+        @"          Object.defineProperty(HTMLMediaElement.prototype, 'muted', {\n"
+        @"            configurable: true,\n"
+        @"            enumerable: !!mutedDesc.enumerable,\n"
+        @"            get: function() {\n"
+        @"              return origMutedGet ? origMutedGet.call(this) : true;\n"
+        @"            },\n"
+        @"            set: function(val) {\n"
+        @"              origMutedSet.call(this, window.__muzakAllowAudio ? !!val : true);\n"
+        @"            }\n"
+        @"          });\n"
+        @"        } catch (_) {}\n"
+        @"      }\n"
+        @"      var volumeDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');\n"
+        @"      if (volumeDesc && typeof volumeDesc.set === 'function' && volumeDesc.configurable !== false) {\n"
+        @"        var origVolumeGet = volumeDesc.get;\n"
+        @"        var origVolumeSet = volumeDesc.set;\n"
+        @"        try {\n"
+        @"          Object.defineProperty(HTMLMediaElement.prototype, 'volume', {\n"
+        @"            configurable: true,\n"
+        @"            enumerable: !!volumeDesc.enumerable,\n"
+        @"            get: function() {\n"
+        @"              return origVolumeGet ? origVolumeGet.call(this) : 0;\n"
+        @"            },\n"
+        @"            set: function(val) {\n"
+        @"              origVolumeSet.call(this, window.__muzakAllowAudio ? val : 0);\n"
+        @"            }\n"
+        @"          });\n"
+        @"        } catch (_) {}\n"
+        @"      }\n"
+        @"    }\n"
+        @"    if (!window.__muzakAudioCaptureInstalled && typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {\n"
+        @"      window.__muzakAudioCaptureInstalled = true;\n"
+        @"      var enforceSilence = function(ev) {\n"
+        @"        if (window.__muzakAllowAudio) return;\n"
+        @"        var el = ev && ev.target;\n"
+        @"        if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;\n"
+        @"        try { if (!el.muted) el.muted = true; } catch (_) {}\n"
+        @"        try { if (el.volume !== 0) el.volume = 0; } catch (_) {}\n"
+        @"        if (!window.__muzakPrebuffering) {\n"
+        @"          var evType = ev && ev.type;\n"
+        @"          if (evType === 'play' || evType === 'playing' || !el.paused) {\n"
+        @"            try { if (typeof el.pause === 'function') el.pause(); } catch (_) {}\n"
+        @"          }\n"
+        @"        }\n"
+        @"      };\n"
+        @"      var guardEvents = ['play', 'playing', 'volumechange', 'loadedmetadata'];\n"
+        @"      for (var gi = 0; gi < guardEvents.length; gi++) {\n"
+        @"        document.addEventListener(guardEvents[gi], enforceSilence, true);\n"
+        @"      }\n"
+        @"    }\n"
+        @"  } catch (_) {}\n"
         @"})();\n";
 }
 
@@ -401,6 +464,9 @@ static NSString *muzak_controller_script(void) {
         @"    return;\n"
         @"  }\n"
         @"  var EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];\n"
+        @"  var mode = 'idle';\n"
+        @"  window.__muzakAllowAudio = false;\n"
+        @"  window.__muzakPrebuffering = false;\n"
         @"  var currentGen = 0;\n"
         @"  var targetVideoId = '';\n"
         @"  var didEmitEnded = false;\n"
@@ -410,6 +476,14 @@ static NSString *muzak_controller_script(void) {
         @"  var volume = 1.0;\n"
         @"  var muted = false;\n"
         @"  var eq = { enabled: false, preampDb: 0, bands: [0,0,0,0,0,0,0,0,0,0] };\n"
+        @"  var prebufferVideoId = '';\n"
+        @"  var prebufferSeq = 0;\n"
+        @"  var prebufferLoadIssued = false;\n"
+        @"  var prebufferIssuedAt = 0;\n"
+        @"  var prebufferSameTrackReload = false;\n"
+        @"  var isIssuingPrebufferLoad = false;\n"
+        @"  var prebufferPollTimer = null;\n"
+        @"  var prebufferTimeoutTimer = null;\n"
         @"  var boundVideos = new WeakSet();\n"
         @"  var boundPlayers = new WeakSet();\n"
         @"  var retryTimer = null;\n"
@@ -421,6 +495,12 @@ static NSString *muzak_controller_script(void) {
         @"  var mediaSource = null;\n"
         @"  var preampNode = null;\n"
         @"  var filterNodes = [];\n"
+        @"\n"
+        @"  function setMode(nextMode) {\n"
+        @"    mode = nextMode;\n"
+        @"    window.__muzakAllowAudio = (nextMode === 'active');\n"
+        @"    window.__muzakPrebuffering = (nextMode === 'prebuffer');\n"
+        @"  }\n"
         @"\n"
         @"  function clampVolume(v) {\n"
         @"    if (typeof v !== 'number' || !isFinite(v)) return 1.0;\n"
@@ -559,13 +639,27 @@ static NSString *muzak_controller_script(void) {
         @"    if (video.ended && hasStartedTarget) return 'ended';\n"
         @"    var ps = getPlayerState(player);\n"
         @"    if (ps === 1) return 'playing';\n"
+        @"    if (desiredPlaying && !video.paused && !video.ended && video.readyState >= 3) {\n"
+        @"      var loadedId = getLoadedVideoId(player);\n"
+        @"      if (!loadedId || !targetVideoId || loadedId === targetVideoId) {\n"
+        @"        return 'playing';\n"
+        @"      }\n"
+        @"    }\n"
         @"    if (ps === 2) return 'paused';\n"
         @"    if (ps === 3 || ps === -1 || ps === 5) return desiredPlaying ? 'buffering' : 'paused';\n"
-        @"    if (!video.paused && video.readyState >= 3) return 'playing';\n"
         @"    return desiredPlaying ? 'buffering' : 'paused';\n"
         @"  }\n"
         @"\n"
+        @"  function postRawMessage(payload) {\n"
+        @"    try {\n"
+        @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.muzakPlayer) {\n"
+        @"        window.webkit.messageHandlers.muzakPlayer.postMessage(JSON.stringify(payload));\n"
+        @"      }\n"
+        @"    } catch (_) {}\n"
+        @"  }\n"
+        @"\n"
         @"  function postEvent(type, statusOverride, errorMsg) {\n"
+        @"    if (mode !== 'active') return;\n"
         @"    if (currentGen === 0 && !targetVideoId) return;\n"
         @"    var player = getPlayer();\n"
         @"    var video = getVideo();\n"
@@ -584,11 +678,7 @@ static NSString *muzak_controller_script(void) {
         @"      bitrateKbps: info.bitrateKbps,\n"
         @"      error: errorMsg || null\n"
         @"    };\n"
-        @"    try {\n"
-        @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.muzakPlayer) {\n"
-        @"        window.webkit.messageHandlers.muzakPlayer.postMessage(JSON.stringify(payload));\n"
-        @"      }\n"
-        @"    } catch (_) {}\n"
+        @"    postRawMessage(payload);\n"
         @"  }\n"
         @"\n"
         @"  function stopRetry() {\n"
@@ -605,6 +695,61 @@ static NSString *muzak_controller_script(void) {
         @"    }\n"
         @"  }\n"
         @"\n"
+        @"  function stopPrebufferTimers() {\n"
+        @"    if (prebufferPollTimer !== null) {\n"
+        @"      clearInterval(prebufferPollTimer);\n"
+        @"      prebufferPollTimer = null;\n"
+        @"    }\n"
+        @"    if (prebufferTimeoutTimer !== null) {\n"
+        @"      clearTimeout(prebufferTimeoutTimer);\n"
+        @"      prebufferTimeoutTimer = null;\n"
+        @"    }\n"
+        @"  }\n"
+        @"\n"
+        @"  function hasBuffered(video, minSecs) {\n"
+        @"    try {\n"
+        @"      if (video && video.buffered && video.buffered.length > 0) {\n"
+        @"        for (var i = 0; i < video.buffered.length; i++) {\n"
+        @"          if (video.buffered.start(i) <= 0.1 && video.buffered.end(i) >= minSecs) {\n"
+        @"            return true;\n"
+        @"          }\n"
+        @"        }\n"
+        @"      }\n"
+        @"    } catch (_) {}\n"
+        @"    return false;\n"
+        @"  }\n"
+        @"\n"
+        @"  function getPlayerCurrentTime(player) {\n"
+        @"    try {\n"
+        @"      if (player && typeof player.getCurrentTime === 'function') {\n"
+        @"        var pt = player.getCurrentTime();\n"
+        @"        if (typeof pt === 'number' && isFinite(pt) && pt >= 0) return pt;\n"
+        @"      }\n"
+        @"    } catch (_) {}\n"
+        @"    return 0;\n"
+        @"  }\n"
+        @"\n"
+        @"  function hardMute(player, video) {\n"
+        @"    try { if (player && typeof player.mute === 'function') player.mute(); } catch (_) {}\n"
+        @"    try { if (player && typeof player.setVolume === 'function') player.setVolume(0); } catch (_) {}\n"
+        @"    try {\n"
+        @"      if (video) {\n"
+        @"        video.muted = true;\n"
+        @"        video.volume = 0;\n"
+        @"      }\n"
+        @"    } catch (_) {}\n"
+        @"    try {\n"
+        @"      if (preampNode && audioCtx) {\n"
+        @"        preampNode.gain.setValueAtTime(0.0, audioCtx.currentTime);\n"
+        @"      }\n"
+        @"    } catch (_) {}\n"
+        @"    try {\n"
+        @"      if (audioCtx && audioCtx.state === 'running' && typeof audioCtx.suspend === 'function') {\n"
+        @"        audioCtx.suspend().catch(function() {});\n"
+        @"      }\n"
+        @"    } catch (_) {}\n"
+        @"  }\n"
+        @"\n"
         @"  function stopPlaybackHard(player, video) {\n"
         @"    try { if (player && typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (_) {}\n"
         @"    try { if (player && typeof player.stopVideo === 'function') player.stopVideo(); } catch (_) {}\n"
@@ -612,6 +757,10 @@ static NSString *muzak_controller_script(void) {
         @"  }\n"
         @"\n"
         @"  function applyVolumeAndMute(player, video) {\n"
+        @"    if (mode !== 'active') {\n"
+        @"      hardMute(player, video);\n"
+        @"      return;\n"
+        @"    }\n"
         @"    var vol = clampVolume(volume);\n"
         @"    try {\n"
         @"      if (player && typeof player.setVolume === 'function') {\n"
@@ -640,6 +789,9 @@ static NSString *muzak_controller_script(void) {
         @"          if (preampNode) preampNode.gain.setValueAtTime(1.0, nowOff);\n"
         @"          for (var i = 0; i < filterNodes.length; i++) {\n"
         @"            filterNodes[i].gain.setValueAtTime(0.0, nowOff);\n"
+        @"          }\n"
+        @"          if (audioCtx.state === 'suspended' && desiredPlaying && mode === 'active') {\n"
+        @"            audioCtx.resume().catch(function() {});\n"
         @"          }\n"
         @"        } catch (_) {}\n"
         @"      }\n"
@@ -683,13 +835,14 @@ static NSString *muzak_controller_script(void) {
         @"        var db = m < bands.length ? clampDb(bands[m]) : 0.0;\n"
         @"        filterNodes[m].gain.setValueAtTime(db, now);\n"
         @"      }\n"
-        @"      if (audioCtx.state === 'suspended' && desiredPlaying) {\n"
+        @"      if (audioCtx.state === 'suspended' && desiredPlaying && mode === 'active') {\n"
         @"        audioCtx.resume().catch(function() {});\n"
         @"      }\n"
         @"    } catch (_) {}\n"
         @"  }\n"
         @"\n"
         @"  function resumeAudioCtxIfNeeded() {\n"
+        @"    if (mode !== 'active') return;\n"
         @"    try {\n"
         @"      if (audioCtx && audioCtx.state === 'suspended') {\n"
         @"        audioCtx.resume().catch(function() {});\n"
@@ -702,10 +855,14 @@ static NSString *muzak_controller_script(void) {
         @"    didEmitEnded = true;\n"
         @"    desiredPlaying = false;\n"
         @"    active = false;\n"
+        @"    window.__muzakAllowAudio = false;\n"
+        @"    window.__muzakPrebuffering = false;\n"
         @"    stopRetry();\n"
         @"    stopTelemetry();\n"
+        @"    hardMute(player, video);\n"
         @"    stopPlaybackHard(player, video);\n"
         @"    postEvent('ended', 'ended', null);\n"
+        @"    setMode('idle');\n"
         @"  }\n"
         @"\n"
         @"  function checkEndedOrAutoAdvance(player, video, stateArg) {\n"
@@ -729,17 +886,149 @@ static NSString *muzak_controller_script(void) {
         @"    return false;\n"
         @"  }\n"
         @"\n"
+        @"  function finishPrebufferError(reason, player, video) {\n"
+        @"    var vid = prebufferVideoId;\n"
+        @"    var seq = prebufferSeq;\n"
+        @"    stopPrebufferTimers();\n"
+        @"    setMode('idle');\n"
+        @"    active = false;\n"
+        @"    desiredPlaying = false;\n"
+        @"    prebufferVideoId = '';\n"
+        @"    prebufferLoadIssued = false;\n"
+        @"    prebufferIssuedAt = 0;\n"
+        @"    prebufferSameTrackReload = false;\n"
+        @"    hardMute(player, video);\n"
+        @"    stopPlaybackHard(player, video);\n"
+        @"    if (vid && seq > 0) {\n"
+        @"      postRawMessage({\n"
+        @"        type: 'prebufferError',\n"
+        @"        videoId: vid,\n"
+        @"        seq: seq,\n"
+        @"        reason: reason || 'error'\n"
+        @"      });\n"
+        @"    }\n"
+        @"  }\n"
+        @"\n"
+        @"  function checkPrebufferProgress(player, video) {\n"
+        @"    if (mode !== 'prebuffer') return;\n"
+        @"    hardMute(player, video);\n"
+        @"    if (isIssuingPrebufferLoad) return;\n"
+        @"    if (!isPlayerApiReady(player) || !video) return;\n"
+        @"    bindElements(player, video);\n"
+        @"    hardMute(player, video);\n"
+        @"    if (!prebufferLoadIssued) {\n"
+        @"      prebufferSameTrackReload = (getLoadedVideoId(player) === prebufferVideoId);\n"
+        @"      isIssuingPrebufferLoad = true;\n"
+        @"      try {\n"
+        @"        player.loadVideoById({ videoId: prebufferVideoId, startSeconds: 0 });\n"
+        @"        prebufferLoadIssued = true;\n"
+        @"        prebufferIssuedAt = Date.now();\n"
+        @"      } catch (_) {\n"
+        @"        prebufferLoadIssued = false;\n"
+        @"        prebufferIssuedAt = 0;\n"
+        @"      } finally {\n"
+        @"        isIssuingPrebufferLoad = false;\n"
+        @"      }\n"
+        @"      hardMute(player, video);\n"
+        @"      return;\n"
+        @"    }\n"
+        @"    if (video.error) {\n"
+        @"      var errCode = video.error.code ? video.error.code : 0;\n"
+        @"      finishPrebufferError('media_error_' + errCode, player, video);\n"
+        @"      return;\n"
+        @"    }\n"
+        @"    var loadedId = getLoadedVideoId(player);\n"
+        @"    var ps = getPlayerState(player);\n"
+        @"    var curVideoTime = (typeof video.currentTime === 'number' && isFinite(video.currentTime)) ? video.currentTime : 0;\n"
+        @"    var elapsedSinceLoad = prebufferIssuedAt > 0 ? (Date.now() - prebufferIssuedAt) : 0;\n"
+        @"    var hasValidBuffer = (video.readyState >= 2 && hasBuffered(video, 0.35));\n"
+        @"    var isReady = false;\n"
+        @"    if (!isAdPlaying(player) && loadedId === prebufferVideoId && !video.error) {\n"
+        @"      if (prebufferSameTrackReload) {\n"
+        @"        isReady = (elapsedSinceLoad >= 120 && hasValidBuffer && curVideoTime < 2.0);\n"
+        @"      } else {\n"
+        @"        isReady = (hasValidBuffer || (video.readyState >= 2 && curVideoTime < 2.0 && (ps === 1 || curVideoTime > 0.01)));\n"
+        @"      }\n"
+        @"    }\n"
+        @"    if (isReady) {\n"
+        @"      var readyVid = prebufferVideoId;\n"
+        @"      var readySeq = prebufferSeq;\n"
+        @"      setMode('prebuffered');\n"
+        @"      stopPrebufferTimers();\n"
+        @"      hardMute(player, video);\n"
+        @"      try { if (typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (_) {}\n"
+        @"      try { if (typeof video.pause === 'function') video.pause(); } catch (_) {}\n"
+        @"      if (curVideoTime > 0.02 || getPlayerCurrentTime(player) > 0.02) {\n"
+        @"        try { if (typeof player.seekTo === 'function') player.seekTo(0, true); } catch (_) {}\n"
+        @"        hardMute(player, video);\n"
+        @"        try { if (typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (_) {}\n"
+        @"        try { if (typeof video.pause === 'function') video.pause(); } catch (_) {}\n"
+        @"      }\n"
+        @"      postRawMessage({\n"
+        @"        type: 'prebufferReady',\n"
+        @"        videoId: readyVid,\n"
+        @"        seq: readySeq\n"
+        @"      });\n"
+        @"    }\n"
+        @"  }\n"
+        @"\n"
         @"  function bindElements(player, video) {\n"
         @"    if (video && !boundVideos.has(video)) {\n"
         @"      boundVideos.add(video);\n"
         @"      applyVolumeAndMute(player, video);\n"
-        @"      applyEq(video);\n"
-        @"      var events = ['play', 'playing', 'pause', 'waiting', 'stalled', 'seeking', 'seeked', 'ended', 'error', 'loadedmetadata', 'durationchange'];\n"
+        @"      if (mode === 'active') {\n"
+        @"        applyEq(video);\n"
+        @"      }\n"
+        @"      var events = [\n"
+        @"        'play', 'playing', 'pause', 'waiting', 'stalled', 'seeking', 'seeked',\n"
+        @"        'ended', 'error', 'loadedmetadata', 'durationchange',\n"
+        @"        'loadeddata', 'canplay', 'progress', 'timeupdate', 'volumechange'\n"
+        @"      ];\n"
         @"      for (var i = 0; i < events.length; i++) {\n"
         @"        (function(evName) {\n"
         @"          video.addEventListener(evName, function() {\n"
-        @"            if (!active || didEmitEnded) return;\n"
         @"            var p = getPlayer();\n"
+        @"            if (mode === 'prebuffer') {\n"
+        @"              hardMute(p, video);\n"
+        @"              if (evName === 'error') {\n"
+        @"                if (!prebufferLoadIssued) return;\n"
+        @"                var pbCode = (video.error && video.error.code) ? video.error.code : 0;\n"
+        @"                finishPrebufferError('media_error_' + pbCode, p, video);\n"
+        @"                return;\n"
+        @"              }\n"
+        @"              if (evName === 'loadeddata' || evName === 'canplay' || evName === 'progress' ||\n"
+        @"                  evName === 'timeupdate' || evName === 'play' || evName === 'playing' ||\n"
+        @"                  evName === 'volumechange') {\n"
+        @"                checkPrebufferProgress(p, video);\n"
+        @"              }\n"
+        @"              return;\n"
+        @"            }\n"
+        @"            if (mode === 'prebuffered') {\n"
+        @"              hardMute(p, video);\n"
+        @"              if (evName === 'error') {\n"
+        @"                var pbdCode = (video.error && video.error.code) ? video.error.code : 0;\n"
+        @"                finishPrebufferError('media_error_' + pbdCode, p, video);\n"
+        @"                return;\n"
+        @"              }\n"
+        @"              if (evName === 'play' || evName === 'playing' || evName === 'volumechange' ||\n"
+        @"                  (evName === 'timeupdate' && (!video.paused || video.currentTime > 0.05))) {\n"
+        @"                try { if (p && typeof p.pauseVideo === 'function') p.pauseVideo(); } catch (_) {}\n"
+        @"                try { if (typeof video.pause === 'function') video.pause(); } catch (_) {}\n"
+        @"              }\n"
+        @"              return;\n"
+        @"            }\n"
+        @"            if (mode !== 'active') {\n"
+        @"              hardMute(p, video);\n"
+        @"              if (evName === 'play' || evName === 'playing') {\n"
+        @"                stopPlaybackHard(p, video);\n"
+        @"              }\n"
+        @"              return;\n"
+        @"            }\n"
+        @"            if (evName === 'loadeddata' || evName === 'canplay' || evName === 'progress' ||\n"
+        @"                evName === 'timeupdate' || evName === 'volumechange') {\n"
+        @"              return;\n"
+        @"            }\n"
+        @"            if (!active || didEmitEnded) return;\n"
         @"            if (evName === 'error') {\n"
         @"              var code = (video.error && video.error.code) ? video.error.code : 0;\n"
         @"              postEvent('error', 'error', 'HTMLMediaElement error code ' + code);\n"
@@ -758,8 +1047,28 @@ static NSString *muzak_controller_script(void) {
         @"      boundPlayers.add(player);\n"
         @"      try {\n"
         @"        player.addEventListener('onStateChange', function(state) {\n"
-        @"          if (!active || didEmitEnded) return;\n"
         @"          var v = getVideo();\n"
+        @"          if (mode === 'prebuffer') {\n"
+        @"            hardMute(player, v);\n"
+        @"            checkPrebufferProgress(player, v);\n"
+        @"            return;\n"
+        @"          }\n"
+        @"          if (mode === 'prebuffered') {\n"
+        @"            hardMute(player, v);\n"
+        @"            if (state === 1) {\n"
+        @"              try { if (typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (_) {}\n"
+        @"              try { if (v && typeof v.pause === 'function') v.pause(); } catch (_) {}\n"
+        @"            }\n"
+        @"            return;\n"
+        @"          }\n"
+        @"          if (mode !== 'active') {\n"
+        @"            hardMute(player, v);\n"
+        @"            if (state === 1) {\n"
+        @"              stopPlaybackHard(player, v);\n"
+        @"            }\n"
+        @"            return;\n"
+        @"          }\n"
+        @"          if (!active || didEmitEnded) return;\n"
         @"          if (state === 1) {\n"
         @"            resumeAudioCtxIfNeeded();\n"
         @"          }\n"
@@ -767,6 +1076,20 @@ static NSString *muzak_controller_script(void) {
         @"          postEvent('state', null, null);\n"
         @"        });\n"
         @"        player.addEventListener('onError', function(errCode) {\n"
+        @"          var v = getVideo();\n"
+        @"          if (mode === 'prebuffer') {\n"
+        @"            if (!prebufferLoadIssued) return;\n"
+        @"            finishPrebufferError('player_error_' + String(errCode), player, v);\n"
+        @"            return;\n"
+        @"          }\n"
+        @"          if (mode === 'prebuffered') {\n"
+        @"            finishPrebufferError('player_error_' + String(errCode), player, v);\n"
+        @"            return;\n"
+        @"          }\n"
+        @"          if (mode !== 'active') {\n"
+        @"            hardMute(player, v);\n"
+        @"            return;\n"
+        @"          }\n"
         @"          if (!active || didEmitEnded) return;\n"
         @"          postEvent('error', 'error', 'YouTube player error code ' + String(errCode));\n"
         @"        });\n"
@@ -777,7 +1100,7 @@ static NSString *muzak_controller_script(void) {
         @"  function startTelemetry() {\n"
         @"    stopTelemetry();\n"
         @"    telemetryTimer = setInterval(function() {\n"
-        @"      if (!active || didEmitEnded) {\n"
+        @"      if (mode !== 'active' || !active || didEmitEnded) {\n"
         @"        stopTelemetry();\n"
         @"        return;\n"
         @"      }\n"
@@ -799,9 +1122,82 @@ static NSString *muzak_controller_script(void) {
         @"    }, 150);\n"
         @"  }\n"
         @"\n"
+        @"  function enterStandbyIdle(player, video) {\n"
+        @"    stopRetry();\n"
+        @"    stopTelemetry();\n"
+        @"    stopPrebufferTimers();\n"
+        @"    setMode('idle');\n"
+        @"    active = false;\n"
+        @"    desiredPlaying = false;\n"
+        @"    didEmitEnded = false;\n"
+        @"    hasStartedTarget = false;\n"
+        @"    targetVideoId = '';\n"
+        @"    currentGen = 0;\n"
+        @"    prebufferVideoId = '';\n"
+        @"    prebufferLoadIssued = false;\n"
+        @"    prebufferIssuedAt = 0;\n"
+        @"    prebufferSameTrackReload = false;\n"
+        @"    if (player || video) {\n"
+        @"      bindElements(player, video);\n"
+        @"    }\n"
+        @"    hardMute(player, video);\n"
+        @"    stopPlaybackHard(player, video);\n"
+        @"  }\n"
+        @"\n"
+        @"  function startPrebuffer(cmd) {\n"
+        @"    stopRetry();\n"
+        @"    stopTelemetry();\n"
+        @"    stopPrebufferTimers();\n"
+        @"    var vid = typeof cmd.videoId === 'string' ? cmd.videoId : '';\n"
+        @"    var seq = typeof cmd.seq === 'number' ? cmd.seq : 0;\n"
+        @"    setMode('prebuffer');\n"
+        @"    active = false;\n"
+        @"    desiredPlaying = false;\n"
+        @"    didEmitEnded = false;\n"
+        @"    hasStartedTarget = false;\n"
+        @"    targetVideoId = '';\n"
+        @"    currentGen = 0;\n"
+        @"    prebufferVideoId = vid;\n"
+        @"    prebufferSeq = seq;\n"
+        @"    prebufferLoadIssued = false;\n"
+        @"    prebufferIssuedAt = 0;\n"
+        @"    prebufferSameTrackReload = false;\n"
+        @"\n"
+        @"    var player = getPlayer();\n"
+        @"    var video = getVideo();\n"
+        @"    hardMute(player, video);\n"
+        @"\n"
+        @"    if (!vid) {\n"
+        @"      finishPrebufferError('empty_video_id', player, video);\n"
+        @"      return;\n"
+        @"    }\n"
+        @"\n"
+        @"    prebufferTimeoutTimer = setTimeout(function() {\n"
+        @"      if (mode !== 'prebuffer' || prebufferSeq !== seq) return;\n"
+        @"      finishPrebufferError('timeout', getPlayer(), getVideo());\n"
+        @"    }, 6000);\n"
+        @"\n"
+        @"    checkPrebufferProgress(player, video);\n"
+        @"    if (mode === 'prebuffer' && prebufferSeq === seq) {\n"
+        @"      prebufferPollTimer = setInterval(function() {\n"
+        @"        if (mode !== 'prebuffer' || prebufferSeq !== seq) {\n"
+        @"          stopPrebufferTimers();\n"
+        @"          return;\n"
+        @"        }\n"
+        @"        checkPrebufferProgress(getPlayer(), getVideo());\n"
+        @"      }, 60);\n"
+        @"    }\n"
+        @"  }\n"
+        @"\n"
         @"  function loadTrack(cmd) {\n"
         @"    stopRetry();\n"
         @"    stopTelemetry();\n"
+        @"    stopPrebufferTimers();\n"
+        @"    setMode('active');\n"
+        @"    prebufferVideoId = '';\n"
+        @"    prebufferLoadIssued = false;\n"
+        @"    prebufferIssuedAt = 0;\n"
+        @"    prebufferSameTrackReload = false;\n"
         @"    currentGen = typeof cmd.generation === 'number' ? cmd.generation : 0;\n"
         @"    targetVideoId = typeof cmd.videoId === 'string' ? cmd.videoId : '';\n"
         @"    didEmitEnded = false;\n"
@@ -818,7 +1214,7 @@ static NSString *muzak_controller_script(void) {
         @"    var issuedLoad = false;\n"
         @"\n"
         @"    function attemptAttachAndStart() {\n"
-        @"      if (!active || didEmitEnded) {\n"
+        @"      if (mode !== 'active' || !active || didEmitEnded) {\n"
         @"        stopRetry();\n"
         @"        return true;\n"
         @"      }\n"
@@ -829,6 +1225,7 @@ static NSString *muzak_controller_script(void) {
         @"          stopRetry();\n"
         @"          active = false;\n"
         @"          postEvent('error', 'error', 'Timed out waiting for YouTube Music player');\n"
+        @"          setMode('idle');\n"
         @"          return true;\n"
         @"        }\n"
         @"        return false;\n"
@@ -871,6 +1268,83 @@ static NSString *muzak_controller_script(void) {
         @"    }\n"
         @"  }\n"
         @"\n"
+        @"  function activateTrack(cmd) {\n"
+        @"    var vid = typeof cmd.videoId === 'string' ? cmd.videoId : '';\n"
+        @"    var wasPrebuffered = (mode === 'prebuffered' && prebufferVideoId === vid);\n"
+        @"    var wasPrebuffering = (mode === 'prebuffer' && prebufferVideoId === vid && prebufferLoadIssued);\n"
+        @"    stopRetry();\n"
+        @"    stopTelemetry();\n"
+        @"    stopPrebufferTimers();\n"
+        @"    prebufferVideoId = '';\n"
+        @"    prebufferLoadIssued = false;\n"
+        @"    prebufferIssuedAt = 0;\n"
+        @"    prebufferSameTrackReload = false;\n"
+        @"    setMode('active');\n"
+        @"    currentGen = typeof cmd.generation === 'number' ? cmd.generation : 0;\n"
+        @"    targetVideoId = vid;\n"
+        @"    didEmitEnded = false;\n"
+        @"    hasStartedTarget = false;\n"
+        @"    desiredPlaying = cmd.desiredPlaying !== false;\n"
+        @"    active = true;\n"
+        @"    playNudgeCount = 0;\n"
+        @"    lastPlayNudgeMs = 0;\n"
+        @"    if (typeof cmd.volume === 'number') volume = clampVolume(cmd.volume);\n"
+        @"    if (typeof cmd.muted === 'boolean') muted = cmd.muted;\n"
+        @"    if (cmd.eq && typeof cmd.eq === 'object') eq = cmd.eq;\n"
+        @"\n"
+        @"    var player = getPlayer();\n"
+        @"    var video = getVideo();\n"
+        @"    if (wasPrebuffered && isPlayerApiReady(player) && video && !video.error && getLoadedVideoId(player) === vid) {\n"
+        @"      bindElements(player, video);\n"
+        @"      if (computeTimes(player, video, false).pos > 0.05) {\n"
+        @"        try { if (typeof player.seekTo === 'function') player.seekTo(0, true); } catch (_) {}\n"
+        @"      }\n"
+        @"      applyVolumeAndMute(player, video);\n"
+        @"      applyEq(video);\n"
+        @"      if (desiredPlaying) {\n"
+        @"        resumeAudioCtxIfNeeded();\n"
+        @"        try { var pr1 = video.play(); if (pr1 && typeof pr1.catch === 'function') pr1.catch(function() {}); } catch (_) {}\n"
+        @"        try { if (typeof player.playVideo === 'function') player.playVideo(); } catch (_) {}\n"
+        @"        startTelemetry();\n"
+        @"      } else {\n"
+        @"        try { if (typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (_) {}\n"
+        @"        try { if (typeof video.pause === 'function') video.pause(); } catch (_) {}\n"
+        @"        stopTelemetry();\n"
+        @"      }\n"
+        @"      postEvent('state', null, null);\n"
+        @"      return;\n"
+        @"    }\n"
+        @"    if (wasPrebuffering && isPlayerApiReady(player) && video && !video.error) {\n"
+        @"      bindElements(player, video);\n"
+        @"      if (getLoadedVideoId(player) === targetVideoId && computeTimes(player, video, false).pos > 0.05) {\n"
+        @"        try { if (typeof player.seekTo === 'function') player.seekTo(0, true); } catch (_) {}\n"
+        @"      }\n"
+        @"      applyVolumeAndMute(player, video);\n"
+        @"      applyEq(video);\n"
+        @"      if (desiredPlaying) {\n"
+        @"        resumeAudioCtxIfNeeded();\n"
+        @"        try { if (typeof player.playVideo === 'function') player.playVideo(); } catch (_) {}\n"
+        @"        try { var pr2 = video.play(); if (pr2 && typeof pr2.catch === 'function') pr2.catch(function() {}); } catch (_) {}\n"
+        @"        startTelemetry();\n"
+        @"      } else {\n"
+        @"        try { if (typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (_) {}\n"
+        @"        try { if (typeof video.pause === 'function') video.pause(); } catch (_) {}\n"
+        @"        stopTelemetry();\n"
+        @"      }\n"
+        @"      postEvent('state', desiredPlaying ? 'buffering' : 'paused', null);\n"
+        @"      return;\n"
+        @"    }\n"
+        @"    loadTrack({\n"
+        @"      generation: currentGen,\n"
+        @"      videoId: targetVideoId,\n"
+        @"      volume: volume,\n"
+        @"      muted: muted,\n"
+        @"      eq: eq,\n"
+        @"      desiredPlaying: desiredPlaying,\n"
+        @"      alreadyNavigated: false\n"
+        @"    });\n"
+        @"  }\n"
+        @"\n"
         @"  function dispatch(cmd) {\n"
         @"    if (!cmd || typeof cmd !== 'object') return;\n"
         @"    var action = cmd.action;\n"
@@ -878,17 +1352,36 @@ static NSString *muzak_controller_script(void) {
         @"      loadTrack(cmd);\n"
         @"      return;\n"
         @"    }\n"
+        @"    if (action === 'prebuffer') {\n"
+        @"      startPrebuffer(cmd);\n"
+        @"      return;\n"
+        @"    }\n"
+        @"    if (action === 'activate') {\n"
+        @"      activateTrack(cmd);\n"
+        @"      return;\n"
+        @"    }\n"
         @"    var player = getPlayer();\n"
         @"    var video = getVideo();\n"
+        @"    if (action === 'standbyIdle') {\n"
+        @"      enterStandbyIdle(player, video);\n"
+        @"      return;\n"
+        @"    }\n"
         @"    if (action === 'play') {\n"
-        @"      desiredPlaying = true;\n"
         @"      if ((didEmitEnded || !active) && (currentGen !== 0 || targetVideoId)) {\n"
+        @"        setMode('active');\n"
         @"        didEmitEnded = false;\n"
         @"        active = true;\n"
         @"        hasStartedTarget = false;\n"
         @"        playNudgeCount = 0;\n"
         @"        lastPlayNudgeMs = 0;\n"
+        @"        desiredPlaying = true;\n"
+        @"        applyVolumeAndMute(player, video);\n"
+        @"        applyEq(video);\n"
         @"      }\n"
+        @"      if (mode !== 'active') {\n"
+        @"        return;\n"
+        @"      }\n"
+        @"      desiredPlaying = true;\n"
         @"      resumeAudioCtxIfNeeded();\n"
         @"      if (active && !didEmitEnded) {\n"
         @"        startTelemetry();\n"
@@ -900,23 +1393,40 @@ static NSString *muzak_controller_script(void) {
         @"      stopTelemetry();\n"
         @"      try { if (player && typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (_) {}\n"
         @"      try { if (video && typeof video.pause === 'function') video.pause(); } catch (_) {}\n"
-        @"      if (active && !didEmitEnded) {\n"
+        @"      if (mode === 'active' && active && !didEmitEnded) {\n"
         @"        postEvent('state', 'paused', null);\n"
         @"      }\n"
         @"    } else if (action === 'stop') {\n"
-        @"      desiredPlaying = false;\n"
-        @"      active = false;\n"
         @"      stopRetry();\n"
         @"      stopTelemetry();\n"
+        @"      stopPrebufferTimers();\n"
+        @"      setMode('idle');\n"
+        @"      desiredPlaying = false;\n"
+        @"      active = false;\n"
+        @"      didEmitEnded = false;\n"
+        @"      hasStartedTarget = false;\n"
+        @"      currentGen = 0;\n"
+        @"      targetVideoId = '';\n"
+        @"      prebufferVideoId = '';\n"
+        @"      prebufferLoadIssued = false;\n"
+        @"      prebufferIssuedAt = 0;\n"
+        @"      prebufferSameTrackReload = false;\n"
+        @"      hardMute(player, video);\n"
         @"      stopPlaybackHard(player, video);\n"
         @"    } else if (action === 'seek') {\n"
         @"      var secs = (typeof cmd.seconds === 'number' && isFinite(cmd.seconds) && cmd.seconds >= 0) ? cmd.seconds : 0;\n"
         @"      if ((didEmitEnded || !active) && (currentGen !== 0 || targetVideoId)) {\n"
+        @"        setMode('active');\n"
         @"        didEmitEnded = false;\n"
         @"        active = true;\n"
+        @"        applyVolumeAndMute(player, video);\n"
+        @"        applyEq(video);\n"
         @"        if (desiredPlaying) {\n"
         @"          startTelemetry();\n"
         @"        }\n"
+        @"      }\n"
+        @"      if (mode !== 'active') {\n"
+        @"        return;\n"
         @"      }\n"
         @"      try {\n"
         @"        if (player && typeof player.seekTo === 'function') {\n"
@@ -939,13 +1449,24 @@ static NSString *muzak_controller_script(void) {
         @"    } else if (action === 'setEq') {\n"
         @"      if (cmd.eq && typeof cmd.eq === 'object') {\n"
         @"        eq = cmd.eq;\n"
-        @"        applyEq(video);\n"
+        @"        if (mode === 'active') applyEq(video);\n"
         @"      }\n"
         @"    } else if (action === 'teardown') {\n"
-        @"      desiredPlaying = false;\n"
-        @"      active = false;\n"
         @"      stopRetry();\n"
         @"      stopTelemetry();\n"
+        @"      stopPrebufferTimers();\n"
+        @"      setMode('idle');\n"
+        @"      desiredPlaying = false;\n"
+        @"      active = false;\n"
+        @"      didEmitEnded = false;\n"
+        @"      hasStartedTarget = false;\n"
+        @"      currentGen = 0;\n"
+        @"      targetVideoId = '';\n"
+        @"      prebufferVideoId = '';\n"
+        @"      prebufferLoadIssued = false;\n"
+        @"      prebufferIssuedAt = 0;\n"
+        @"      prebufferSameTrackReload = false;\n"
+        @"      hardMute(player, video);\n"
         @"      stopPlaybackHard(player, video);\n"
         @"      try { if (audioCtx && typeof audioCtx.close === 'function') audioCtx.close(); } catch (_) {}\n"
         @"      audioCtx = null;\n"
@@ -1024,6 +1545,41 @@ static NSString *muzak_controller_script(void) {
 
 @end
 
+typedef NS_ENUM(NSInteger, MuzakDeckPrebufferState) {
+    MuzakDeckPrebufferStateIdle = 0,
+    MuzakDeckPrebufferStateBooting = 1,
+    MuzakDeckPrebufferStatePrebuffering = 2,
+    MuzakDeckPrebufferStateReady = 3,
+};
+
+@interface MuzakWebKitDeck : NSObject
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, strong, nullable) WKWebView *webView;
+@property (nonatomic, assign) BOOL pageLoaded;
+@property (nonatomic, assign) BOOL isNavigatingToHome;
+@property (nonatomic, assign) MuzakDeckPrebufferState prebufferState;
+@property (nonatomic, copy, nullable) NSString *prebufferVideoId;
+@property (nonatomic, assign) uint64_t prebufferSeq;
+@property (nonatomic, copy, nullable) NSString *pendingPrebufferVideoId;
+- (instancetype)initWithName:(NSString *)name;
+@end
+
+@implementation MuzakWebKitDeck
+
+- (instancetype)initWithName:(NSString *)name {
+    self = [super init];
+    if (self != nil) {
+        _name = [name copy];
+        _pageLoaded = NO;
+        _isNavigatingToHome = NO;
+        _prebufferState = MuzakDeckPrebufferStateIdle;
+        _prebufferSeq = 0;
+    }
+    return self;
+}
+
+@end
+
 @interface MuzakWebKitPlayer : NSObject <WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate, WKHTTPCookieStoreObserver> {
 @public
     os_unfair_lock _cbLock;
@@ -1033,7 +1589,9 @@ static NSString *muzak_controller_script(void) {
     BOOL _isDestroyed;
 }
 @property (nonatomic, strong, nullable) MuzakSilentWebWindow *hostWindow;
-@property (nonatomic, strong, nullable) WKWebView *webView;
+@property (nonatomic, strong) MuzakWebKitDeck *activeDeck;
+@property (nonatomic, strong) MuzakWebKitDeck *standbyDeck;
+@property (nonatomic, assign) BOOL wantsPrewarm;
 @property (nonatomic, strong, nullable) NSWindow *loginWindow;
 @property (nonatomic, strong, nullable) WKWebView *loginWebView;
 @property (nonatomic, strong, nullable) MuzakWeakCookieStoreObserver *cookieObserver;
@@ -1044,7 +1602,6 @@ static NSString *muzak_controller_script(void) {
 @property (nonatomic, assign) BOOL loginSawNonYtmNavigation;
 @property (nonatomic, assign) BOOL isClearingCookies;
 @property (nonatomic, assign) uint64_t clearCookiesSeq;
-@property (nonatomic, assign) BOOL pageLoaded;
 @property (nonatomic, assign) NSInteger cookieSeedPendingCount;
 @property (nonatomic, assign) uint64_t cookieSeedGeneration;
 @property (nonatomic, assign) uint64_t cookieSeedTimedOutGeneration;
@@ -1071,12 +1628,14 @@ static NSString *muzak_controller_script(void) {
         _ctx = ctx;
         _ctxRelease = ctxRelease;
         _isDestroyed = NO;
+        _activeDeck = [[MuzakWebKitDeck alloc] initWithName:@"DeckA"];
+        _standbyDeck = [[MuzakWebKitDeck alloc] initWithName:@"DeckB"];
+        _wantsPrewarm = NO;
         _cookieSyncDebounceSeq = 0;
         _lastEmittedFromLogin = NO;
         _loginSawNonYtmNavigation = NO;
         _isClearingCookies = NO;
         _clearCookiesSeq = 0;
-        _pageLoaded = NO;
         _cookieSeedPendingCount = 0;
         _cookieSeedGeneration = 0;
         _cookieSeedTimedOutGeneration = 0;
@@ -1150,9 +1709,13 @@ static NSString *muzak_controller_script(void) {
 }
 
 - (WKHTTPCookieStore *)activeCookieStoreOnMain {
-    return self.webView != nil
-        ? self.webView.configuration.websiteDataStore.httpCookieStore
-        : [WKWebsiteDataStore defaultDataStore].httpCookieStore;
+    if (self.activeDeck.webView != nil) {
+        return self.activeDeck.webView.configuration.websiteDataStore.httpCookieStore;
+    }
+    if (self.standbyDeck.webView != nil) {
+        return self.standbyDeck.webView.configuration.websiteDataStore.httpCookieStore;
+    }
+    return [WKWebsiteDataStore defaultDataStore].httpCookieStore;
 }
 
 - (void)ensureCookieObserverOnMain {
@@ -1233,12 +1796,43 @@ static NSString *muzak_controller_script(void) {
     }];
 }
 
-- (void)ensureWebViewOnMain {
-    if ([self isDestroyed]) {
+- (void)ensureHostWindowOnMain {
+    if ([self isDestroyed] || self.hostWindow != nil) {
         return;
     }
-    if (self.webView != nil) {
+    NSRect winFrame = NSMakeRect(-10000.0, -10000.0, 320.0, 180.0);
+    MuzakSilentWebWindow *hostWindow =
+        [[MuzakSilentWebWindow alloc] initWithContentRect:winFrame
+                                                styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    hostWindow.alphaValue = 0.0;
+    hostWindow.ignoresMouseEvents = YES;
+    hostWindow.opaque = NO;
+    hostWindow.releasedWhenClosed = NO;
+    hostWindow.hasShadow = NO;
+    hostWindow.excludedFromWindowsMenu = YES;
+    hostWindow.collectionBehavior =
+        NSWindowCollectionBehaviorIgnoresCycle |
+        NSWindowCollectionBehaviorTransient |
+        NSWindowCollectionBehaviorStationary;
+
+    NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 320.0, 180.0)];
+    hostWindow.contentView = container;
+    [hostWindow orderBack:nil];
+    self.hostWindow = hostWindow;
+}
+
+- (void)ensureDeckWebViewOnMain:(MuzakWebKitDeck *)deck {
+    if ([self isDestroyed] || deck == nil) {
+        return;
+    }
+    if (deck.webView != nil) {
         [self ensureCookieObserverOnMain];
+        return;
+    }
+    [self ensureHostWindowOnMain];
+    if (self.hostWindow == nil || self.hostWindow.contentView == nil) {
         return;
     }
 
@@ -1266,40 +1860,21 @@ static NSString *muzak_controller_script(void) {
     NSRect webFrame = NSMakeRect(0.0, 0.0, 320.0, 180.0);
     WKWebView *webView = [[WKWebView alloc] initWithFrame:webFrame configuration:config];
     webView.navigationDelegate = self;
+    [self.hostWindow.contentView addSubview:webView];
 
-    NSRect winFrame = NSMakeRect(-10000.0, -10000.0, 320.0, 180.0);
-    MuzakSilentWebWindow *hostWindow =
-        [[MuzakSilentWebWindow alloc] initWithContentRect:winFrame
-                                                styleMask:NSWindowStyleMaskBorderless
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-    hostWindow.alphaValue = 0.0;
-    hostWindow.ignoresMouseEvents = YES;
-    hostWindow.opaque = NO;
-    hostWindow.releasedWhenClosed = NO;
-    hostWindow.hasShadow = NO;
-    hostWindow.excludedFromWindowsMenu = YES;
-    hostWindow.collectionBehavior =
-        NSWindowCollectionBehaviorIgnoresCycle |
-        NSWindowCollectionBehaviorTransient |
-        NSWindowCollectionBehaviorStationary;
-    hostWindow.contentView = webView;
-    [hostWindow orderBack:nil];
-
-    self.webView = webView;
-    self.hostWindow = hostWindow;
+    deck.webView = webView;
     [self ensureCookieObserverOnMain];
 }
 
-- (BOOL)isWebViewOnYtmHost {
-    if (self.webView == nil || self.webView.URL == nil || self.webView.URL.host == nil) {
+- (BOOL)isDeckOnYtmHost:(MuzakWebKitDeck *)deck {
+    if (deck == nil || deck.webView == nil || deck.webView.URL == nil || deck.webView.URL.host == nil) {
         return NO;
     }
-    return [self.webView.URL.host caseInsensitiveCompare:kMuzakYtmHost] == NSOrderedSame;
+    return [deck.webView.URL.host caseInsensitiveCompare:kMuzakYtmHost] == NSOrderedSame;
 }
 
-- (void)dispatchCommandOnMain:(NSDictionary *)command {
-    if ([self isDestroyed] || self.webView == nil) {
+- (void)dispatchCommandOnMain:(NSDictionary *)command toDeck:(MuzakWebKitDeck *)deck {
+    if ([self isDestroyed] || deck == nil || deck.webView == nil) {
         return;
     }
     NSString *json = muzak_serialize_js_json(command);
@@ -1307,14 +1882,220 @@ static NSString *muzak_controller_script(void) {
         return;
     }
     NSString *js = [NSString stringWithFormat:@"window.__muzakPlayer && window.__muzakPlayer.dispatch(%@);", json];
-    [self.webView evaluateJavaScript:js completionHandler:nil];
+    [deck.webView evaluateJavaScript:js completionHandler:nil];
 }
 
-- (void)navigateToVideoOnMain:(NSString *)videoId generation:(uint64_t)generation {
+- (void)dispatchCommandToActiveOnMain:(NSDictionary *)command {
+    [self dispatchCommandOnMain:command toDeck:self.activeDeck];
+}
+
+- (void)silenceDeckOnMain:(MuzakWebKitDeck *)deck
+                   action:(NSString *)action
+               completion:(void (^ _Nullable)(void))completion {
+    if (deck == nil || deck.webView == nil) {
+        if (completion != nil) {
+            completion();
+        }
+        return;
+    }
+    NSString *cmdJson = muzak_serialize_js_json(@{ @"action": action });
+    NSString *dispatchPart = cmdJson != nil
+        ? [NSString stringWithFormat:@"try{if(window.__muzakPlayer){window.__muzakPlayer.dispatch(%@);}}catch(_){}", cmdJson]
+        : @"";
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){"
+        @"try{window.__muzakAllowAudio=false;window.__muzakPrebuffering=false;}catch(_){}"
+        @"%@"
+        @"try{var p=document.getElementById('movie_player');if(p){"
+        @"try{if(typeof p.mute==='function')p.mute();}catch(_){}"
+        @"try{if(typeof p.setVolume==='function')p.setVolume(0);}catch(_){}"
+        @"try{if(typeof p.pauseVideo==='function')p.pauseVideo();}catch(_){}"
+        @"try{if(typeof p.stopVideo==='function')p.stopVideo();}catch(_){}"
+        @"}}catch(_){}"
+        @"try{var els=document.querySelectorAll('video,audio');for(var i=0;i<els.length;i++){"
+        @"try{els[i].muted=true;els[i].volume=0;if(typeof els[i].pause==='function')els[i].pause();}catch(_){}"
+        @"}}catch(_){}"
+        @"})();",
+        dispatchPart];
+    [deck.webView evaluateJavaScript:js completionHandler:^(id _Nullable result, NSError * _Nullable error) {
+        (void)result;
+        (void)error;
+        if (completion != nil) {
+            muzak_run_on_main(completion);
+        }
+    }];
+}
+
+- (void)silenceDeckOnMain:(MuzakWebKitDeck *)deck completion:(void (^ _Nullable)(void))completion {
+    [self silenceDeckOnMain:deck action:@"standbyIdle" completion:completion];
+}
+
+- (BOOL)isVideoIdActiveOrPendingOnMain:(NSString *)validVideoId {
+    if (validVideoId == nil || validVideoId.length == 0) {
+        return NO;
+    }
+    NSString *pendingVideoId = self.pendingLoad != nil ? self.pendingLoad[@"videoId"] : nil;
+    if (pendingVideoId != nil && [pendingVideoId isEqualToString:validVideoId]) {
+        return YES;
+    }
+    if (self.latestDesiredPlaying &&
+        self.currentVideoId != nil &&
+        [self.currentVideoId isEqualToString:validVideoId]) {
+        return YES;
+    }
+    return NO;
+}
+
+- (void)resetStandbyDeckOnMain:(BOOL)clearPendingPrebuffer {
+    MuzakWebKitDeck *deck = self.standbyDeck;
+    if (deck == nil) {
+        return;
+    }
+    deck.prebufferSeq += 1;
+    deck.prebufferState = MuzakDeckPrebufferStateIdle;
+    deck.prebufferVideoId = nil;
+    if (clearPendingPrebuffer) {
+        deck.pendingPrebufferVideoId = nil;
+    }
+    if (deck.pageLoaded && deck.webView != nil) {
+        [self dispatchCommandOnMain:@{ @"action": @"standbyIdle" } toDeck:deck];
+    }
+}
+
+- (void)startPrebufferOnStandbyOnMain:(NSString *)validVideoId {
+    if ([self isDestroyed] || validVideoId == nil || validVideoId.length == 0) {
+        return;
+    }
+    MuzakWebKitDeck *standby = self.standbyDeck;
+    if (standby == nil) {
+        return;
+    }
+    if (!standby.pageLoaded || ![self isDeckOnYtmHost:standby]) {
+        standby.pendingPrebufferVideoId = validVideoId;
+        [self ensureStandbyDeckBootedOnMain];
+        return;
+    }
+    standby.prebufferSeq += 1;
+    standby.prebufferState = MuzakDeckPrebufferStatePrebuffering;
+    standby.prebufferVideoId = validVideoId;
+    standby.pendingPrebufferVideoId = nil;
+    [self dispatchCommandOnMain:@{
+        @"action": @"prebuffer",
+        @"videoId": validVideoId,
+        @"seq": @(standby.prebufferSeq),
+    } toDeck:standby];
+}
+
+- (void)ensureStandbyDeckBootedOnMain {
+    if ([self isDestroyed] || self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
+        return;
+    }
+    MuzakWebKitDeck *standby = self.standbyDeck;
+    if (standby == nil) {
+        return;
+    }
+    [self ensureDeckWebViewOnMain:standby];
+    if (standby.webView == nil) {
+        return;
+    }
+    if (standby.pageLoaded && [self isDeckOnYtmHost:standby]) {
+        NSString *pendingVid = standby.pendingPrebufferVideoId;
+        if (pendingVid != nil) {
+            if ([self isVideoIdActiveOrPendingOnMain:pendingVid]) {
+                standby.pendingPrebufferVideoId = nil;
+            } else {
+                [self startPrebufferOnStandbyOnMain:pendingVid];
+            }
+        }
+        return;
+    }
+    if (standby.isNavigatingToHome) {
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:@"https://music.youtube.com"];
+    if (url == nil) {
+        return;
+    }
+    standby.isNavigatingToHome = YES;
+    standby.pageLoaded = NO;
+    standby.prebufferState = MuzakDeckPrebufferStateBooting;
+    standby.prebufferVideoId = nil;
+    [standby.webView loadRequest:[NSURLRequest requestWithURL:url]];
+}
+
+- (void)startPrewarmIfNeededOnMain {
+    if ([self isDestroyed] || self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
+        return;
+    }
+    [self ensureDeckWebViewOnMain:self.activeDeck];
+    if (self.pendingLoad == nil &&
+        !self.activeDeck.pageLoaded &&
+        !self.activeDeck.isNavigatingToHome &&
+        self.activeDeck.webView != nil &&
+        self.activeDeck.webView.URL == nil) {
+        NSURL *url = [NSURL URLWithString:@"https://music.youtube.com"];
+        if (url != nil) {
+            self.activeDeck.isNavigatingToHome = YES;
+            self.activeDeck.pageLoaded = NO;
+            [self.activeDeck.webView loadRequest:[NSURLRequest requestWithURL:url]];
+        }
+    }
+    if (self.activeDeck.pageLoaded && [self isDeckOnYtmHost:self.activeDeck]) {
+        [self ensureStandbyDeckBootedOnMain];
+    }
+}
+
+- (void)prewarmOnMain {
     if ([self isDestroyed]) {
         return;
     }
-    [self ensureWebViewOnMain];
+    self.wantsPrewarm = YES;
+    [self ensureCookieObserverOnMain];
+    if (self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
+        return;
+    }
+    [self startPrewarmIfNeededOnMain];
+}
+
+- (void)prebufferOnMain:(NSString *)videoId {
+    if ([self isDestroyed]) {
+        return;
+    }
+    NSString *validVideoId = muzak_validate_video_id(videoId);
+    if (validVideoId == nil) {
+        return;
+    }
+    if ([self isVideoIdActiveOrPendingOnMain:validVideoId]) {
+        return;
+    }
+    MuzakWebKitDeck *standby = self.standbyDeck;
+    if ((standby.prebufferState == MuzakDeckPrebufferStatePrebuffering ||
+         standby.prebufferState == MuzakDeckPrebufferStateReady) &&
+        standby.prebufferVideoId != nil &&
+        [standby.prebufferVideoId isEqualToString:validVideoId]) {
+        return;
+    }
+    if (standby.pendingPrebufferVideoId != nil &&
+        [standby.pendingPrebufferVideoId isEqualToString:validVideoId]) {
+        return;
+    }
+    if (self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
+        standby.pendingPrebufferVideoId = validVideoId;
+        return;
+    }
+    if (standby.pageLoaded && [self isDeckOnYtmHost:standby]) {
+        [self startPrebufferOnStandbyOnMain:validVideoId];
+    } else {
+        standby.pendingPrebufferVideoId = validVideoId;
+        [self ensureStandbyDeckBootedOnMain];
+    }
+}
+
+- (void)navigateActiveDeckToVideoOnMain:(NSString *)videoId generation:(uint64_t)generation {
+    if ([self isDestroyed]) {
+        return;
+    }
+    [self ensureDeckWebViewOnMain:self.activeDeck];
     NSString *validVideoId = muzak_validate_video_id(videoId);
     if (validVideoId == nil) {
         NSString *reportedId = videoId != nil
@@ -1337,32 +2118,48 @@ static NSString *muzak_controller_script(void) {
         });
         return;
     }
-    self.pageLoaded = NO;
+    self.activeDeck.pageLoaded = NO;
+    self.activeDeck.isNavigatingToHome = NO;
     NSURLRequest *request = [NSURLRequest requestWithURL:url];
-    [self.webView loadRequest:request];
+    [self.activeDeck.webView loadRequest:request];
 }
 
 - (void)flushPendingLoadAfterCookiesOnMain {
     if ([self isDestroyed]) {
         return;
     }
-    if (self.cookieSeedPendingCount > 0 || self.isClearingCookies || self.pendingLoad == nil) {
+    if (self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
         return;
     }
-    if (self.needsNavigationAfterCookies) {
-        self.needsNavigationAfterCookies = NO;
-        NSString *videoId = self.pendingLoad[@"videoId"];
-        uint64_t gen = [self.pendingLoad[@"generation"] unsignedLongLongValue];
-        [self navigateToVideoOnMain:videoId generation:gen];
-    } else if (self.pageLoaded && [self isWebViewOnYtmHost]) {
-        NSMutableDictionary *cmd = [self.pendingLoad mutableCopy];
-        cmd[@"volume"] = @(self.latestVolume);
-        cmd[@"muted"] = @(self.latestMuted);
-        cmd[@"eq"] = self.latestEq;
-        cmd[@"desiredPlaying"] = @(self.latestDesiredPlaying);
-        self.loadSequence += 1;
-        self.pendingLoad = nil;
-        [self dispatchCommandOnMain:cmd];
+    if (self.pendingLoad != nil) {
+        if (self.needsNavigationAfterCookies) {
+            self.needsNavigationAfterCookies = NO;
+            NSString *videoId = self.pendingLoad[@"videoId"];
+            uint64_t gen = [self.pendingLoad[@"generation"] unsignedLongLongValue];
+            [self navigateActiveDeckToVideoOnMain:videoId generation:gen];
+        } else if (self.activeDeck.pageLoaded && [self isDeckOnYtmHost:self.activeDeck]) {
+            NSMutableDictionary *cmd = [self.pendingLoad mutableCopy];
+            cmd[@"volume"] = @(self.latestVolume);
+            cmd[@"muted"] = @(self.latestMuted);
+            cmd[@"eq"] = self.latestEq;
+            cmd[@"desiredPlaying"] = @(self.latestDesiredPlaying);
+            self.loadSequence += 1;
+            self.pendingLoad = nil;
+            [self dispatchCommandToActiveOnMain:cmd];
+        }
+    }
+    if (self.wantsPrewarm) {
+        [self startPrewarmIfNeededOnMain];
+    }
+    NSString *pendingPrebuffer = self.standbyDeck.pendingPrebufferVideoId;
+    if (pendingPrebuffer != nil) {
+        if ([self isVideoIdActiveOrPendingOnMain:pendingPrebuffer]) {
+            self.standbyDeck.pendingPrebufferVideoId = nil;
+        } else if (self.standbyDeck.pageLoaded && [self isDeckOnYtmHost:self.standbyDeck]) {
+            [self startPrebufferOnStandbyOnMain:pendingPrebuffer];
+        } else {
+            [self ensureStandbyDeckBootedOnMain];
+        }
     }
 }
 
@@ -1381,6 +2178,7 @@ static NSString *muzak_controller_script(void) {
         if (cookies.count == 0) {
             return;
         }
+        [self resetStandbyDeckOnMain:YES];
         self.clearCookiesSeq += 1;
         self.isClearingCookies = NO;
         self.cookieSyncDebounceSeq += 1;
@@ -1552,6 +2350,7 @@ static NSString *muzak_controller_script(void) {
     if ([self isDestroyed]) {
         return;
     }
+    [self resetStandbyDeckOnMain:YES];
     self.isClearingCookies = YES;
     self.clearCookiesSeq += 1;
     uint64_t clearSeq = self.clearCookiesSeq;
@@ -1651,36 +2450,138 @@ static NSString *muzak_controller_script(void) {
     self.latestDesiredPlaying = YES;
     self.latestEq = eqDict;
 
-    [self ensureWebViewOnMain];
+    BOOL canFlipToStandby =
+        self.cookieSeedPendingCount == 0 &&
+        !self.isClearingCookies &&
+        self.standbyDeck.pageLoaded &&
+        [self isDeckOnYtmHost:self.standbyDeck] &&
+        (self.standbyDeck.prebufferState == MuzakDeckPrebufferStateReady ||
+         self.standbyDeck.prebufferState == MuzakDeckPrebufferStatePrebuffering) &&
+        self.standbyDeck.prebufferVideoId != nil &&
+        [self.standbyDeck.prebufferVideoId isEqualToString:validVideoId];
 
-    BOOL canUseSpaFastPath = self.pageLoaded && [self isWebViewOnYtmHost];
-    NSMutableDictionary *cmd = [@{
-        @"action": @"loadTrack",
-        @"generation": @(generation),
-        @"videoId": validVideoId,
-        @"volume": @(clampedVol),
-        @"muted": @(muted),
-        @"eq": eqDict,
-        @"desiredPlaying": @(YES),
-        @"alreadyNavigated": @(!canUseSpaFastPath),
-    } mutableCopy];
+    if (canFlipToStandby) {
+        self.pendingLoad = nil;
+        self.needsNavigationAfterCookies = NO;
 
+        uint64_t expectedSeq = self.loadSequence;
+        MuzakWebKitDeck *oldActive = self.activeDeck;
+        MuzakWebKitDeck *promoted = self.standbyDeck;
+
+        oldActive.isNavigatingToHome = NO;
+        oldActive.prebufferSeq += 1;
+        oldActive.prebufferState = MuzakDeckPrebufferStateIdle;
+        oldActive.prebufferVideoId = nil;
+        oldActive.pendingPrebufferVideoId = nil;
+
+        self.activeDeck = promoted;
+        self.standbyDeck = oldActive;
+
+        promoted.prebufferSeq += 1;
+        promoted.prebufferState = MuzakDeckPrebufferStateIdle;
+        promoted.prebufferVideoId = nil;
+        promoted.pendingPrebufferVideoId = nil;
+
+        __block BOOL dispatched = NO;
+        void (^dispatchActivate)(void) = ^{
+            if (dispatched || [self isDestroyed] || self.loadSequence != expectedSeq || self.activeDeck != promoted) {
+                return;
+            }
+            dispatched = YES;
+            NSDictionary *activateCmd = @{
+                @"action": @"activate",
+                @"generation": @(generation),
+                @"videoId": validVideoId,
+                @"volume": @(self.latestVolume),
+                @"muted": @(self.latestMuted),
+                @"eq": self.latestEq,
+                @"desiredPlaying": @(self.latestDesiredPlaying),
+            };
+            [self dispatchCommandOnMain:activateCmd toDeck:promoted];
+        };
+
+        [self silenceDeckOnMain:oldActive completion:^{
+            if (![self isDestroyed] && oldActive == self.standbyDeck) {
+                if (!oldActive.pageLoaded && !oldActive.isNavigatingToHome && oldActive.webView != nil) {
+                    [oldActive.webView stopLoading];
+                }
+                if (!oldActive.pageLoaded || ![self isDeckOnYtmHost:oldActive]) {
+                    [self ensureStandbyDeckBootedOnMain];
+                }
+            }
+            dispatchActivate();
+        }];
+
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+            dispatch_get_main_queue(),
+            ^{
+                dispatchActivate();
+            });
+        return;
+    }
+
+    BOOL standbyMatchesCurrent =
+        (self.standbyDeck.prebufferVideoId != nil &&
+         [self.standbyDeck.prebufferVideoId isEqualToString:validVideoId]) ||
+        (self.standbyDeck.pendingPrebufferVideoId != nil &&
+         [self.standbyDeck.pendingPrebufferVideoId isEqualToString:validVideoId]);
+    if (standbyMatchesCurrent) {
+        [self resetStandbyDeckOnMain:YES];
+    }
+
+    [self ensureDeckWebViewOnMain:self.activeDeck];
+
+    BOOL canUseSpaFastPath = self.activeDeck.pageLoaded && [self isDeckOnYtmHost:self.activeDeck];
     if (canUseSpaFastPath) {
+        NSMutableDictionary *cmd = [@{
+            @"action": @"loadTrack",
+            @"generation": @(generation),
+            @"videoId": validVideoId,
+            @"volume": @(clampedVol),
+            @"muted": @(muted),
+            @"eq": eqDict,
+            @"desiredPlaying": @(YES),
+            @"alreadyNavigated": @(NO),
+        } mutableCopy];
         if (self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
             self.pendingLoad = cmd;
             self.needsNavigationAfterCookies = NO;
         } else {
             self.pendingLoad = nil;
             self.needsNavigationAfterCookies = NO;
-            [self dispatchCommandOnMain:cmd];
+            [self dispatchCommandToActiveOnMain:cmd];
         }
+    } else if (self.activeDeck.isNavigatingToHome) {
+        NSMutableDictionary *cmd = [@{
+            @"action": @"loadTrack",
+            @"generation": @(generation),
+            @"videoId": validVideoId,
+            @"volume": @(clampedVol),
+            @"muted": @(muted),
+            @"eq": eqDict,
+            @"desiredPlaying": @(YES),
+            @"alreadyNavigated": @(NO),
+        } mutableCopy];
+        self.pendingLoad = cmd;
+        self.needsNavigationAfterCookies = NO;
     } else {
+        NSMutableDictionary *cmd = [@{
+            @"action": @"loadTrack",
+            @"generation": @(generation),
+            @"videoId": validVideoId,
+            @"volume": @(clampedVol),
+            @"muted": @(muted),
+            @"eq": eqDict,
+            @"desiredPlaying": @(YES),
+            @"alreadyNavigated": @(YES),
+        } mutableCopy];
         self.pendingLoad = cmd;
         if (self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
             self.needsNavigationAfterCookies = YES;
         } else {
             self.needsNavigationAfterCookies = NO;
-            [self navigateToVideoOnMain:validVideoId generation:generation];
+            [self navigateActiveDeckToVideoOnMain:validVideoId generation:generation];
         }
     }
 }
@@ -1693,8 +2594,8 @@ static NSString *muzak_controller_script(void) {
     if (self.pendingLoad != nil) {
         self.pendingLoad[@"desiredPlaying"] = @(YES);
     }
-    if (self.pageLoaded) {
-        [self dispatchCommandOnMain:@{ @"action": @"play" }];
+    if (self.activeDeck.pageLoaded) {
+        [self dispatchCommandToActiveOnMain:@{ @"action": @"play" }];
     }
 }
 
@@ -1706,8 +2607,8 @@ static NSString *muzak_controller_script(void) {
     if (self.pendingLoad != nil) {
         self.pendingLoad[@"desiredPlaying"] = @(NO);
     }
-    if (self.pageLoaded) {
-        [self dispatchCommandOnMain:@{ @"action": @"pause" }];
+    if (self.activeDeck.pageLoaded) {
+        [self dispatchCommandToActiveOnMain:@{ @"action": @"pause" }];
     }
 }
 
@@ -1717,13 +2618,19 @@ static NSString *muzak_controller_script(void) {
     }
     self.latestDesiredPlaying = NO;
     self.loadSequence += 1;
+    self.currentGeneration = 0;
+    self.currentVideoId = nil;
     self.pendingLoad = nil;
     self.needsNavigationAfterCookies = NO;
-    if (self.pageLoaded) {
-        [self dispatchCommandOnMain:@{ @"action": @"stop" }];
+    if (!self.activeDeck.pageLoaded && self.activeDeck.isNavigatingToHome) {
+        // Leave the launch prewarm boot of music.youtube.com intact when no track is active.
     } else {
-        [self.webView stopLoading];
+        [self silenceDeckOnMain:self.activeDeck action:@"stop" completion:nil];
+        if (!self.activeDeck.pageLoaded && self.activeDeck.webView != nil) {
+            [self.activeDeck.webView stopLoading];
+        }
     }
+    [self resetStandbyDeckOnMain:YES];
 }
 
 - (void)seekOnMain:(double)seconds {
@@ -1731,8 +2638,8 @@ static NSString *muzak_controller_script(void) {
         return;
     }
     double clamped = (isfinite(seconds) && seconds >= 0.0) ? seconds : 0.0;
-    if (self.pageLoaded) {
-        [self dispatchCommandOnMain:@{ @"action": @"seek", @"seconds": @(clamped) }];
+    if (self.activeDeck.pageLoaded) {
+        [self dispatchCommandToActiveOnMain:@{ @"action": @"seek", @"seconds": @(clamped) }];
     }
 }
 
@@ -1745,8 +2652,8 @@ static NSString *muzak_controller_script(void) {
     if (self.pendingLoad != nil) {
         self.pendingLoad[@"volume"] = @(clamped);
     }
-    if (self.pageLoaded) {
-        [self dispatchCommandOnMain:@{ @"action": @"setVolume", @"volume": @(clamped) }];
+    if (self.activeDeck.pageLoaded) {
+        [self dispatchCommandToActiveOnMain:@{ @"action": @"setVolume", @"volume": @(clamped) }];
     }
 }
 
@@ -1758,8 +2665,8 @@ static NSString *muzak_controller_script(void) {
     if (self.pendingLoad != nil) {
         self.pendingLoad[@"muted"] = @(muted);
     }
-    if (self.pageLoaded) {
-        [self dispatchCommandOnMain:@{ @"action": @"setMuted", @"muted": @(muted) }];
+    if (self.activeDeck.pageLoaded) {
+        [self dispatchCommandToActiveOnMain:@{ @"action": @"setMuted", @"muted": @(muted) }];
     }
 }
 
@@ -1772,8 +2679,8 @@ static NSString *muzak_controller_script(void) {
     if (self.pendingLoad != nil) {
         self.pendingLoad[@"eq"] = eqDict;
     }
-    if (self.pageLoaded) {
-        [self dispatchCommandOnMain:@{ @"action": @"setEq", @"eq": eqDict }];
+    if (self.activeDeck.pageLoaded) {
+        [self dispatchCommandToActiveOnMain:@{ @"action": @"setEq", @"eq": eqDict }];
     }
 }
 
@@ -1828,10 +2735,35 @@ static NSString *muzak_controller_script(void) {
     self.loginWindow = loginWindow;
 }
 
+- (void)teardownDeckOnMain:(MuzakWebKitDeck *)deck {
+    if (deck == nil) {
+        return;
+    }
+    deck.pageLoaded = NO;
+    deck.isNavigatingToHome = NO;
+    deck.prebufferState = MuzakDeckPrebufferStateIdle;
+    deck.prebufferVideoId = nil;
+    deck.pendingPrebufferVideoId = nil;
+    deck.prebufferSeq += 1;
+
+    if (deck.webView != nil) {
+        NSString *teardownJson = muzak_serialize_js_json(@{ @"action": @"teardown" });
+        if (teardownJson != nil) {
+            NSString *js = [NSString stringWithFormat:@"window.__muzakPlayer && window.__muzakPlayer.dispatch(%@);", teardownJson];
+            [deck.webView evaluateJavaScript:js completionHandler:nil];
+        }
+        [deck.webView stopLoading];
+        deck.webView.navigationDelegate = nil;
+        [deck.webView.configuration.userContentController removeScriptMessageHandlerForName:kMuzakScriptHandlerName];
+        [deck.webView removeFromSuperview];
+        deck.webView = nil;
+    }
+}
+
 - (void)teardownOnMain {
+    self.wantsPrewarm = NO;
     self.pendingLoad = nil;
     self.needsNavigationAfterCookies = NO;
-    self.pageLoaded = NO;
     self.cookieSyncDebounceSeq += 1;
     self.clearCookiesSeq += 1;
     self.isClearingCookies = NO;
@@ -1848,17 +2780,8 @@ static NSString *muzak_controller_script(void) {
     self.observedCookieStore = nil;
     self.cookieObserver = nil;
 
-    if (self.webView != nil) {
-        NSString *teardownJson = muzak_serialize_js_json(@{ @"action": @"teardown" });
-        if (teardownJson != nil) {
-            NSString *js = [NSString stringWithFormat:@"window.__muzakPlayer && window.__muzakPlayer.dispatch(%@);", teardownJson];
-            [self.webView evaluateJavaScript:js completionHandler:nil];
-        }
-        [self.webView stopLoading];
-        self.webView.navigationDelegate = nil;
-        [self.webView.configuration.userContentController removeScriptMessageHandlerForName:kMuzakScriptHandlerName];
-        self.webView = nil;
-    }
+    [self teardownDeckOnMain:self.activeDeck];
+    [self teardownDeckOnMain:self.standbyDeck];
 
     if (self.hostWindow != nil) {
         self.hostWindow.contentView = nil;
@@ -1913,11 +2836,50 @@ static NSString *muzak_controller_script(void) {
     } else {
         return;
     }
-    if (!muzak_is_allowed_js_event_type(payload[@"type"])) {
+
+    if (message.webView == self.activeDeck.webView) {
+        if (!muzak_is_allowed_js_event_type(payload[@"type"])) {
+            return;
+        }
+        id genVal = payload[@"generation"];
+        if (self.currentGeneration == 0 ||
+            ![genVal isKindOfClass:[NSNumber class]] ||
+            [((NSNumber *)genVal) unsignedLongLongValue] != self.currentGeneration) {
+            return;
+        }
+        NSString *json = muzak_serialize_js_json(payload);
+        [self emitJsonString:json];
         return;
     }
-    NSString *json = muzak_serialize_js_json(payload);
-    [self emitJsonString:json];
+
+    if (message.webView == self.standbyDeck.webView) {
+        id typeVal = payload[@"type"];
+        if (![typeVal isKindOfClass:[NSString class]]) {
+            return;
+        }
+        NSString *eventType = (NSString *)typeVal;
+        id seqVal = payload[@"seq"];
+        uint64_t seq = [seqVal isKindOfClass:[NSNumber class]]
+            ? [((NSNumber *)seqVal) unsignedLongLongValue]
+            : 0;
+        if (seq == 0 || seq != self.standbyDeck.prebufferSeq) {
+            return;
+        }
+        if ([eventType isEqualToString:@"prebufferReady"]) {
+            id vidVal = payload[@"videoId"];
+            NSString *vid = [vidVal isKindOfClass:[NSString class]] ? (NSString *)vidVal : nil;
+            if (self.standbyDeck.prebufferState == MuzakDeckPrebufferStatePrebuffering &&
+                vid != nil &&
+                self.standbyDeck.prebufferVideoId != nil &&
+                [self.standbyDeck.prebufferVideoId isEqualToString:vid]) {
+                self.standbyDeck.prebufferState = MuzakDeckPrebufferStateReady;
+            }
+        } else if ([eventType isEqualToString:@"prebufferError"]) {
+            self.standbyDeck.prebufferState = MuzakDeckPrebufferStateIdle;
+            self.standbyDeck.prebufferVideoId = nil;
+        }
+        return;
+    }
 }
 
 #pragma mark - WKNavigationDelegate
@@ -1939,10 +2901,40 @@ static NSString *muzak_controller_script(void) {
         }
         return;
     }
-    if (webView != self.webView) {
+
+    if (webView == self.standbyDeck.webView) {
+        self.standbyDeck.isNavigatingToHome = NO;
+        if (![self isDeckOnYtmHost:self.standbyDeck]) {
+            self.standbyDeck.pageLoaded = NO;
+            self.standbyDeck.prebufferState = MuzakDeckPrebufferStateIdle;
+            self.standbyDeck.prebufferVideoId = nil;
+            self.standbyDeck.pendingPrebufferVideoId = nil;
+            self.standbyDeck.prebufferSeq += 1;
+            return;
+        }
+        self.standbyDeck.pageLoaded = YES;
+        self.standbyDeck.prebufferState = MuzakDeckPrebufferStateIdle;
+        self.standbyDeck.prebufferVideoId = nil;
+        [webView evaluateJavaScript:muzak_controller_script() completionHandler:nil];
+        [self dispatchCommandOnMain:@{ @"action": @"standbyIdle" } toDeck:self.standbyDeck];
+
+        NSString *pendingVid = self.standbyDeck.pendingPrebufferVideoId;
+        if (pendingVid != nil && self.cookieSeedPendingCount == 0 && !self.isClearingCookies) {
+            if ([self isVideoIdActiveOrPendingOnMain:pendingVid]) {
+                self.standbyDeck.pendingPrebufferVideoId = nil;
+            } else {
+                [self startPrebufferOnStandbyOnMain:pendingVid];
+            }
+        }
         return;
     }
-    if (![self isWebViewOnYtmHost]) {
+
+    if (webView != self.activeDeck.webView) {
+        return;
+    }
+    self.activeDeck.isNavigatingToHome = NO;
+    if (![self isDeckOnYtmHost:self.activeDeck]) {
+        self.activeDeck.pageLoaded = NO;
         if (self.pendingLoad != nil) {
             uint64_t gen = [self.pendingLoad[@"generation"] unsignedLongLongValue];
             NSString *vid = self.pendingLoad[@"videoId"];
@@ -1955,10 +2947,9 @@ static NSString *muzak_controller_script(void) {
         }
         return;
     }
-    self.pageLoaded = YES;
+    self.activeDeck.pageLoaded = YES;
     [self exportCookiesFromStoreOnMainWithFromLogin:NO allowUnchanged:NO];
 
-    uint64_t expectedSeq = self.loadSequence;
     NSMutableDictionary *pending = nil;
     if (self.pendingLoad != nil && self.cookieSeedPendingCount == 0 && !self.isClearingCookies) {
         pending = [self.pendingLoad mutableCopy];
@@ -1970,32 +2961,46 @@ static NSString *muzak_controller_script(void) {
     }
     BOOL unrequestedLoad = (pending == nil && self.pendingLoad == nil && !self.needsNavigationAfterCookies);
 
-    [webView evaluateJavaScript:muzak_controller_script() completionHandler:^(id _Nullable result, NSError * _Nullable error) {
-        (void)result;
-        (void)error;
-        if ([self isDestroyed] || self.loadSequence != expectedSeq) {
-            return;
-        }
-        if (pending != nil) {
-            pending[@"volume"] = @(self.latestVolume);
-            pending[@"muted"] = @(self.latestMuted);
-            pending[@"eq"] = self.latestEq;
-            pending[@"desiredPlaying"] = @(self.latestDesiredPlaying);
-            [self dispatchCommandOnMain:pending];
-        } else if (unrequestedLoad && self.pendingLoad == nil && !self.needsNavigationAfterCookies) {
-            [self dispatchCommandOnMain:@{ @"action": @"stop" }];
-        }
-    }];
+    [webView evaluateJavaScript:muzak_controller_script() completionHandler:nil];
+    if (pending != nil) {
+        [self dispatchCommandOnMain:pending toDeck:self.activeDeck];
+    } else if (unrequestedLoad) {
+        [self dispatchCommandOnMain:@{ @"action": @"standbyIdle" } toDeck:self.activeDeck];
+    }
+
+    if (self.wantsPrewarm && !self.isClearingCookies && self.cookieSeedPendingCount == 0) {
+        [self ensureStandbyDeckBootedOnMain];
+    }
 }
 
 - (void)webView:(WKWebView *)webView
     didFailNavigation:(WKNavigation *)navigation
             withError:(NSError *)error {
     (void)navigation;
-    if ([self isDestroyed] || webView != self.webView) {
+    if ([self isDestroyed]) {
+        return;
+    }
+    if (webView == self.standbyDeck.webView) {
+        if (error != nil && [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+            return;
+        }
+        self.standbyDeck.isNavigatingToHome = NO;
+        self.standbyDeck.pageLoaded = NO;
+        self.standbyDeck.prebufferState = MuzakDeckPrebufferStateIdle;
+        self.standbyDeck.prebufferVideoId = nil;
+        self.standbyDeck.pendingPrebufferVideoId = nil;
+        self.standbyDeck.prebufferSeq += 1;
+        return;
+    }
+    if (webView != self.activeDeck.webView) {
         return;
     }
     if (error != nil && [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+        return;
+    }
+    self.activeDeck.isNavigatingToHome = NO;
+    if (self.pendingLoad == nil && self.currentGeneration == 0) {
+        self.activeDeck.pageLoaded = NO;
         return;
     }
     uint64_t gen = self.pendingLoad != nil
@@ -2004,6 +3009,9 @@ static NSString *muzak_controller_script(void) {
     NSString *vid = self.pendingLoad != nil
         ? self.pendingLoad[@"videoId"]
         : self.currentVideoId;
+    self.activeDeck.pageLoaded = NO;
+    self.pendingLoad = nil;
+    self.needsNavigationAfterCookies = NO;
     NSString *desc = error.localizedDescription != nil ? error.localizedDescription : @"WebKit navigation failed";
     [self emitErrorForGeneration:gen videoId:vid message:desc];
 }
@@ -2012,10 +3020,30 @@ static NSString *muzak_controller_script(void) {
     didFailProvisionalNavigation:(WKNavigation *)navigation
                        withError:(NSError *)error {
     (void)navigation;
-    if ([self isDestroyed] || webView != self.webView) {
+    if ([self isDestroyed]) {
+        return;
+    }
+    if (webView == self.standbyDeck.webView) {
+        if (error != nil && [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+            return;
+        }
+        self.standbyDeck.isNavigatingToHome = NO;
+        self.standbyDeck.pageLoaded = NO;
+        self.standbyDeck.prebufferState = MuzakDeckPrebufferStateIdle;
+        self.standbyDeck.prebufferVideoId = nil;
+        self.standbyDeck.pendingPrebufferVideoId = nil;
+        self.standbyDeck.prebufferSeq += 1;
+        return;
+    }
+    if (webView != self.activeDeck.webView) {
         return;
     }
     if (error != nil && [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+        return;
+    }
+    self.activeDeck.isNavigatingToHome = NO;
+    if (self.pendingLoad == nil && self.currentGeneration == 0) {
+        self.activeDeck.pageLoaded = NO;
         return;
     }
     uint64_t gen = self.pendingLoad != nil
@@ -2024,6 +3052,9 @@ static NSString *muzak_controller_script(void) {
     NSString *vid = self.pendingLoad != nil
         ? self.pendingLoad[@"videoId"]
         : self.currentVideoId;
+    self.activeDeck.pageLoaded = NO;
+    self.pendingLoad = nil;
+    self.needsNavigationAfterCookies = NO;
     NSString *desc = error.localizedDescription != nil ? error.localizedDescription : @"WebKit provisional navigation failed";
     [self emitErrorForGeneration:gen videoId:vid message:desc];
 }
@@ -2265,6 +3296,34 @@ void muzak_webkit_open_login_window(void *handle) {
         MuzakWebKitPlayer *player = (__bridge MuzakWebKitPlayer *)handle;
         muzak_run_on_main(^{
             [player openLoginWindowOnMain];
+        });
+    }
+}
+
+void muzak_webkit_prewarm(void *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        MuzakWebKitPlayer *player = (__bridge MuzakWebKitPlayer *)handle;
+        muzak_run_on_main(^{
+            [player prewarmOnMain];
+        });
+    }
+}
+
+void muzak_webkit_prebuffer(void *handle, const char *video_id_utf8) {
+    if (handle == NULL || video_id_utf8 == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        MuzakWebKitPlayer *player = (__bridge MuzakWebKitPlayer *)handle;
+        NSString *videoId = [NSString stringWithUTF8String:video_id_utf8];
+        if (videoId == nil) {
+            return;
+        }
+        muzak_run_on_main(^{
+            [player prebufferOnMain:videoId];
         });
     }
 }

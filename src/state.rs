@@ -48,6 +48,27 @@ const COLLECTION_CACHE_CAPACITY: usize = 24;
 const NAV_HISTORY_CAPACITY: usize = 32;
 pub const INLINE_NAV_HOVER_ARM_DELAY: Duration = Duration::from_millis(320);
 const INLINE_NAV_HOVER_WAKE_KEY: WakeKey = WakeKey::new(0x494E_4C49_4E45_4E41);
+pub const TRACK_HOVER_PREBUFFER_DELAY: Duration = Duration::from_millis(150);
+pub const TRACK_HOVER_DIRECT_PREWARM_DELAY: Duration = Duration::from_millis(50);
+pub const WEBKIT_PREBUFFER_COOLDOWN: Duration = Duration::from_millis(300);
+pub const WEBKIT_QUEUE_NEXT_DELAY: Duration = Duration::from_millis(1500);
+pub const WEBKIT_QUEUE_REARM_REMAINING_SECS: f64 = 15.0;
+const TRACK_HOVER_PREBUFFER_WAKE_KEY: WakeKey = WakeKey::new(0x5452_4143_4B50_5245);
+const WEBKIT_QUEUE_NEXT_WAKE_KEY: WakeKey = WakeKey::new(0x574B_5155_4555_454E);
+
+#[derive(Clone, Debug)]
+struct PendingHoverPrebuffer {
+    provider: MusicProvider,
+    video_id: String,
+    started_at: Instant,
+    triggered: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingQueuePrebuffer {
+    video_id: String,
+    ready_at: Instant,
+}
 
 #[derive(Clone, Debug)]
 pub struct NavSnapshot {
@@ -283,6 +304,11 @@ pub struct AppState {
     pub eq_panel_open: bool,
     pub outputs: AudioOutputsSnapshot,
     pub speaker_picker_open: bool,
+    pending_hover_prebuffer: Option<PendingHoverPrebuffer>,
+    last_webkit_prebuffer_at: Option<Instant>,
+    last_webkit_prebuffer_video_id: Option<String>,
+    pending_queue_prebuffer: Option<PendingQueuePrebuffer>,
+    queue_end_rearm_done_for_track: Option<(String, String)>,
 
     // Responsive navigation
     pub compact_sidebar_open: bool,
@@ -480,6 +506,11 @@ impl AppState {
             eq_panel_open: false,
             outputs,
             speaker_picker_open: false,
+            pending_hover_prebuffer: None,
+            last_webkit_prebuffer_at: None,
+            last_webkit_prebuffer_video_id: None,
+            pending_queue_prebuffer: None,
+            queue_end_rearm_done_for_track: None,
 
             compact_sidebar_open: false,
 
@@ -935,6 +966,13 @@ impl AppState {
         }
         self.youtube_backend = backend;
         self.audio.set_youtube_backend(backend);
+        self.pending_hover_prebuffer = None;
+        self.pending_queue_prebuffer = None;
+        self.last_webkit_prebuffer_at = None;
+        self.last_webkit_prebuffer_video_id = None;
+        self.queue_end_rearm_done_for_track = None;
+        tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
+        tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
         if !self.is_demo_scene {
             self.saved_settings.youtube_backend = backend;
             self.persist_settings();
@@ -952,6 +990,7 @@ impl AppState {
                 self.playback = self.audio.snapshot();
                 self.sync_now_playing();
             }
+            self.audio.prewarm();
         }
     }
 
@@ -2248,6 +2287,8 @@ impl AppState {
                 self.sync_now_playing();
             }
 
+            self.poll_webkit_prebuffers(Instant::now(), Some(tx));
+
             if matches!(
                 self.playback.status,
                 PlaybackStatus::Playing | PlaybackStatus::Buffering
@@ -2635,9 +2676,7 @@ impl AppState {
                 playlist_id,
                 ..
             } => {
-                if !self.is_demo_scene {
-                    self.audio.prewarm_head(video_id.clone(), true);
-                }
+                self.prewarm_clipboard_track(&video_id, tx);
                 let bg_tx = self.bg_tx.clone();
                 let waker = self.waker.clone();
                 let vid = video_id.clone();
@@ -4712,6 +4751,8 @@ impl AppState {
                 if self.queue.is_empty() {
                     self.queue_index = None;
                     self.sync_current_track_source();
+                    self.pending_queue_prebuffer = None;
+                    self.queue_end_rearm_done_for_track = None;
                     self.audio.stop();
                     self.playback.status = PlaybackStatus::Stopped;
                     self.playback.position_secs = 0.0;
@@ -4752,6 +4793,8 @@ impl AppState {
             self.queue.clear();
             self.queue_sources.clear();
         }
+        self.pending_queue_prebuffer = None;
+        self.queue_end_rearm_done_for_track = None;
         self.sync_current_track_source();
     }
 
@@ -4761,6 +4804,8 @@ impl AppState {
         self.queue_sources.clear();
         self.queue_index = None;
         self.current_track_source = None;
+        self.pending_queue_prebuffer = None;
+        self.queue_end_rearm_done_for_track = None;
         self.stop();
     }
 
@@ -4862,6 +4907,8 @@ impl AppState {
     }
 
     pub fn stop(&mut self) {
+        self.pending_queue_prebuffer = None;
+        self.queue_end_rearm_done_for_track = None;
         self.scrub_preview_secs = None;
         self.playback.status = PlaybackStatus::Stopped;
         self.playback.position_secs = 0.0;
@@ -6221,6 +6268,8 @@ impl AppState {
                         {
                             self.audio.set_youtube_auth_forced(c);
                         }
+                        self.last_webkit_prebuffer_video_id = None;
+                        self.queue_end_rearm_done_for_track = None;
                         {
                             let cache = &mut self.ytm_cache;
                             cache.library = LibraryData::default();
@@ -6268,6 +6317,8 @@ impl AppState {
         if !self.is_demo_scene && !cfg!(test) {
             self.audio.clear_youtube_auth();
         }
+        self.last_webkit_prebuffer_video_id = None;
+        self.queue_end_rearm_done_for_track = None;
         {
             let cache = &mut self.ytm_cache;
             cache.home_shelves.clear();
@@ -8277,6 +8328,17 @@ impl AppState {
         if !is_same_track {
             self.last_replay_signal_at = None;
         }
+        self.queue_end_rearm_done_for_track = None;
+        if self.last_webkit_prebuffer_video_id.as_deref() == Some(track.video_id.as_str()) {
+            self.last_webkit_prebuffer_video_id = None;
+        }
+        if self
+            .pending_hover_prebuffer
+            .as_ref()
+            .is_some_and(|p| p.provider == track.provider && p.video_id == track.video_id)
+        {
+            self.pending_hover_prebuffer = None;
+        }
         self.scrub_preview_secs = None;
         self.playback.provider = track.provider;
         self.playback.track_id = Some(track.video_id.clone());
@@ -8300,8 +8362,293 @@ impl AppState {
         self.audio
             .play_track_for_provider(track.video_id, track.provider, track.duration_secs);
         self.sync_now_playing();
+        if self.audio.is_webkit_preferred() {
+            if self.has_next_track() {
+                self.prefetch_next_track();
+            } else {
+                self.pending_queue_prebuffer = None;
+            }
+        }
     }
 
+    fn track_hover_prebuffer_delay(&self) -> Duration {
+        if self.audio.is_webkit_preferred() {
+            TRACK_HOVER_PREBUFFER_DELAY
+        } else {
+            TRACK_HOVER_DIRECT_PREWARM_DELAY
+        }
+    }
+
+    pub fn handle_track_hover_prebuffer(
+        &mut self,
+        provider: MusicProvider,
+        video_id: &str,
+        inside: bool,
+        tx: &mut Tx,
+    ) {
+        if self.is_demo_scene || provider != MusicProvider::YouTubeMusic {
+            return;
+        }
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.set_hover_prebuffer_state(provider, trimmed, inside, Instant::now(), Some(tx));
+    }
+
+    fn set_hover_prebuffer_state(
+        &mut self,
+        provider: MusicProvider,
+        video_id: &str,
+        inside: bool,
+        now: Instant,
+        tx: Option<&mut Tx>,
+    ) {
+        let delay = self.track_hover_prebuffer_delay();
+        if inside {
+            if self.is_track_current_for(provider, video_id) {
+                self.pending_hover_prebuffer = None;
+                if let Some(tx) = tx {
+                    tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
+                }
+                return;
+            }
+            if let Some(pending) = &self.pending_hover_prebuffer
+                && pending.provider == provider
+                && pending.video_id == video_id
+            {
+                if !pending.triggered
+                    && let Some(tx) = tx
+                {
+                    let elapsed = now.saturating_duration_since(pending.started_at);
+                    let remaining = delay
+                        .saturating_sub(elapsed)
+                        .max(Duration::from_millis(1));
+                    tx.wake_after_key(TRACK_HOVER_PREBUFFER_WAKE_KEY, remaining);
+                }
+                return;
+            }
+            self.pending_hover_prebuffer = Some(PendingHoverPrebuffer {
+                provider,
+                video_id: video_id.to_string(),
+                started_at: now,
+                triggered: false,
+            });
+            if let Some(tx) = tx {
+                tx.wake_after_key(TRACK_HOVER_PREBUFFER_WAKE_KEY, delay);
+            }
+        } else if self
+            .pending_hover_prebuffer
+            .as_ref()
+            .is_some_and(|p| p.provider == provider && p.video_id == video_id)
+        {
+            self.pending_hover_prebuffer = None;
+            if let Some(tx) = tx {
+                tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
+            }
+        }
+    }
+
+    fn prewarm_clipboard_track(&mut self, video_id: &str, tx: &mut Tx) {
+        self.prewarm_clipboard_track_at(video_id, Instant::now(), Some(tx));
+    }
+
+    fn prewarm_clipboard_track_at(
+        &mut self,
+        video_id: &str,
+        now: Instant,
+        tx: Option<&mut Tx>,
+    ) {
+        if self.is_demo_scene {
+            return;
+        }
+        let trimmed = video_id.trim();
+        if trimmed.is_empty()
+            || self.is_track_current_for(MusicProvider::YouTubeMusic, trimmed)
+        {
+            return;
+        }
+        if self.audio.is_webkit_preferred() {
+            if self.last_webkit_prebuffer_video_id.as_deref() != Some(trimmed) {
+                self.audio.prewarm_head(trimmed.to_string(), true);
+                self.last_webkit_prebuffer_at = Some(now);
+                self.last_webkit_prebuffer_video_id = Some(trimmed.to_string());
+            }
+            self.pending_queue_prebuffer = None;
+            if let Some(tx) = tx {
+                tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
+            }
+        } else {
+            self.audio.prewarm_head(trimmed.to_string(), true);
+        }
+    }
+
+    fn next_queue_youtube_video_id(&self) -> Option<String> {
+        let cur = self.queue_index?;
+        let next = self.queue.get(cur + 1)?;
+        if next.provider != MusicProvider::YouTubeMusic {
+            return None;
+        }
+        let trimmed = next.video_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn poll_webkit_prebuffers(&mut self, now: Instant, mut tx: Option<&mut Tx>) {
+        if self.is_demo_scene {
+            return;
+        }
+
+        let is_webkit = self.audio.is_webkit_preferred();
+
+        if let Some(pending) = self.pending_hover_prebuffer.as_ref()
+            && !pending.triggered
+        {
+            if self.is_track_current_for(pending.provider, &pending.video_id) {
+                self.pending_hover_prebuffer = None;
+                if let Some(tx) = tx.as_deref_mut() {
+                    tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
+                }
+            } else {
+                let delay = if is_webkit {
+                    TRACK_HOVER_PREBUFFER_DELAY
+                } else {
+                    TRACK_HOVER_DIRECT_PREWARM_DELAY
+                };
+                let elapsed = now.saturating_duration_since(pending.started_at);
+                if elapsed < delay {
+                    let remaining = (delay - elapsed).max(Duration::from_millis(1));
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.wake_after_key(TRACK_HOVER_PREBUFFER_WAKE_KEY, remaining);
+                    }
+                } else if !is_webkit {
+                    let vid = pending.video_id.clone();
+                    if let Some(p) = self.pending_hover_prebuffer.as_mut() {
+                        p.triggered = true;
+                    }
+                    self.audio.prewarm_head(vid, true);
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
+                    }
+                } else if self.last_webkit_prebuffer_video_id.as_deref()
+                    == Some(pending.video_id.as_str())
+                {
+                    if let Some(p) = self.pending_hover_prebuffer.as_mut() {
+                        p.triggered = true;
+                    }
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
+                    }
+                } else if let Some(last_at) = self.last_webkit_prebuffer_at
+                    && now.saturating_duration_since(last_at) < WEBKIT_PREBUFFER_COOLDOWN
+                {
+                    let cooldown_elapsed = now.saturating_duration_since(last_at);
+                    let remaining = (WEBKIT_PREBUFFER_COOLDOWN - cooldown_elapsed)
+                        .max(Duration::from_millis(1));
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.wake_after_key(TRACK_HOVER_PREBUFFER_WAKE_KEY, remaining);
+                    }
+                } else {
+                    let vid = pending.video_id.clone();
+                    if let Some(p) = self.pending_hover_prebuffer.as_mut() {
+                        p.triggered = true;
+                    }
+                    self.audio.prewarm_head(vid.clone(), true);
+                    self.last_webkit_prebuffer_at = Some(now);
+                    self.last_webkit_prebuffer_video_id = Some(vid);
+                    self.pending_queue_prebuffer = None;
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
+                        tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
+                    }
+                }
+            }
+        }
+
+        if let Some(pending) = self.pending_queue_prebuffer.as_ref() {
+            if !is_webkit {
+                self.pending_queue_prebuffer = None;
+                if let Some(tx) = tx.as_deref_mut() {
+                    tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
+                }
+            } else if now < pending.ready_at {
+                let remaining = pending
+                    .ready_at
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1));
+                if let Some(tx) = tx.as_deref_mut() {
+                    tx.wake_after_key(WEBKIT_QUEUE_NEXT_WAKE_KEY, remaining);
+                }
+            } else if let Some(last_at) = self.last_webkit_prebuffer_at
+                && now.saturating_duration_since(last_at) < WEBKIT_PREBUFFER_COOLDOWN
+            {
+                let cooldown_elapsed = now.saturating_duration_since(last_at);
+                let remaining = (WEBKIT_PREBUFFER_COOLDOWN - cooldown_elapsed)
+                    .max(Duration::from_millis(1));
+                if let Some(tx) = tx.as_deref_mut() {
+                    tx.wake_after_key(WEBKIT_QUEUE_NEXT_WAKE_KEY, remaining);
+                }
+            } else if let Some(pending) = self.pending_queue_prebuffer.take() {
+                if let Some(tx) = tx {
+                    tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
+                }
+                let still_next = self.next_queue_youtube_video_id().as_deref()
+                    == Some(pending.video_id.as_str());
+                if still_next
+                    && !self.is_track_current_for(MusicProvider::YouTubeMusic, &pending.video_id)
+                    && self.last_webkit_prebuffer_video_id.as_deref()
+                        != Some(pending.video_id.as_str())
+                {
+                    self.audio.prefetch_for_provider(
+                        pending.video_id.clone(),
+                        MusicProvider::YouTubeMusic,
+                    );
+                    self.last_webkit_prebuffer_at = Some(now);
+                    self.last_webkit_prebuffer_video_id = Some(pending.video_id);
+                }
+            }
+        }
+
+        if is_webkit
+            && self.playback.status == PlaybackStatus::Playing
+            && self.playback.duration_secs > 0.0
+        {
+            let remaining = self.playback.duration_secs - self.playback.position_secs;
+            if remaining <= WEBKIT_QUEUE_REARM_REMAINING_SECS && remaining > 0.5 {
+                let has_active_hover = self.pending_hover_prebuffer.as_ref().is_some_and(|p| {
+                    !p.triggered
+                        || now.saturating_duration_since(p.started_at) < Duration::from_secs(2)
+                });
+                let cooldown_elapsed = self.last_webkit_prebuffer_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= WEBKIT_PREBUFFER_COOLDOWN
+                });
+                if self.pending_queue_prebuffer.is_none()
+                    && !has_active_hover
+                    && cooldown_elapsed
+                    && let (Some(cur_id), Some(next_id)) = (
+                        self.playback.track_id.clone(),
+                        self.next_queue_youtube_video_id(),
+                    )
+                    && cur_id != next_id
+                    && self.last_webkit_prebuffer_video_id.as_deref() != Some(next_id.as_str())
+                    && self
+                        .queue_end_rearm_done_for_track
+                        .as_ref()
+                        .is_none_or(|(c, n)| c != &cur_id || n != &next_id)
+                {
+                    self.audio
+                        .prefetch_for_provider(next_id.clone(), MusicProvider::YouTubeMusic);
+                    self.last_webkit_prebuffer_at = Some(now);
+                    self.last_webkit_prebuffer_video_id = Some(next_id.clone());
+                    self.queue_end_rearm_done_for_track = Some((cur_id, next_id));
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn prewarm_track_head(&self, provider: MusicProvider, video_id: &str) {
         if self.is_demo_scene || provider != MusicProvider::YouTubeMusic {
             return;
@@ -8332,15 +8679,42 @@ impl AppState {
         }
     }
 
-    fn prefetch_next_track(&self) {
+    fn prefetch_next_track(&mut self) {
+        self.prefetch_next_track_at(Instant::now());
+    }
+
+    fn prefetch_next_track_at(&mut self, now: Instant) {
         if self.is_demo_scene {
             return;
         }
-        if let Some(cur) = self.queue_index
-            && let Some(next) = self.queue.get(cur + 1)
+        if !self.audio.is_webkit_preferred() {
+            self.pending_queue_prebuffer = None;
+            if let Some(cur) = self.queue_index
+                && let Some(next) = self.queue.get(cur + 1)
+            {
+                self.audio
+                    .prefetch_for_provider(next.video_id.clone(), next.provider);
+            }
+            return;
+        }
+        if let Some(next_id) = self.next_queue_youtube_video_id()
+            && !self.is_track_current_for(MusicProvider::YouTubeMusic, &next_id)
         {
-            self.audio
-                .prefetch_for_provider(next.video_id.clone(), next.provider);
+            if self
+                .queue_end_rearm_done_for_track
+                .as_ref()
+                .is_some_and(|(_, done_next)| done_next != &next_id)
+            {
+                self.queue_end_rearm_done_for_track = None;
+            }
+            self.pending_queue_prebuffer = Some(PendingQueuePrebuffer {
+                video_id: next_id,
+                ready_at: now + WEBKIT_QUEUE_NEXT_DELAY,
+            });
+            wake_ui(&self.waker);
+        } else {
+            self.pending_queue_prebuffer = None;
+            self.queue_end_rearm_done_for_track = None;
         }
     }
 
@@ -14891,5 +15265,546 @@ mod tests {
         assert_eq!(snap.signals[9].kind, SessionSignalKind::QueueRemoved);
         assert_eq!(snap.signals[9].track.video_id, "r2");
         assert_eq!(snap.signals[9].queued_by, Some(QueueSource::Radio));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn webkit_prebuffer_test_state() -> AppState {
+        let mut state = test_state();
+        state.is_demo_scene = false;
+        state.youtube_backend = YouTubePlaybackBackend::WebKit;
+        state.audio.set_youtube_backend(YouTubePlaybackBackend::WebKit);
+        assert!(state.audio.is_webkit_preferred());
+        state
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_hover_short_dwell_cancelled_on_exit_does_not_prebuffer() {
+        let mut state = webkit_prebuffer_test_state();
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hoverShort1",
+            true,
+            t0,
+            Some(&mut tx),
+        );
+        state.poll_webkit_prebuffers(t0 + Duration::from_millis(100), Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hoverShort1",
+            false,
+            t0 + Duration::from_millis(120),
+            Some(&mut tx),
+        );
+        assert!(state.pending_hover_prebuffer.is_none());
+
+        state.poll_webkit_prebuffers(t0 + Duration::from_millis(500), Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_hover_sustained_dwell_triggers_once_without_direct_prewarm() {
+        let mut state = webkit_prebuffer_test_state();
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hoverLong01",
+            true,
+            t0,
+            Some(&mut tx),
+        );
+        state.poll_webkit_prebuffers(
+            t0 + TRACK_HOVER_PREBUFFER_DELAY - Duration::from_millis(1),
+            Some(&mut tx),
+        );
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        state.poll_webkit_prebuffers(t0 + TRACK_HOVER_PREBUFFER_DELAY, Some(&mut tx));
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["hoverLong01".to_string()]
+        );
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+
+        // Subsequent polls while still hovered must not re-trigger.
+        state.poll_webkit_prebuffers(t0 + Duration::from_millis(600), Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        // Leaving and re-hovering the already-standby track must not re-prebuffer it.
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hoverLong01",
+            false,
+            t0 + Duration::from_millis(650),
+            Some(&mut tx),
+        );
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hoverLong01",
+            true,
+            t0 + Duration::from_millis(700),
+            Some(&mut tx),
+        );
+        state.poll_webkit_prebuffers(t0 + Duration::from_millis(1200), Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_hover_on_currently_playing_track_is_skipped() {
+        let mut state = webkit_prebuffer_test_state();
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+
+        state.queue = vec![make_track("playingNow1", "Playing Now")];
+        state.queue_sources = vec![QueueSource::User];
+        state.queue_index = Some(0);
+
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "playingNow1",
+            true,
+            t0,
+            Some(&mut tx),
+        );
+        assert!(state.pending_hover_prebuffer.is_none());
+
+        state.poll_webkit_prebuffers(t0 + Duration::from_millis(500), Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_hover_cooldown_defers_second_track_until_cooldown_expires() {
+        let mut state = webkit_prebuffer_test_state();
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hoverTrackA",
+            true,
+            t0,
+            Some(&mut tx),
+        );
+        let t_fire_a = t0 + TRACK_HOVER_PREBUFFER_DELAY;
+        state.poll_webkit_prebuffers(t_fire_a, Some(&mut tx));
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["hoverTrackA".to_string()]
+        );
+
+        // Immediately move hover to Track B within the 300ms cooldown window.
+        let t_hover_b = t_fire_a + Duration::from_millis(10);
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hoverTrackB",
+            true,
+            t_hover_b,
+            Some(&mut tx),
+        );
+
+        // After B's 150ms dwell completes, cooldown from A has not expired yet.
+        state.poll_webkit_prebuffers(t_hover_b + TRACK_HOVER_PREBUFFER_DELAY, Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        // Still 1ms before cooldown expiry -> still deferred.
+        state.poll_webkit_prebuffers(
+            t_fire_a + WEBKIT_PREBUFFER_COOLDOWN - Duration::from_millis(1),
+            Some(&mut tx),
+        );
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        // At cooldown expiry -> Track B fires.
+        state.poll_webkit_prebuffers(t_fire_a + WEBKIT_PREBUFFER_COOLDOWN, Some(&mut tx));
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["hoverTrackB".to_string()]
+        );
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_queue_next_delays_then_rearms_in_last_15s_after_hover_override() {
+        let mut state = webkit_prebuffer_test_state();
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+
+        state.queue = vec![
+            make_track("curTrack001", "Current"),
+            make_track("nextTrack02", "Next"),
+        ];
+        state.queue_sources = vec![QueueSource::User, QueueSource::User];
+        state.queue_index = Some(0);
+        state.playback.provider = MusicProvider::YouTubeMusic;
+        state.playback.track_id = Some("curTrack001".to_string());
+        state.playback.status = PlaybackStatus::Playing;
+        state.playback.duration_secs = 200.0;
+        state.playback.position_secs = 10.0;
+
+        state.prefetch_next_track_at(t0);
+
+        // Before 1.5s delay elapses, next-in-queue must not fire.
+        state.poll_webkit_prebuffers(
+            t0 + WEBKIT_QUEUE_NEXT_DELAY - Duration::from_millis(1),
+            Some(&mut tx),
+        );
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        // At 1.5s delay, next-in-queue fires once.
+        let t_queue_fired = t0 + WEBKIT_QUEUE_NEXT_DELAY;
+        state.poll_webkit_prebuffers(t_queue_fired, Some(&mut tx));
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["nextTrack02".to_string()]
+        );
+
+        // User hovers another track and overwrites the standby deck, then leaves it.
+        let t_hover = t_queue_fired + Duration::from_millis(500);
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hovered0003",
+            true,
+            t_hover,
+            Some(&mut tx),
+        );
+        let t_hover_fired = t_hover + TRACK_HOVER_PREBUFFER_DELAY;
+        state.poll_webkit_prebuffers(t_hover_fired, Some(&mut tx));
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["hovered0003".to_string()]
+        );
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "hovered0003",
+            false,
+            t_hover_fired + Duration::from_millis(50),
+            Some(&mut tx),
+        );
+
+        // Before entering the last 15s (20s remaining), re-arm must not fire.
+        state.playback.position_secs = 180.0;
+        let t_before_rearm = t_hover_fired + Duration::from_millis(500);
+        state.poll_webkit_prebuffers(t_before_rearm, Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        // Entering the last 15s (14s remaining) re-arms next-in-queue once.
+        state.playback.position_secs = 186.0;
+        let t_rearm = t_before_rearm + Duration::from_millis(100);
+        state.poll_webkit_prebuffers(t_rearm, Some(&mut tx));
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["nextTrack02".to_string()]
+        );
+        assert_eq!(
+            state.queue_end_rearm_done_for_track,
+            Some(("curTrack001".to_string(), "nextTrack02".to_string()))
+        );
+
+        // Subsequent polls in the last 15s do not re-arm again for the same pair.
+        state.last_webkit_prebuffer_video_id = Some("hovered0004".to_string());
+        state.poll_webkit_prebuffers(t_rearm + Duration::from_millis(500), Some(&mut tx));
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+    }
+
+    #[test]
+    fn webkit_direct_mode_hover_debounces_at_50ms_without_webkit_prebuffer() {
+        let mut state = test_state();
+        state.is_demo_scene = false;
+        state.youtube_backend = YouTubePlaybackBackend::Direct;
+        state.audio.set_youtube_backend(YouTubePlaybackBackend::Direct);
+        assert!(!state.audio.is_webkit_preferred());
+
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+
+        // Short <50ms hover cancelled on pointer exit must not enqueue Direct prewarm.
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "directShort",
+            true,
+            t0,
+            Some(&mut tx),
+        );
+        state.poll_webkit_prebuffers(
+            t0 + TRACK_HOVER_DIRECT_PREWARM_DELAY - Duration::from_millis(1),
+            Some(&mut tx),
+        );
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "directShort",
+            false,
+            t0 + TRACK_HOVER_DIRECT_PREWARM_DELAY - Duration::from_millis(1),
+            Some(&mut tx),
+        );
+        assert!(state.pending_hover_prebuffer.is_none());
+
+        state.poll_webkit_prebuffers(t0 + Duration::from_millis(200), Some(&mut tx));
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        // Sustained >=50ms hover triggers Direct prewarm once without WebKit tracking/cooldown.
+        let t1 = t0 + Duration::from_millis(250);
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "directLong1",
+            true,
+            t1,
+            Some(&mut tx),
+        );
+        state.poll_webkit_prebuffers(
+            t1 + TRACK_HOVER_DIRECT_PREWARM_DELAY - Duration::from_millis(1),
+            Some(&mut tx),
+        );
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+
+        state.poll_webkit_prebuffers(t1 + TRACK_HOVER_DIRECT_PREWARM_DELAY, Some(&mut tx));
+        assert_eq!(state.audio.direct_head_prewarm_count(), 1);
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+        assert!(state.last_webkit_prebuffer_at.is_none());
+        assert!(state.last_webkit_prebuffer_video_id.is_none());
+
+        // Staying hovered must not re-trigger.
+        state.poll_webkit_prebuffers(t1 + Duration::from_millis(200), Some(&mut tx));
+        assert_eq!(state.audio.direct_head_prewarm_count(), 1);
+
+        // Moving to a second track within WebKit's 300ms cooldown still fires after 50ms.
+        let t2 = t1 + TRACK_HOVER_DIRECT_PREWARM_DELAY + Duration::from_millis(10);
+        state.set_hover_prebuffer_state(
+            MusicProvider::YouTubeMusic,
+            "directLong2",
+            true,
+            t2,
+            Some(&mut tx),
+        );
+        state.poll_webkit_prebuffers(t2 + TRACK_HOVER_DIRECT_PREWARM_DELAY, Some(&mut tx));
+        assert_eq!(state.audio.direct_head_prewarm_count(), 2);
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+        assert!(state.last_webkit_prebuffer_at.is_none());
+        assert!(state.last_webkit_prebuffer_video_id.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_clipboard_offer_updates_standby_bookkeeping_and_rearms_queue_next() {
+        let mut state = webkit_prebuffer_test_state();
+        let mut tx = Tx::default();
+        let t0 = Instant::now();
+
+        state.queue = vec![
+            make_track("curTrack001", "Current"),
+            make_track("nextTrack02", "Next"),
+        ];
+        state.queue_sources = vec![QueueSource::User, QueueSource::User];
+        state.queue_index = Some(0);
+        state.playback.provider = MusicProvider::YouTubeMusic;
+        state.playback.track_id = Some("curTrack001".to_string());
+        state.playback.status = PlaybackStatus::Playing;
+        state.playback.duration_secs = 200.0;
+        state.playback.position_secs = 10.0;
+
+        state.prefetch_next_track_at(t0);
+        assert!(state.pending_queue_prebuffer.is_some());
+
+        // Prewarming the currently playing track is skipped and preserves pending queue prebuffer.
+        state.prewarm_clipboard_track_at(
+            "curTrack001",
+            t0 + Duration::from_millis(100),
+            Some(&mut tx),
+        );
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+        assert!(state.pending_queue_prebuffer.is_some());
+        assert!(state.last_webkit_prebuffer_video_id.is_none());
+
+        // Opening a clipboard offer prebuffers the track, updates standby bookkeeping,
+        // and cancels the pending queue-next prebuffer.
+        state.open_media_target_offer(
+            ClipboardMediaTarget::Track {
+                provider: MusicProvider::YouTubeMusic,
+                video_id: "clipTrack03".to_string(),
+                playlist_id: None,
+                raw_url: "https://music.youtube.com/watch?v=clipTrack03".to_string(),
+            },
+            true,
+            &mut tx,
+        );
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["clipTrack03".to_string()]
+        );
+        assert_eq!(
+            state.last_webkit_prebuffer_video_id.as_deref(),
+            Some("clipTrack03")
+        );
+        let offer_prebuffer_at = state
+            .last_webkit_prebuffer_at
+            .expect("clipboard offer should record last_webkit_prebuffer_at");
+        assert!(state.pending_queue_prebuffer.is_none());
+
+        // Re-prewarming the same standby track is deduplicated.
+        state.prewarm_clipboard_track_at(
+            "clipTrack03",
+            offer_prebuffer_at + Duration::from_millis(50),
+            Some(&mut tx),
+        );
+        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+
+        // After dismissing the offer and entering the last 15s past cooldown,
+        // next-in-queue is restored to the standby deck.
+        state.dismiss_clipboard_offer();
+        state.playback.position_secs = 186.0;
+        state.poll_webkit_prebuffers(
+            offer_prebuffer_at + WEBKIT_PREBUFFER_COOLDOWN,
+            Some(&mut tx),
+        );
+        assert_eq!(
+            state.audio.take_webkit_prebuffer_requests(),
+            vec!["nextTrack02".to_string()]
+        );
+        assert_eq!(
+            state.last_webkit_prebuffer_video_id.as_deref(),
+            Some("nextTrack02")
+        );
+        assert_eq!(
+            state.queue_end_rearm_done_for_track,
+            Some(("curTrack001".to_string(), "nextTrack02".to_string()))
+        );
+        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_queue_end_rearm_defers_while_hover_active_within_2s_then_fires_on_exit_or_timeout() {
+        let setup_last_15s = || {
+            let mut state = webkit_prebuffer_test_state();
+            state.queue = vec![
+                make_track("curTrack001", "Current"),
+                make_track("nextTrack02", "Next"),
+            ];
+            state.queue_sources = vec![QueueSource::User, QueueSource::User];
+            state.queue_index = Some(0);
+            state.playback.provider = MusicProvider::YouTubeMusic;
+            state.playback.track_id = Some("curTrack001".to_string());
+            state.playback.status = PlaybackStatus::Playing;
+            state.playback.duration_secs = 200.0;
+            state.playback.position_secs = 186.0;
+            state.last_webkit_prebuffer_video_id = Some("nextTrack02".to_string());
+            state
+        };
+
+        // Case 1: Defers while hovered within 2s, then re-arms once pointer exits Track C.
+        {
+            let mut state = setup_last_15s();
+            let mut tx = Tx::default();
+            let t0 = Instant::now();
+
+            state.set_hover_prebuffer_state(
+                MusicProvider::YouTubeMusic,
+                "hoverTrackC",
+                true,
+                t0,
+                Some(&mut tx),
+            );
+            let t_fire = t0 + TRACK_HOVER_PREBUFFER_DELAY;
+            state.poll_webkit_prebuffers(t_fire, Some(&mut tx));
+            assert_eq!(
+                state.audio.take_webkit_prebuffer_requests(),
+                vec!["hoverTrackC".to_string()]
+            );
+
+            // Past 300ms cooldown but still <2s since hover started -> must stay deferred.
+            let t_mid = t_fire + WEBKIT_PREBUFFER_COOLDOWN + Duration::from_millis(100);
+            state.poll_webkit_prebuffers(t_mid, Some(&mut tx));
+            assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+            assert!(state.queue_end_rearm_done_for_track.is_none());
+
+            // Pointer exits Track C -> next poll re-arms next-in-queue immediately.
+            let t_exit = t_mid + Duration::from_millis(50);
+            state.set_hover_prebuffer_state(
+                MusicProvider::YouTubeMusic,
+                "hoverTrackC",
+                false,
+                t_exit,
+                Some(&mut tx),
+            );
+            state.poll_webkit_prebuffers(t_exit + Duration::from_millis(100), Some(&mut tx));
+            assert_eq!(
+                state.audio.take_webkit_prebuffer_requests(),
+                vec!["nextTrack02".to_string()]
+            );
+            assert_eq!(
+                state.queue_end_rearm_done_for_track,
+                Some(("curTrack001".to_string(), "nextTrack02".to_string()))
+            );
+        }
+
+        // Case 2: If cursor stays parked on Track C, re-arms once 2s window expires.
+        {
+            let mut state = setup_last_15s();
+            let mut tx = Tx::default();
+            let t0 = Instant::now();
+
+            state.set_hover_prebuffer_state(
+                MusicProvider::YouTubeMusic,
+                "hoverTrackC",
+                true,
+                t0,
+                Some(&mut tx),
+            );
+            state.poll_webkit_prebuffers(t0 + TRACK_HOVER_PREBUFFER_DELAY, Some(&mut tx));
+            assert_eq!(
+                state.audio.take_webkit_prebuffer_requests(),
+                vec!["hoverTrackC".to_string()]
+            );
+
+            // 1ms before 2s -> still deferred.
+            state.poll_webkit_prebuffers(
+                t0 + Duration::from_secs(2) - Duration::from_millis(1),
+                Some(&mut tx),
+            );
+            assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
+            assert!(state.queue_end_rearm_done_for_track.is_none());
+
+            // At 2s -> re-arms next-in-queue even with pointer still parked.
+            state.poll_webkit_prebuffers(t0 + Duration::from_secs(2), Some(&mut tx));
+            assert_eq!(
+                state.audio.take_webkit_prebuffer_requests(),
+                vec!["nextTrack02".to_string()]
+            );
+            assert_eq!(
+                state.queue_end_rearm_done_for_track,
+                Some(("curTrack001".to_string(), "nextTrack02".to_string()))
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_sign_out_clears_standby_bookkeeping() {
+        let mut state = webkit_prebuffer_test_state();
+        state.last_webkit_prebuffer_video_id = Some("standby0001".to_string());
+        state.queue_end_rearm_done_for_track =
+            Some(("curTrack001".to_string(), "nextTrack02".to_string()));
+
+        state.sign_out();
+
+        assert!(state.last_webkit_prebuffer_video_id.is_none());
+        assert!(state.queue_end_rearm_done_for_track.is_none());
     }
 }

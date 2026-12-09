@@ -271,6 +271,15 @@ pub fn parse_cookie_header(cookie_header: &str) -> Vec<ParsedCookie> {
     cookies
 }
 
+pub fn is_valid_webkit_video_id(video_id: &str) -> bool {
+    let trimmed = video_id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub fn serialize_eq_for_webkit(eq: &EqSettings) -> String {
     let norm = eq.normalized();
     let payload = WebKitEqPayload {
@@ -320,6 +329,8 @@ mod macos_ffi {
         pub(super) fn muzak_webkit_set_muted(handle: *mut c_void, muted: bool);
         pub(super) fn muzak_webkit_set_eq(handle: *mut c_void, eq_json_utf8: *const c_char);
         pub(super) fn muzak_webkit_open_login_window(handle: *mut c_void);
+        pub(super) fn muzak_webkit_prewarm(handle: *mut c_void);
+        pub(super) fn muzak_webkit_prebuffer(handle: *mut c_void, video_id_utf8: *const c_char);
     }
 
     pub(super) struct CallbackContext {
@@ -604,6 +615,31 @@ impl WebKitYtmPlayer {
         }
     }
 
+    pub fn prewarm(&self) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = guard.as_ref() {
+            unsafe {
+                macos_ffi::muzak_webkit_prewarm(handle.raw.as_ptr());
+            }
+        }
+    }
+
+    pub fn prebuffer(&self, video_id: &str) {
+        let trimmed = video_id.trim();
+        if !is_valid_webkit_video_id(trimmed) {
+            return;
+        }
+        let Ok(c_video_id) = CString::new(trimmed) else {
+            return;
+        };
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = guard.as_ref() {
+            unsafe {
+                macos_ffi::muzak_webkit_prebuffer(handle.raw.as_ptr(), c_video_id.as_ptr());
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
         let handle = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -656,6 +692,10 @@ impl WebKitYtmPlayer {
     pub fn set_eq(&self, _eq: &EqSettings) {}
 
     pub fn open_login_window(&self) {}
+
+    pub fn prewarm(&self) {}
+
+    pub fn prebuffer(&self, _video_id: &str) {}
 
     pub fn shutdown(&self) {}
 }
@@ -1014,5 +1054,45 @@ mod tests {
         assert!(enum_debug.contains("<redacted>"));
         assert!(!enum_debug.contains(secret));
         assert!(!enum_debug.contains("another_secret"));
+    }
+
+    #[test]
+    fn valid_webkit_video_id_checks_length_chars_and_trimming() {
+        assert!(is_valid_webkit_video_id("dQw4w9WgXcQ"));
+        assert!(is_valid_webkit_video_id("  a_b-C_9  "));
+        assert!(is_valid_webkit_video_id("a"));
+        assert!(is_valid_webkit_video_id(&"A".repeat(64)));
+
+        assert!(!is_valid_webkit_video_id(""));
+        assert!(!is_valid_webkit_video_id("   \t\n  "));
+        assert!(!is_valid_webkit_video_id(&"a".repeat(65)));
+        assert!(!is_valid_webkit_video_id("abc def"));
+        assert!(!is_valid_webkit_video_id("abc/def"));
+        assert!(!is_valid_webkit_video_id("abc?v=1"));
+        assert!(!is_valid_webkit_video_id("abc&x=1"));
+        assert!(!is_valid_webkit_video_id("abc\0def"));
+        assert!(!is_valid_webkit_video_id("héllo"));
+    }
+
+    #[test]
+    fn parsers_reject_internal_standby_prebuffer_events() {
+        let ready_raw = r#"{
+            "type": "prebufferReady",
+            "videoId": "dQw4w9WgXcQ",
+            "seq": 3,
+            "generation": 1
+        }"#;
+        assert!(parse_webkit_event_json(ready_raw).is_err());
+        assert!(parse_webkit_bridge_event_json(ready_raw).is_err());
+
+        let error_raw = r#"{
+            "type": "prebufferError",
+            "videoId": "dQw4w9WgXcQ",
+            "seq": 4,
+            "reason": "timeout",
+            "generation": 1
+        }"#;
+        assert!(parse_webkit_event_json(error_raw).is_err());
+        assert!(parse_webkit_bridge_event_json(error_raw).is_err());
     }
 }

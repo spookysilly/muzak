@@ -19,6 +19,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
@@ -609,6 +611,10 @@ impl AudioEngine {
                 last_seeded_webkit_cookie: Mutex::new(None),
                 pending_synced_cookies: Mutex::new(None),
                 webkit_player: Mutex::new(None),
+                #[cfg(test)]
+                webkit_prebuffer_requests: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                direct_head_prewarm_count: AtomicUsize::new(0),
             }),
         }
     }
@@ -627,6 +633,21 @@ impl AudioEngine {
     #[allow(dead_code)]
     pub fn youtube_backend(&self) -> YouTubePlaybackBackend {
         *lock_unpoison(&self.shared.youtube_backend)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_webkit_preferred(&self) -> bool {
+        self.shared.is_webkit_preferred()
+    }
+
+    #[cfg(test)]
+    pub fn take_webkit_prebuffer_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *lock_unpoison(&self.shared.webkit_prebuffer_requests))
+    }
+
+    #[cfg(test)]
+    pub fn direct_head_prewarm_count(&self) -> usize {
+        self.shared.direct_head_prewarm_count.load(Ordering::Acquire)
     }
 
     #[allow(dead_code)]
@@ -1004,6 +1025,9 @@ impl AudioEngine {
             && let Ok(player) = self.shared.ensure_webkit_player()
         {
             self.shared.probe_webkit_cookies_on_startup(&player);
+            if self.shared.should_use_webkit_for_youtube() {
+                player.prewarm();
+            }
         }
         if !self.shared.is_webkit_preferred() {
             self.shared.ytdlp_worker.prewarm();
@@ -1012,13 +1036,23 @@ impl AudioEngine {
 
     #[allow(dead_code)]
     pub fn prewarm_head(&self, video_id: String, high_priority: bool) {
-        if self.shared.is_shutdown.load(Ordering::Acquire) || self.shared.is_webkit_preferred() {
+        if self.shared.is_shutdown.load(Ordering::Acquire) {
             return;
         }
         let trimmed = video_id.trim();
         if trimmed.is_empty() {
             return;
         }
+        if self.shared.is_webkit_preferred() {
+            if high_priority {
+                self.shared.prebuffer_webkit_video(trimmed);
+            }
+            return;
+        }
+        #[cfg(test)]
+        self.shared
+            .direct_head_prewarm_count
+            .fetch_add(1, Ordering::AcqRel);
         self.shared
             .head_prewarmer
             .enqueue(trimmed.to_string(), high_priority);
@@ -1250,11 +1284,15 @@ impl AudioEngine {
     }
 
     pub fn prefetch(&self, video_id: String) {
-        if self.shared.is_shutdown.load(Ordering::Acquire) || self.shared.is_webkit_preferred() {
+        if self.shared.is_shutdown.load(Ordering::Acquire) {
             return;
         }
         let trimmed = video_id.trim().to_string();
         if trimmed.is_empty() {
+            return;
+        }
+        if self.shared.is_webkit_preferred() {
+            self.shared.prebuffer_webkit_video(&trimmed);
             return;
         }
         let quality = self.shared.audio_quality();
@@ -1645,6 +1683,10 @@ struct EngineShared {
     last_seeded_webkit_cookie: Mutex<Option<String>>,
     pending_synced_cookies: Mutex<Option<WebKitSyncedCookies>>,
     webkit_player: Mutex<Option<Arc<WebKitYtmPlayer>>>,
+    #[cfg(test)]
+    webkit_prebuffer_requests: Mutex<Vec<String>>,
+    #[cfg(test)]
+    direct_head_prewarm_count: AtomicUsize,
 }
 
 impl EngineShared {
@@ -1675,6 +1717,23 @@ impl EngineShared {
         self.is_webkit_preferred()
             && self.allow_webkit.load(Ordering::Acquire)
             && !self.is_shutdown.load(Ordering::Acquire)
+    }
+
+    fn prebuffer_webkit_video(self: &Arc<Self>, video_id: &str) {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() || self.is_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            lock_unpoison(&self.webkit_prebuffer_requests).push(trimmed.to_string());
+        }
+        if self.should_use_webkit_for_youtube()
+            && let Ok(player) = self.ensure_webkit_player()
+        {
+            self.seed_webkit_cookies_if_needed(&player, false);
+            player.prebuffer(trimmed);
+        }
     }
 
     fn ensure_webkit_player(self: &Arc<Self>) -> Result<Arc<WebKitYtmPlayer>, String> {
@@ -7175,5 +7234,57 @@ mod tests {
         });
         assert!((engine.snapshot().position_secs - 90.4).abs() < 1e-6);
         assert!(lock_unpoison(&engine.shared.state).webkit_seek_settle_until.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkit_prewarm_head_and_prefetch_avoid_ytdlp_and_respect_priority() {
+        let engine = AudioEngine::new();
+        engine.set_youtube_backend(YouTubePlaybackBackend::WebKit);
+        assert!(engine.is_webkit_preferred());
+        assert!(!engine.shared.should_use_webkit_for_youtube());
+
+        // Low-priority prewarm (e.g. visible tracks on page load) must not thrash
+        // the single WebKit standby deck or enqueue into the Direct head prewarmer.
+        engine.prewarm_head("dQw4w9WgXcQ".to_string(), false);
+        assert!(engine.take_webkit_prebuffer_requests().is_empty());
+        assert_eq!(engine.direct_head_prewarm_count(), 0);
+
+        // High-priority prewarm (debounced hover) triggers WebKit standby prebuffer
+        // without touching the Direct head prewarmer.
+        engine.prewarm_head("  hoverVid01A  ".to_string(), true);
+        assert_eq!(
+            engine.take_webkit_prebuffer_requests(),
+            vec!["hoverVid01A".to_string()]
+        );
+        assert_eq!(engine.direct_head_prewarm_count(), 0);
+
+        // Empty/whitespace IDs are ignored.
+        engine.prewarm_head("   ".to_string(), true);
+        assert!(engine.take_webkit_prebuffer_requests().is_empty());
+
+        // Prefetch (next-in-queue) routes directly to WebKit standby prebuffer
+        // and never inserts into Direct prefetch_in_flight / yt-dlp.
+        engine.prefetch("  nextVid0002 ".to_string());
+        assert_eq!(
+            engine.take_webkit_prebuffer_requests(),
+            vec!["nextVid0002".to_string()]
+        );
+        assert!(lock_unpoison(&engine.shared.prefetch_in_flight).is_empty());
+        assert_eq!(engine.direct_head_prewarm_count(), 0);
+
+        // Provider-dispatched prefetch for YouTubeMusic also routes to WebKit.
+        engine.prefetch_for_provider("nextVid0003".to_string(), MusicProvider::YouTubeMusic);
+        assert_eq!(
+            engine.take_webkit_prebuffer_requests(),
+            vec!["nextVid0003".to_string()]
+        );
+        assert!(lock_unpoison(&engine.shared.prefetch_in_flight).is_empty());
+
+        // Shutdown suppresses subsequent prebuffer requests.
+        engine.shutdown();
+        engine.prewarm_head("afterShut01".to_string(), true);
+        engine.prefetch("afterShut02".to_string());
+        assert!(engine.take_webkit_prebuffer_requests().is_empty());
     }
 }
