@@ -27,8 +27,11 @@ use crate::models::{
     SearchFilter, SearchResults, ShareTarget, ShelfItem, ShelfLayout, Track,
 };
 use crate::session_signals::{
-    DEFAULT_SESSION_SIGNALS_LIMIT, MAX_SESSION_SIGNALS, SessionSignal, SessionSignalKind,
-    SessionSignalsSnapshot,
+    DEFAULT_SESSION_SIGNALS_LIMIT, DEFAULT_TASTE_COOLDOWN_HOURS, DEFAULT_TASTE_LIMIT,
+    DEFAULT_TASTE_PROFILE_DAYS, MAX_SESSION_SIGNALS, MAX_TASTE_COOLDOWN_HOURS, MAX_TASTE_LIMIT,
+    MAX_TASTE_PROFILE_DAYS, QueueSource, SessionSignal, SessionSignalKind, SessionSignalsScope,
+    SessionSignalsSnapshot, SessionSignalsSummary, TasteArtistScore, TasteCooldownTrack,
+    TasteProfile, TasteTrackScore, TimeOfDayBucket,
 };
 use crate::spotify::{SpotifyClient, parse_spotify_collection_id};
 use crate::state::AppState;
@@ -42,6 +45,7 @@ const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONNECT_POLL_ATTEMPTS: usize = 50;
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+const MAX_BATCH_QUEUE_TRACKS: usize = 50;
 
 static OWNED_SOCKET: Mutex<Option<(PathBuf, u64, u64)>> = Mutex::new(None);
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -523,6 +527,7 @@ fn dispatch_method(
         "remove_from_playlist" => handle_remove_from_playlist(handle, params),
         "get_history" => handle_get_history(handle, params),
         "get_session_signals" => handle_get_session_signals(handle, params),
+        "get_taste_profile" => handle_get_taste_profile(handle, params),
         "open_collection" => handle_open_collection(handle, params),
         "like_track" => handle_like_track(handle, params),
         "list_themes" => handle_list_themes(handle),
@@ -764,7 +769,7 @@ fn handle_play_track(handle: &AppHandle<AppState>, params: &Value) -> Result<Val
     let track_for_ui = track.clone();
     with_state(handle, true, move |s, tx| {
         tx.instant();
-        s.play_track_with_options(track_for_ui, populate_radio);
+        s.play_track_with_options_and_source(track_for_ui, populate_radio, QueueSource::Mcp);
     })?;
 
     Ok(json!({
@@ -792,6 +797,7 @@ fn handle_queue_get(handle: &AppHandle<AppState>) -> Result<Value, String> {
                     "duration": track.display_duration(),
                     "duration_secs": track.duration_secs,
                     "is_liked": track.is_liked,
+                    "queued_by": s.queue_sources.get(index).map(|src| src.as_str()),
                 })
             })
             .collect();
@@ -801,6 +807,377 @@ fn handle_queue_get(handle: &AppHandle<AppState>) -> Result<Value, String> {
             "tracks": tracks,
         })
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchQueueAction {
+    AddMany,
+    PlayNextMany,
+    Set,
+}
+
+impl BatchQueueAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AddMany => "add_many",
+            Self::PlayNextMany => "play_next_many",
+            Self::Set => "set",
+        }
+    }
+
+    fn default_play_now(self) -> bool {
+        matches!(self, Self::Set)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BatchQueueTrackSpec {
+    video_id: Option<String>,
+    query: Option<String>,
+    provider: Option<MusicProvider>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration: Option<String>,
+    duration_secs: Option<f64>,
+    thumbnail_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BatchQueueItemFailure {
+    index: usize,
+    input: Value,
+    error: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BatchQueueParams {
+    action: BatchQueueAction,
+    default_provider: Option<MusicProvider>,
+    play_now: bool,
+    start_index: usize,
+    items: Vec<Result<BatchQueueTrackSpec, BatchQueueItemFailure>>,
+}
+
+fn batch_item_input_summary(raw_item: &Value) -> Value {
+    if let Some(vid) = raw_item
+        .get("video_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Value::String(vid.to_string());
+    }
+    if let Some(query) = raw_item
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Value::String(query.to_string());
+    }
+    raw_item.clone()
+}
+
+fn parse_batch_queue_track_item(
+    index: usize,
+    raw_item: &Value,
+) -> Result<BatchQueueTrackSpec, BatchQueueItemFailure> {
+    let input = batch_item_input_summary(raw_item);
+    let fail = |error: String| BatchQueueItemFailure {
+        index,
+        input: input.clone(),
+        error,
+    };
+
+    if !raw_item.is_object() {
+        return Err(fail(format!(
+            "Parameter 'tracks[{index}]' must be a JSON object."
+        )));
+    }
+
+    let video_id = optional_str(raw_item, "video_id")
+        .map_err(fail)?
+        .map(str::to_string);
+    let query = optional_str(raw_item, "query")
+        .map_err(fail)?
+        .map(str::to_string);
+    let provider = optional_provider(raw_item).map_err(fail)?;
+    let title = optional_str(raw_item, "title")
+        .map_err(fail)?
+        .map(str::to_string);
+    let artist = optional_str(raw_item, "artist")
+        .map_err(fail)?
+        .map(str::to_string);
+    let album = optional_str(raw_item, "album")
+        .map_err(fail)?
+        .map(str::to_string);
+    let duration = optional_str(raw_item, "duration")
+        .map_err(fail)?
+        .map(str::to_string);
+    let duration_secs = optional_f64(raw_item, "duration_secs").map_err(fail)?;
+    if let Some(secs) = duration_secs
+        && secs < 0.0
+    {
+        return Err(fail("Parameter 'duration_secs' must be >= 0.0.".to_string()));
+    }
+    let thumbnail_url = optional_str(raw_item, "thumbnail_url")
+        .map_err(fail)?
+        .map(str::to_string);
+
+    if video_id.is_none() && query.is_none() {
+        return Err(fail(
+            "Provide either a non-empty 'video_id' or 'query' parameter.".to_string(),
+        ));
+    }
+
+    Ok(BatchQueueTrackSpec {
+        video_id,
+        query,
+        provider,
+        title,
+        artist,
+        album,
+        duration,
+        duration_secs,
+        thumbnail_url,
+    })
+}
+
+fn parse_batch_queue_params(
+    action: BatchQueueAction,
+    params: &Value,
+) -> Result<BatchQueueParams, String> {
+    if !params.is_object() {
+        return Err("Parameter payload for 'queue_modify' must be a JSON object.".to_string());
+    }
+    let default_provider = optional_provider(params)?;
+    let play_now = optional_bool(params, "play_now", action.default_play_now())?;
+    let start_index = optional_usize(params, "start_index")?.unwrap_or(0);
+
+    let Some(raw_tracks) = params.get("tracks") else {
+        return Err("Missing required array parameter 'tracks'.".to_string());
+    };
+    let Some(raw_items) = raw_tracks.as_array() else {
+        return Err("Parameter 'tracks' must be an array of track objects.".to_string());
+    };
+    if raw_items.is_empty() {
+        return Err("Parameter 'tracks' must contain at least one track.".to_string());
+    }
+    if raw_items.len() > MAX_BATCH_QUEUE_TRACKS {
+        return Err(format!(
+            "Parameter 'tracks' exceeds maximum batch size of {MAX_BATCH_QUEUE_TRACKS} tracks (got {}).",
+            raw_items.len()
+        ));
+    }
+
+    let items = raw_items
+        .iter()
+        .enumerate()
+        .map(|(index, raw_item)| parse_batch_queue_track_item(index, raw_item))
+        .collect();
+
+    Ok(BatchQueueParams {
+        action,
+        default_provider,
+        play_now,
+        start_index,
+        items,
+    })
+}
+
+fn try_build_fast_path_track_with_resolver(
+    spec: &BatchQueueTrackSpec,
+    default_provider: Option<MusicProvider>,
+    resolve_fallback_provider: impl FnOnce(&str) -> Result<MusicProvider, String>,
+) -> Result<Option<Track>, String> {
+    let (Some(vid), Some(title), Some(artist)) = (
+        spec.video_id.as_deref(),
+        spec.title.as_deref(),
+        spec.artist.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+
+    let provider = if let Some(provider) = spec.provider {
+        provider
+    } else if extract_spotify_track_id(vid).is_some() {
+        MusicProvider::Spotify
+    } else if let Some(provider) = default_provider {
+        provider
+    } else {
+        resolve_fallback_provider(vid)?
+    };
+
+    let video_id = match provider {
+        MusicProvider::Spotify => extract_spotify_track_id(vid).unwrap_or_else(|| vid.to_string()),
+        MusicProvider::YouTubeMusic => vid.to_string(),
+    };
+
+    Ok(Some(Track {
+        provider,
+        video_id,
+        title: title.to_string(),
+        artist: artist.to_string(),
+        artist_browse_id: None,
+        album: spec.album.clone(),
+        album_browse_id: None,
+        duration_text: spec.duration.clone(),
+        duration_secs: spec.duration_secs,
+        thumbnail_url: spec.thumbnail_url.clone(),
+        playlist_id: None,
+        set_video_id: None,
+        is_liked: false,
+    }))
+}
+
+fn try_build_fast_path_track(
+    handle: &AppHandle<AppState>,
+    spec: &BatchQueueTrackSpec,
+    default_provider: Option<MusicProvider>,
+) -> Result<Option<Track>, String> {
+    try_build_fast_path_track_with_resolver(spec, default_provider, |vid| {
+        resolve_track_provider(handle, None, Some(vid))
+    })
+}
+
+fn resolve_batch_queue_items(
+    items: Vec<Result<BatchQueueTrackSpec, BatchQueueItemFailure>>,
+    mut resolve_spec: impl FnMut(&BatchQueueTrackSpec) -> Result<Track, String>,
+) -> Result<(Vec<Track>, Vec<BatchQueueItemFailure>), String> {
+    let mut resolved = Vec::with_capacity(items.len());
+    let mut failed = Vec::new();
+
+    for (index, item) in items.into_iter().enumerate() {
+        match item {
+            Ok(spec) => match resolve_spec(&spec) {
+                Ok(track) => resolved.push(track),
+                Err(error) => {
+                    let input = spec
+                        .video_id
+                        .clone()
+                        .or_else(|| spec.query.clone())
+                        .map(Value::String)
+                        .unwrap_or(Value::Null);
+                    failed.push(BatchQueueItemFailure {
+                        index,
+                        input,
+                        error,
+                    });
+                }
+            },
+            Err(failure) => failed.push(failure),
+        }
+    }
+
+    if resolved.is_empty() {
+        let summary = failed
+            .iter()
+            .take(3)
+            .map(|f| format!("[{}] {}", f.index, f.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "Failed to resolve any tracks ({} failed): {summary}",
+            failed.len()
+        ));
+    }
+
+    Ok((resolved, failed))
+}
+
+fn batch_failure_json(failure: &BatchQueueItemFailure) -> Value {
+    json!({
+        "index": failure.index,
+        "input": failure.input,
+        "error": failure.error,
+    })
+}
+
+fn handle_queue_modify_batch(
+    handle: &AppHandle<AppState>,
+    action: BatchQueueAction,
+    params: &Value,
+) -> Result<Value, String> {
+    let parsed = parse_batch_queue_params(action, params)?;
+    let default_provider = parsed.default_provider;
+    let (resolved, failed) = resolve_batch_queue_items(parsed.items, |spec| {
+        if let Some(track) = try_build_fast_path_track(handle, spec, default_provider)? {
+            return Ok(track);
+        }
+        let effective_provider = spec.provider.or_else(|| {
+            if spec
+                .video_id
+                .as_deref()
+                .is_some_and(|vid| extract_spotify_track_id(vid).is_some())
+            {
+                Some(MusicProvider::Spotify)
+            } else {
+                default_provider
+            }
+        });
+        let mut track = resolve_track(
+            handle,
+            effective_provider,
+            spec.video_id.as_deref(),
+            spec.query.as_deref(),
+        )?;
+        if track.album.is_none() {
+            track.album = spec.album.clone();
+        }
+        if track.duration_text.is_none() {
+            track.duration_text = spec.duration.clone();
+        }
+        if track.duration_secs.is_none() {
+            track.duration_secs = spec.duration_secs;
+        }
+        if track.thumbnail_url.is_none() {
+            track.thumbnail_url = spec.thumbnail_url.clone();
+        }
+        Ok(track)
+    })?;
+
+    let play_now = parsed.play_now;
+    let start_index = parsed.start_index;
+    let action_for_state = parsed.action;
+    let (added_count, queue_index, queue_len, now_playing) =
+        with_state(handle, true, move |s, tx| {
+            tx.instant();
+            let added_count = match action_for_state {
+                BatchQueueAction::AddMany => {
+                    let prev_len = s.queue.len();
+                    let count = s.enqueue_tracks_with_source(resolved, QueueSource::Mcp);
+                    if play_now && count > 0 {
+                        s.play_queue_index(prev_len);
+                    }
+                    count
+                }
+                BatchQueueAction::PlayNextMany => {
+                    s.play_next_many_with_source(resolved, QueueSource::Mcp, play_now)
+                }
+                BatchQueueAction::Set => {
+                    let count = resolved.len();
+                    let clamped_start = start_index.min(count.saturating_sub(1));
+                    s.set_queue_with_source(resolved, clamped_start, play_now, QueueSource::Mcp);
+                    count
+                }
+            };
+            (
+                added_count,
+                s.queue_index,
+                s.queue.len(),
+                s.current_track().map(track_json),
+            )
+        })?;
+
+    Ok(json!({
+        "action": parsed.action.as_str(),
+        "added_count": added_count,
+        "failed": failed.iter().map(batch_failure_json).collect::<Vec<_>>(),
+        "queue_index": queue_index,
+        "queue_len": queue_len,
+        "now_playing": now_playing,
+    }))
 }
 
 fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
@@ -814,7 +1191,7 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
             let track_for_ui = track.clone();
             let (index, queue_len) = with_state(handle, true, move |s, tx| {
                 tx.instant();
-                let index = s.enqueue_track(track_for_ui);
+                let index = s.enqueue_track_with_source(track_for_ui, QueueSource::Mcp);
                 (index, s.queue.len())
             })?;
             Ok(json!({
@@ -824,6 +1201,11 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
                 "queue_len": queue_len,
             }))
         }
+        "add_many" => handle_queue_modify_batch(handle, BatchQueueAction::AddMany, params),
+        "play_next_many" => {
+            handle_queue_modify_batch(handle, BatchQueueAction::PlayNextMany, params)
+        }
+        "set" => handle_queue_modify_batch(handle, BatchQueueAction::Set, params),
         "play_index" => {
             let index = required_usize(params, "index")?;
             with_state(handle, true, move |s, tx| {
@@ -879,7 +1261,7 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
             })
         }
         _ => Err(format!(
-            "Unknown queue_modify action '{raw_action}'. Expected one of: add, play_index, remove, clear."
+            "Unknown queue_modify action '{raw_action}'. Expected one of: add, add_many, play_next_many, set, play_index, remove, clear."
         )),
     }
 }
@@ -1950,7 +2332,9 @@ fn handle_get_history(handle: &AppHandle<AppState>, params: &Value) -> Result<Va
 
 #[derive(Debug, PartialEq)]
 struct SessionSignalsQueryParams {
+    scope: SessionSignalsScope,
     since_id: Option<u64>,
+    since_ms: Option<u64>,
     limit: usize,
     kinds: Vec<SessionSignalKind>,
 }
@@ -1962,7 +2346,13 @@ fn parse_session_signals_params(params: &Value) -> Result<SessionSignalsQueryPar
         );
     }
 
+    let scope = match params.get("scope") {
+        None | Some(Value::Null) => SessionSignalsScope::Session,
+        Some(Value::String(raw)) => SessionSignalsScope::parse(raw)?,
+        Some(_) => return Err("Parameter 'scope' must be a string.".to_string()),
+    };
     let since_id = optional_u64(params, "since_id")?;
+    let since_ms = optional_u64(params, "since_ms")?;
     let raw_limit = optional_usize(params, "limit")?.unwrap_or(DEFAULT_SESSION_SIGNALS_LIMIT);
     if raw_limit == 0 {
         return Err("Parameter 'limit' must be >= 1.".to_string());
@@ -1975,7 +2365,9 @@ fn parse_session_signals_params(params: &Value) -> Result<SessionSignalsQueryPar
     }
 
     Ok(SessionSignalsQueryParams {
+        scope,
         since_id,
+        since_ms,
         limit,
         kinds,
     })
@@ -1985,10 +2377,67 @@ fn handle_get_session_signals(handle: &AppHandle<AppState>, params: &Value) -> R
     let query = parse_session_signals_params(params)?;
     with_state(handle, false, move |s, _| {
         let kinds_filter = (!query.kinds.is_empty()).then_some(query.kinds.as_slice());
-        let snapshot = s
-            .session_signals
-            .query(query.since_id, Some(query.limit), kinds_filter);
+        let snapshot = s.session_signals.query_with_options(
+            query.scope,
+            query.since_id,
+            query.since_ms,
+            Some(query.limit),
+            kinds_filter,
+        );
         session_signals_snapshot_json(&snapshot)
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct TasteProfileQueryParams {
+    days: u32,
+    cooldown_hours: u32,
+    limit: usize,
+    provider: Option<MusicProvider>,
+}
+
+fn parse_taste_profile_params(params: &Value) -> Result<TasteProfileQueryParams, String> {
+    if !params.is_null() && !params.is_object() {
+        return Err(
+            "Parameter payload for 'get_taste_profile' must be a JSON object.".to_string(),
+        );
+    }
+
+    let days = match optional_u64(params, "days")? {
+        None => DEFAULT_TASTE_PROFILE_DAYS,
+        Some(0) => return Err("Parameter 'days' must be >= 1.".to_string()),
+        Some(raw) => raw.min(u64::from(MAX_TASTE_PROFILE_DAYS)) as u32,
+    };
+    let cooldown_hours = match optional_u64(params, "cooldown_hours")? {
+        None => DEFAULT_TASTE_COOLDOWN_HOURS,
+        Some(0) => return Err("Parameter 'cooldown_hours' must be >= 1.".to_string()),
+        Some(raw) => raw.min(u64::from(MAX_TASTE_COOLDOWN_HOURS)) as u32,
+    };
+    let raw_limit = optional_usize(params, "limit")?.unwrap_or(DEFAULT_TASTE_LIMIT);
+    if raw_limit == 0 {
+        return Err("Parameter 'limit' must be >= 1.".to_string());
+    }
+    let limit = raw_limit.clamp(1, MAX_TASTE_LIMIT);
+    let provider = optional_provider(params)?;
+
+    Ok(TasteProfileQueryParams {
+        days,
+        cooldown_hours,
+        limit,
+        provider,
+    })
+}
+
+fn handle_get_taste_profile(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
+    let query = parse_taste_profile_params(params)?;
+    with_state(handle, false, move |s, _| {
+        let profile = s.session_signals.taste_profile(
+            query.days,
+            query.cooldown_hours,
+            query.limit,
+            query.provider,
+        );
+        taste_profile_json(&profile)
     })
 }
 
@@ -3383,25 +3832,138 @@ fn session_signal_json(signal: &SessionSignal) -> Value {
         "duration_secs": signal.duration_secs,
         "completion_ratio": signal.completion_ratio,
         "reason": signal.reason,
+        "queued_by": signal.queued_by.map(|src| src.as_str()),
+    })
+}
+
+fn session_signals_summary_json(summary: &SessionSignalsSummary) -> Value {
+    json!({
+        "liked_count": summary.liked_count,
+        "unliked_count": summary.unliked_count,
+        "completed_count": summary.completed_count,
+        "skipped_early_count": summary.skipped_early_count,
+        "skipped_mid_count": summary.skipped_mid_count,
+        "replayed_count": summary.replayed_count,
+        "queue_removed_count": summary.queue_removed_count,
     })
 }
 
 fn session_signals_snapshot_json(snapshot: &SessionSignalsSnapshot) -> Value {
     json!({
+        "scope": snapshot.scope.as_str(),
         "cursor": snapshot.cursor,
         "session_started_at_ms": snapshot.session_started_at_ms,
         "returned_count": snapshot.returned_count,
         "truncated": snapshot.truncated,
-        "summary": {
-            "liked_count": snapshot.summary.liked_count,
-            "unliked_count": snapshot.summary.unliked_count,
-            "completed_count": snapshot.summary.completed_count,
-            "skipped_early_count": snapshot.summary.skipped_early_count,
-            "skipped_mid_count": snapshot.summary.skipped_mid_count,
-            "replayed_count": snapshot.summary.replayed_count,
-            "queue_removed_count": snapshot.summary.queue_removed_count,
-        },
+        "summary": session_signals_summary_json(&snapshot.summary),
         "signals": snapshot.signals.iter().map(session_signal_json).collect::<Vec<_>>(),
+    })
+}
+
+fn taste_track_score_json(track: &TasteTrackScore) -> Value {
+    json!({
+        "video_id": track.video_id,
+        "provider": track.provider.id(),
+        "title": track.title,
+        "artist": track.artist,
+        "album": track.album,
+        "score": track.score,
+        "likes": track.likes,
+        "completions": track.completions,
+        "replays": track.replays,
+        "early_skips": track.early_skips,
+        "last_seen_ms": track.last_seen_ms,
+    })
+}
+
+fn taste_artist_score_json(artist: &TasteArtistScore) -> Value {
+    json!({
+        "artist": artist.artist,
+        "score": artist.score,
+        "likes": artist.likes,
+        "completions": artist.completions,
+        "replays": artist.replays,
+        "early_skips": artist.early_skips,
+        "queue_removals": artist.queue_removals,
+        "unique_tracks": artist.unique_tracks,
+        "last_seen_ms": artist.last_seen_ms,
+    })
+}
+
+fn taste_cooldown_track_json(track: &TasteCooldownTrack) -> Value {
+    json!({
+        "video_id": track.video_id,
+        "provider": track.provider.id(),
+        "title": track.title,
+        "artist": track.artist,
+        "last_played_ms": track.last_played_ms,
+        "last_kind": track.last_kind.as_str(),
+    })
+}
+
+fn time_of_day_bucket_json(bucket: &TimeOfDayBucket) -> Value {
+    json!({
+        "positive_signals": bucket.positive_signals,
+        "top_artists": bucket
+            .top_artists
+            .iter()
+            .map(|entry| {
+                json!({
+                    "artist": entry.artist,
+                    "count": entry.count,
+                })
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn taste_profile_json(profile: &TasteProfile) -> Value {
+    json!({
+        "window_days": profile.window_days,
+        "cooldown_hours": profile.cooldown_hours,
+        "total_signals": profile.total_signals,
+        "summary": session_signals_summary_json(&profile.summary),
+        "top_tracks": profile
+            .top_tracks
+            .iter()
+            .map(taste_track_score_json)
+            .collect::<Vec<_>>(),
+        "top_artists": profile
+            .top_artists
+            .iter()
+            .map(taste_artist_score_json)
+            .collect::<Vec<_>>(),
+        "hard_vetoes": {
+            "tracks": profile
+                .hard_vetoes
+                .tracks
+                .iter()
+                .map(taste_track_score_json)
+                .collect::<Vec<_>>(),
+            "artists": profile
+                .hard_vetoes
+                .artists
+                .iter()
+                .map(taste_artist_score_json)
+                .collect::<Vec<_>>(),
+        },
+        "recent_cooldown": profile
+            .recent_cooldown
+            .iter()
+            .map(taste_cooldown_track_json)
+            .collect::<Vec<_>>(),
+        "time_of_day": {
+            "morning": time_of_day_bucket_json(&profile.time_of_day.morning),
+            "afternoon": time_of_day_bucket_json(&profile.time_of_day.afternoon),
+            "evening": time_of_day_bucket_json(&profile.time_of_day.evening),
+            "late_night": time_of_day_bucket_json(&profile.time_of_day.late_night),
+        },
+        "mcp_feedback": {
+            "total_signals": profile.mcp_feedback.total_signals,
+            "accepted_count": profile.mcp_feedback.accepted_count,
+            "rejected_count": profile.mcp_feedback.rejected_count,
+            "acceptance_rate": profile.mcp_feedback.acceptance_rate,
+        },
     })
 }
 
@@ -4436,7 +4998,9 @@ mod tests {
     #[test]
     fn parse_session_signals_params_validates_defaults_bounds_and_kinds() {
         let defaults = SessionSignalsQueryParams {
+            scope: SessionSignalsScope::Session,
             since_id: None,
+            since_ms: None,
             limit: DEFAULT_SESSION_SIGNALS_LIMIT,
             kinds: Vec::new(),
         };
@@ -4445,19 +5009,25 @@ mod tests {
         assert_eq!(
             parse_session_signals_params(&Value::Null),
             Ok(SessionSignalsQueryParams {
+                scope: SessionSignalsScope::Session,
                 since_id: None,
+                since_ms: None,
                 limit: DEFAULT_SESSION_SIGNALS_LIMIT,
                 kinds: Vec::new(),
             })
         );
         assert_eq!(
             parse_session_signals_params(&json!({
+                "scope": null,
                 "since_id": null,
+                "since_ms": null,
                 "limit": null,
                 "kinds": null,
             })),
             Ok(SessionSignalsQueryParams {
+                scope: SessionSignalsScope::Session,
                 since_id: None,
+                since_ms: None,
                 limit: DEFAULT_SESSION_SIGNALS_LIMIT,
                 kinds: Vec::new(),
             })
@@ -4467,7 +5037,9 @@ mod tests {
                 "kinds": [],
             })),
             Ok(SessionSignalsQueryParams {
+                scope: SessionSignalsScope::Session,
                 since_id: None,
+                since_ms: None,
                 limit: DEFAULT_SESSION_SIGNALS_LIMIT,
                 kinds: Vec::new(),
             })
@@ -4475,12 +5047,16 @@ mod tests {
 
         assert_eq!(
             parse_session_signals_params(&json!({
+                "scope": "all",
                 "since_id": 0,
+                "since_ms": 1_700_000_000_000u64,
                 "limit": 15,
                 "kinds": ["liked", "SKIPPED_EARLY", " queue_removed "]
             })),
             Ok(SessionSignalsQueryParams {
+                scope: SessionSignalsScope::All,
                 since_id: Some(0),
+                since_ms: Some(1_700_000_000_000),
                 limit: 15,
                 kinds: vec![
                     SessionSignalKind::Liked,
@@ -4492,12 +5068,16 @@ mod tests {
 
         assert_eq!(
             parse_session_signals_params(&json!({
+                "scope": " SESSION ",
                 "since_id": 42,
+                "since_ms": 0,
                 "limit": MAX_SESSION_SIGNALS + 500,
                 "kinds": ["completed", "skipped_mid", "replayed", "unliked"]
             })),
             Ok(SessionSignalsQueryParams {
+                scope: SessionSignalsScope::Session,
                 since_id: Some(42),
+                since_ms: Some(0),
                 limit: MAX_SESSION_SIGNALS,
                 kinds: vec![
                     SessionSignalKind::Completed,
@@ -4507,6 +5087,11 @@ mod tests {
                 ],
             })
         );
+
+        assert!(parse_session_signals_params(&json!({ "scope": "lifetime" })).is_err());
+        assert!(parse_session_signals_params(&json!({ "scope": "" })).is_err());
+        assert!(parse_session_signals_params(&json!({ "scope": 123 })).is_err());
+        assert!(parse_session_signals_params(&json!({ "scope": true })).is_err());
 
         assert_eq!(
             parse_session_signals_params(&json!({ "limit": 0 })),
@@ -4519,6 +5104,10 @@ mod tests {
         assert!(parse_session_signals_params(&json!({ "since_id": -1 })).is_err());
         assert!(parse_session_signals_params(&json!({ "since_id": 1.5 })).is_err());
         assert!(parse_session_signals_params(&json!({ "since_id": "10" })).is_err());
+
+        assert!(parse_session_signals_params(&json!({ "since_ms": -1 })).is_err());
+        assert!(parse_session_signals_params(&json!({ "since_ms": 1.5 })).is_err());
+        assert!(parse_session_signals_params(&json!({ "since_ms": "1000" })).is_err());
 
         assert!(parse_session_signals_params(&json!({ "kinds": "liked" })).is_err());
         assert!(parse_session_signals_params(&json!({ "kinds": [""] })).is_err());
@@ -4570,11 +5159,12 @@ mod tests {
         };
 
         let snapshot = SessionSignalsSnapshot {
+            scope: SessionSignalsScope::All,
             cursor: 12,
             session_started_at_ms: 1_700_000_000_000,
             returned_count: 2,
             truncated: true,
-            summary: crate::session_signals::SessionSignalsSummary {
+            summary: SessionSignalsSummary {
                 liked_count: 3,
                 unliked_count: 1,
                 completed_count: 4,
@@ -4593,6 +5183,7 @@ mod tests {
                     duration_secs: Some(213.0),
                     completion_ratio: Some(0.0869),
                     reason: Some("next_track".to_string()),
+                    queued_by: Some(QueueSource::Mcp),
                 },
                 SessionSignal {
                     id: 12,
@@ -4603,13 +5194,15 @@ mod tests {
                     duration_secs: None,
                     completion_ratio: None,
                     reason: None,
+                    queued_by: None,
                 },
             ],
         };
 
         let encoded = session_signals_snapshot_json(&snapshot);
         let root = encoded.as_object().expect("snapshot root object");
-        assert_eq!(root.len(), 6);
+        assert_eq!(root.len(), 7);
+        assert_eq!(encoded["scope"], json!("all"));
         assert_eq!(encoded["cursor"], json!(12));
         assert_eq!(encoded["session_started_at_ms"], json!(1_700_000_000_000u64));
         assert_eq!(encoded["returned_count"], json!(2));
@@ -4629,7 +5222,7 @@ mod tests {
         assert_eq!(signals.len(), 2);
 
         let first = signals[0].as_object().expect("first signal object");
-        assert_eq!(first.len(), 8);
+        assert_eq!(first.len(), 9);
         assert_eq!(signals[0]["id"], json!(11));
         assert_eq!(signals[0]["timestamp_ms"], json!(1_700_000_010_000u64));
         assert_eq!(signals[0]["kind"], json!("skipped_early"));
@@ -4637,6 +5230,7 @@ mod tests {
         assert_eq!(signals[0]["duration_secs"], json!(213.0));
         assert_eq!(signals[0]["completion_ratio"], json!(0.0869));
         assert_eq!(signals[0]["reason"], json!("next_track"));
+        assert_eq!(signals[0]["queued_by"], json!("mcp"));
         assert_eq!(signals[0]["track"]["provider"], json!("spotify"));
         assert_eq!(signals[0]["track"]["video_id"], json!("4cOdK2wGLETKBW3PvgPWqT"));
         assert_eq!(signals[0]["track"]["title"], json!("Song One"));
@@ -4647,7 +5241,7 @@ mod tests {
         assert_eq!(signals[0]["track"]["is_liked"], json!(true));
 
         let second = signals[1].as_object().expect("second signal object");
-        assert_eq!(second.len(), 8);
+        assert_eq!(second.len(), 9);
         assert_eq!(signals[1]["id"], json!(12));
         assert_eq!(signals[1]["timestamp_ms"], json!(1_700_000_020_000u64));
         assert_eq!(signals[1]["kind"], json!("liked"));
@@ -4655,6 +5249,7 @@ mod tests {
         assert_eq!(signals[1]["duration_secs"], Value::Null);
         assert_eq!(signals[1]["completion_ratio"], Value::Null);
         assert_eq!(signals[1]["reason"], Value::Null);
+        assert_eq!(signals[1]["queued_by"], Value::Null);
         assert_eq!(signals[1]["track"]["provider"], json!("youtube_music"));
         assert_eq!(signals[1]["track"]["video_id"], json!("dQw4w9WgXcQ"));
         assert_eq!(signals[1]["track"]["title"], json!("Song Two"));
@@ -4663,5 +5258,470 @@ mod tests {
         assert_eq!(signals[1]["track"]["duration"], json!("3:00"));
         assert_eq!(signals[1]["track"]["duration_secs"], json!(180.0));
         assert_eq!(signals[1]["track"]["is_liked"], json!(false));
+    }
+
+    #[test]
+    fn parse_taste_profile_params_validates_defaults_bounds_and_provider() {
+        let defaults = TasteProfileQueryParams {
+            days: DEFAULT_TASTE_PROFILE_DAYS,
+            cooldown_hours: DEFAULT_TASTE_COOLDOWN_HOURS,
+            limit: DEFAULT_TASTE_LIMIT,
+            provider: None,
+        };
+        assert_eq!(defaults.days, 30);
+        assert_eq!(defaults.cooldown_hours, 48);
+        assert_eq!(defaults.limit, 20);
+        assert_eq!(parse_taste_profile_params(&json!({})), Ok(defaults));
+        assert_eq!(
+            parse_taste_profile_params(&Value::Null),
+            Ok(TasteProfileQueryParams {
+                days: DEFAULT_TASTE_PROFILE_DAYS,
+                cooldown_hours: DEFAULT_TASTE_COOLDOWN_HOURS,
+                limit: DEFAULT_TASTE_LIMIT,
+                provider: None,
+            })
+        );
+        assert_eq!(
+            parse_taste_profile_params(&json!({
+                "days": null,
+                "cooldown_hours": null,
+                "limit": null,
+                "provider": null,
+            })),
+            Ok(TasteProfileQueryParams {
+                days: DEFAULT_TASTE_PROFILE_DAYS,
+                cooldown_hours: DEFAULT_TASTE_COOLDOWN_HOURS,
+                limit: DEFAULT_TASTE_LIMIT,
+                provider: None,
+            })
+        );
+
+        assert_eq!(
+            parse_taste_profile_params(&json!({
+                "days": 90,
+                "cooldown_hours": 12,
+                "limit": 15,
+                "provider": "spotify",
+            })),
+            Ok(TasteProfileQueryParams {
+                days: 90,
+                cooldown_hours: 12,
+                limit: 15,
+                provider: Some(MusicProvider::Spotify),
+            })
+        );
+
+        assert_eq!(
+            parse_taste_profile_params(&json!({
+                "days": MAX_TASTE_PROFILE_DAYS + 500,
+                "cooldown_hours": MAX_TASTE_COOLDOWN_HOURS + 500,
+                "limit": MAX_TASTE_LIMIT + 500,
+                "provider": "youtube_music",
+            })),
+            Ok(TasteProfileQueryParams {
+                days: MAX_TASTE_PROFILE_DAYS,
+                cooldown_hours: MAX_TASTE_COOLDOWN_HOURS,
+                limit: MAX_TASTE_LIMIT,
+                provider: Some(MusicProvider::YouTubeMusic),
+            })
+        );
+
+        assert_eq!(
+            parse_taste_profile_params(&json!({ "days": 0 })),
+            Err("Parameter 'days' must be >= 1.".to_string())
+        );
+        assert!(parse_taste_profile_params(&json!({ "days": -3 })).is_err());
+        assert!(parse_taste_profile_params(&json!({ "days": 7.5 })).is_err());
+        assert!(parse_taste_profile_params(&json!({ "days": "30" })).is_err());
+
+        assert_eq!(
+            parse_taste_profile_params(&json!({ "cooldown_hours": 0 })),
+            Err("Parameter 'cooldown_hours' must be >= 1.".to_string())
+        );
+        assert!(parse_taste_profile_params(&json!({ "cooldown_hours": -1 })).is_err());
+        assert!(parse_taste_profile_params(&json!({ "cooldown_hours": 2.5 })).is_err());
+        assert!(parse_taste_profile_params(&json!({ "cooldown_hours": "48" })).is_err());
+
+        assert_eq!(
+            parse_taste_profile_params(&json!({ "limit": 0 })),
+            Err("Parameter 'limit' must be >= 1.".to_string())
+        );
+        assert!(parse_taste_profile_params(&json!({ "limit": -5 })).is_err());
+        assert!(parse_taste_profile_params(&json!({ "limit": 10.5 })).is_err());
+        assert!(parse_taste_profile_params(&json!({ "limit": "20" })).is_err());
+
+        assert!(parse_taste_profile_params(&json!({ "provider": "tidal" })).is_err());
+        assert!(parse_taste_profile_params(&json!("invalid")).is_err());
+    }
+
+    #[test]
+    fn taste_profile_json_serializes_expected_shape() {
+        use crate::session_signals::{
+            TasteHardVetoes, TasteMcpFeedback, TasteTimeOfDay, TimeOfDayArtistCount,
+        };
+
+        let profile = TasteProfile {
+            window_days: 30,
+            cooldown_hours: 48,
+            total_signals: 14,
+            summary: SessionSignalsSummary {
+                liked_count: 4,
+                unliked_count: 1,
+                completed_count: 5,
+                skipped_early_count: 2,
+                skipped_mid_count: 1,
+                replayed_count: 1,
+                queue_removed_count: 0,
+            },
+            top_tracks: vec![TasteTrackScore {
+                video_id: "vid1".to_string(),
+                provider: MusicProvider::YouTubeMusic,
+                title: "Track One".to_string(),
+                artist: "Artist One".to_string(),
+                album: Some("Album One".to_string()),
+                score: 9.5,
+                likes: 1,
+                completions: 3,
+                replays: 1,
+                early_skips: 0,
+                last_seen_ms: 1_700_000_100_000,
+            }],
+            top_artists: vec![TasteArtistScore {
+                artist: "Artist One".to_string(),
+                score: 12.0,
+                likes: 2,
+                completions: 4,
+                replays: 1,
+                early_skips: 0,
+                queue_removals: 0,
+                unique_tracks: 2,
+                last_seen_ms: 1_700_000_100_000,
+            }],
+            hard_vetoes: TasteHardVetoes {
+                tracks: vec![TasteTrackScore {
+                    video_id: "4cOdK2wGLETKBW3PvgPWqT".to_string(),
+                    provider: MusicProvider::Spotify,
+                    title: "Skipped Track".to_string(),
+                    artist: "Skipped Artist".to_string(),
+                    album: None,
+                    score: -6.0,
+                    likes: 0,
+                    completions: 0,
+                    replays: 0,
+                    early_skips: 2,
+                    last_seen_ms: 1_700_000_050_000,
+                }],
+                artists: vec![TasteArtistScore {
+                    artist: "Skipped Artist".to_string(),
+                    score: -8.0,
+                    likes: 0,
+                    completions: 0,
+                    replays: 0,
+                    early_skips: 2,
+                    queue_removals: 1,
+                    unique_tracks: 1,
+                    last_seen_ms: 1_700_000_050_000,
+                }],
+            },
+            recent_cooldown: vec![TasteCooldownTrack {
+                video_id: "vid1".to_string(),
+                provider: MusicProvider::YouTubeMusic,
+                title: "Track One".to_string(),
+                artist: "Artist One".to_string(),
+                last_played_ms: 1_700_000_100_000,
+                last_kind: SessionSignalKind::Completed,
+            }],
+            time_of_day: TasteTimeOfDay {
+                morning: TimeOfDayBucket {
+                    positive_signals: 2,
+                    top_artists: vec![TimeOfDayArtistCount {
+                        artist: "Morning Artist".to_string(),
+                        count: 2,
+                    }],
+                },
+                afternoon: TimeOfDayBucket {
+                    positive_signals: 0,
+                    top_artists: Vec::new(),
+                },
+                evening: TimeOfDayBucket {
+                    positive_signals: 5,
+                    top_artists: vec![TimeOfDayArtistCount {
+                        artist: "Artist One".to_string(),
+                        count: 3,
+                    }],
+                },
+                late_night: TimeOfDayBucket {
+                    positive_signals: 1,
+                    top_artists: Vec::new(),
+                },
+            },
+            mcp_feedback: TasteMcpFeedback {
+                total_signals: 5,
+                accepted_count: 4,
+                rejected_count: 1,
+                acceptance_rate: Some(0.8),
+            },
+        };
+
+        let encoded = taste_profile_json(&profile);
+        let root = encoded.as_object().expect("taste profile root");
+        assert_eq!(root.len(), 10);
+        assert_eq!(encoded["window_days"], json!(30));
+        assert_eq!(encoded["cooldown_hours"], json!(48));
+        assert_eq!(encoded["total_signals"], json!(14));
+        assert_eq!(encoded["summary"]["completed_count"], json!(5));
+        assert_eq!(encoded["summary"]["liked_count"], json!(4));
+
+        let top_track = encoded["top_tracks"][0].as_object().expect("top track");
+        assert_eq!(top_track.len(), 11);
+        assert_eq!(encoded["top_tracks"][0]["video_id"], json!("vid1"));
+        assert_eq!(encoded["top_tracks"][0]["provider"], json!("youtube_music"));
+        assert_eq!(encoded["top_tracks"][0]["album"], json!("Album One"));
+        assert_eq!(encoded["top_tracks"][0]["score"], json!(9.5));
+
+        let top_artist = encoded["top_artists"][0].as_object().expect("top artist");
+        assert_eq!(top_artist.len(), 9);
+        assert_eq!(encoded["top_artists"][0]["artist"], json!("Artist One"));
+        assert_eq!(encoded["top_artists"][0]["unique_tracks"], json!(2));
+
+        assert_eq!(encoded["hard_vetoes"]["tracks"][0]["provider"], json!("spotify"));
+        assert_eq!(encoded["hard_vetoes"]["tracks"][0]["album"], Value::Null);
+        assert_eq!(encoded["hard_vetoes"]["artists"][0]["queue_removals"], json!(1));
+
+        let cooldown = encoded["recent_cooldown"][0]
+            .as_object()
+            .expect("cooldown track");
+        assert_eq!(cooldown.len(), 6);
+        assert_eq!(encoded["recent_cooldown"][0]["last_kind"], json!("completed"));
+
+        assert_eq!(encoded["time_of_day"]["morning"]["positive_signals"], json!(2));
+        assert_eq!(
+            encoded["time_of_day"]["morning"]["top_artists"][0]["artist"],
+            json!("Morning Artist")
+        );
+        assert_eq!(encoded["time_of_day"]["morning"]["top_artists"][0]["count"], json!(2));
+        assert_eq!(encoded["time_of_day"]["afternoon"]["positive_signals"], json!(0));
+        assert_eq!(encoded["time_of_day"]["evening"]["positive_signals"], json!(5));
+        assert_eq!(encoded["time_of_day"]["late_night"]["positive_signals"], json!(1));
+
+        let mcp_feedback = encoded["mcp_feedback"].as_object().expect("mcp feedback");
+        assert_eq!(mcp_feedback.len(), 4);
+        assert_eq!(encoded["mcp_feedback"]["total_signals"], json!(5));
+        assert_eq!(encoded["mcp_feedback"]["accepted_count"], json!(4));
+        assert_eq!(encoded["mcp_feedback"]["rejected_count"], json!(1));
+        assert_eq!(encoded["mcp_feedback"]["acceptance_rate"], json!(0.8));
+    }
+
+    #[test]
+    fn parse_batch_queue_params_validates_bounds_and_defaults() {
+        assert!(parse_batch_queue_params(BatchQueueAction::Set, &json!({})).is_err());
+        assert!(
+            parse_batch_queue_params(BatchQueueAction::Set, &json!({ "tracks": "not-array" }))
+                .is_err()
+        );
+        assert!(
+            parse_batch_queue_params(BatchQueueAction::Set, &json!({ "tracks": [] })).is_err()
+        );
+
+        let too_many: Vec<Value> = (0..=MAX_BATCH_QUEUE_TRACKS)
+            .map(|i| json!({ "video_id": format!("vid{i}") }))
+            .collect();
+        let err = parse_batch_queue_params(
+            BatchQueueAction::AddMany,
+            &json!({ "tracks": too_many }),
+        )
+        .expect_err("over 50 tracks should fail");
+        assert!(err.contains("50"));
+
+        let parsed_set = parse_batch_queue_params(
+            BatchQueueAction::Set,
+            &json!({
+                "provider": "spotify",
+                "tracks": [
+                    { "video_id": "4cOdK2wGLETKBW3PvgPWqT", "title": "Song", "artist": "Artist" }
+                ]
+            }),
+        )
+        .expect("valid set params");
+        assert!(parsed_set.play_now);
+        assert_eq!(parsed_set.start_index, 0);
+        assert_eq!(parsed_set.default_provider, Some(MusicProvider::Spotify));
+        let first = parsed_set.items[0].as_ref().expect("first spec");
+        assert_eq!(first.provider, None);
+
+        let parsed_add = parse_batch_queue_params(
+            BatchQueueAction::AddMany,
+            &json!({
+                "tracks": [{ "query": "test song" }],
+                "start_index": 2
+            }),
+        )
+        .expect("valid add_many params");
+        assert!(!parsed_add.play_now);
+        assert_eq!(parsed_add.start_index, 2);
+
+        let parsed_next = parse_batch_queue_params(
+            BatchQueueAction::PlayNextMany,
+            &json!({
+                "tracks": [{ "query": "test song" }],
+                "play_now": true
+            }),
+        )
+        .expect("valid play_next_many params");
+        assert!(parsed_next.play_now);
+    }
+
+    #[test]
+    fn fast_path_track_builds_without_network_for_ytm_and_spotify() {
+        let ytm_spec = BatchQueueTrackSpec {
+            video_id: Some("dQw4w9WgXcQ".to_string()),
+            query: None,
+            provider: Some(MusicProvider::YouTubeMusic),
+            title: Some("Song YTM".to_string()),
+            artist: Some("Artist YTM".to_string()),
+            album: Some("Album YTM".to_string()),
+            duration: Some("3:33".to_string()),
+            duration_secs: Some(213.0),
+            thumbnail_url: Some("https://example.invalid/thumb.jpg".to_string()),
+        };
+        let ytm_track = try_build_fast_path_track_with_resolver(&ytm_spec, None, |_| {
+            panic!("explicit provider should not invoke fallback resolver")
+        })
+        .expect("fast path ok")
+        .expect("should build track");
+        assert_eq!(ytm_track.provider, MusicProvider::YouTubeMusic);
+        assert_eq!(ytm_track.video_id, "dQw4w9WgXcQ");
+        assert_eq!(ytm_track.title, "Song YTM");
+        assert_eq!(ytm_track.artist, "Artist YTM");
+        assert_eq!(ytm_track.album.as_deref(), Some("Album YTM"));
+        assert_eq!(ytm_track.duration_text.as_deref(), Some("3:33"));
+        assert_eq!(ytm_track.duration_secs, Some(213.0));
+        assert_eq!(
+            ytm_track.thumbnail_url.as_deref(),
+            Some("https://example.invalid/thumb.jpg")
+        );
+        assert!(!ytm_track.is_liked);
+
+        let spotify_uri_spec = BatchQueueTrackSpec {
+            video_id: Some("spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string()),
+            query: None,
+            provider: None,
+            title: Some("Song Spotify".to_string()),
+            artist: Some("Artist Spotify".to_string()),
+            album: None,
+            duration: None,
+            duration_secs: None,
+            thumbnail_url: None,
+        };
+        let spotify_track = try_build_fast_path_track_with_resolver(
+            &spotify_uri_spec,
+            Some(MusicProvider::YouTubeMusic),
+            |_| panic!("spotify URI should infer provider even with top-level fallback provider"),
+        )
+        .expect("fast path ok")
+        .expect("should build spotify track");
+        assert_eq!(spotify_track.provider, MusicProvider::Spotify);
+        assert_eq!(spotify_track.video_id, "4cOdK2wGLETKBW3PvgPWqT");
+
+        let fallback_spec = BatchQueueTrackSpec {
+            video_id: Some("abc123xyz".to_string()),
+            query: None,
+            provider: None,
+            title: Some("Song Fallback".to_string()),
+            artist: Some("Artist Fallback".to_string()),
+            album: None,
+            duration: None,
+            duration_secs: None,
+            thumbnail_url: None,
+        };
+        let fallback_track = try_build_fast_path_track_with_resolver(&fallback_spec, None, |vid| {
+            assert_eq!(vid, "abc123xyz");
+            Ok(MusicProvider::YouTubeMusic)
+        })
+        .expect("fast path ok")
+        .expect("should build via fallback provider");
+        assert_eq!(fallback_track.provider, MusicProvider::YouTubeMusic);
+        assert_eq!(fallback_track.video_id, "abc123xyz");
+
+        let default_provider_track = try_build_fast_path_track_with_resolver(
+            &fallback_spec,
+            Some(MusicProvider::Spotify),
+            |_| panic!("top-level default_provider should satisfy raw video_id"),
+        )
+        .expect("fast path ok")
+        .expect("should build via default_provider");
+        assert_eq!(default_provider_track.provider, MusicProvider::Spotify);
+        assert_eq!(default_provider_track.video_id, "abc123xyz");
+
+        let incomplete_spec = BatchQueueTrackSpec {
+            video_id: Some("dQw4w9WgXcQ".to_string()),
+            query: None,
+            provider: Some(MusicProvider::YouTubeMusic),
+            title: Some("Only Title".to_string()),
+            artist: None,
+            album: None,
+            duration: None,
+            duration_secs: None,
+            thumbnail_url: None,
+        };
+        assert_eq!(
+            try_build_fast_path_track_with_resolver(&incomplete_spec, None, |_| {
+                Ok(MusicProvider::YouTubeMusic)
+            }),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn batch_queue_collects_partial_failures_and_errors_when_all_fail() {
+        let parsed = parse_batch_queue_params(
+            BatchQueueAction::AddMany,
+            &json!({
+                "tracks": [
+                    { "video_id": "vid_ok", "title": "Good", "artist": "Artist", "provider": "youtube_music" },
+                    { "title": "Missing id and query" },
+                    "not-an-object",
+                    { "query": "will_fail" }
+                ]
+            }),
+        )
+        .expect("structural parse succeeds");
+
+        let default_provider = parsed.default_provider;
+        let (resolved, failed) = resolve_batch_queue_items(parsed.items, |spec| {
+            if let Some(track) = try_build_fast_path_track_with_resolver(
+                spec,
+                default_provider,
+                |_| Ok(MusicProvider::YouTubeMusic),
+            )? {
+                return Ok(track);
+            }
+            Err("No matching song found".to_string())
+        })
+        .expect("partial success should return resolved tracks and failures");
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].video_id, "vid_ok");
+        assert_eq!(failed.len(), 3);
+        assert_eq!(failed[0].index, 1);
+        assert_eq!(failed[1].index, 2);
+        assert_eq!(failed[2].index, 3);
+        assert_eq!(failed[2].input, json!("will_fail"));
+
+        let all_bad = parse_batch_queue_params(
+            BatchQueueAction::Set,
+            &json!({
+                "tracks": [
+                    { "title": "Missing id and query" },
+                    { "video_id": "vid_neg", "duration_secs": -5.0 }
+                ]
+            }),
+        )
+        .expect("structural parse succeeds");
+        let err = resolve_batch_queue_items(all_bad.items, |_| {
+            Err("unexpected".to_string())
+        })
+        .expect_err("all-failed batch must return Err");
+        assert!(err.contains("2 failed"));
     }
 }

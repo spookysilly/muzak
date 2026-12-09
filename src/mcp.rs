@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, multi-room AirPlay 2 / HomePod and multi-AirPods audio output routing via list_outputs/set_outputs/set_output_volume/set_sync_offset, 10-band equalizer, search, queue, library, creating and managing playlists, listening history, live session listening signals (get_session_signals), collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
+const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, multi-room AirPlay 2 / HomePod and multi-AirPods audio output routing via list_outputs/set_outputs/set_output_volume/set_sync_offset, 10-band equalizer, search, single and batch queue management via queue_modify set/add_many/play_next_many, library, creating and managing playlists, listening history, persistent listening signals (get_session_signals), pre-aggregated DJ taste profiles (get_taste_profile), collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
 
 const KNOWN_TOOLS: &[&str] = &[
     "get_status",
@@ -23,6 +23,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "remove_from_playlist",
     "get_history",
     "get_session_signals",
+    "get_taste_profile",
     "open_collection",
     "like_track",
     "list_themes",
@@ -390,7 +391,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "queue_get",
-            "description": "Return the current playback queue tracks (including provider) and active queue_index.",
+            "description": "Return the current playback queue tracks (including provider and queued_by) and active queue_index.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -398,13 +399,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "queue_modify",
-            "description": "Modify the playback queue by adding a track, playing a queue index, removing an item, or clearing tracks.",
+            "description": "Modify the playback queue by adding one or many tracks (add, add_many), inserting tracks up next (play_next_many), replacing the queue atomically (set), playing a queue index, removing an item, or clearing tracks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["add", "play_index", "remove", "clear"],
+                        "enum": ["add", "add_many", "play_next_many", "set", "play_index", "remove", "clear"],
                         "description": "Queue action to perform."
                     },
                     "video_id": {
@@ -418,7 +419,66 @@ fn tool_definitions() -> Vec<Value> {
                     "provider": {
                         "type": "string",
                         "enum": ["youtube_music", "spotify"],
-                        "description": "Optional music provider; when omitted on action 'add' with query, automatically pools across all connected services; for video_id, inferred from Spotify URIs/URLs or defaults to active_provider."
+                        "description": "Optional music provider; when omitted on action 'add' with query, automatically pools across all connected services; for video_id, inferred from Spotify URIs/URLs or defaults to active_provider; also acts as fallback provider for items in 'tracks'."
+                    },
+                    "tracks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "video_id": {
+                                    "type": "string",
+                                    "description": "YouTube Music video ID or Spotify track ID/URI/URL."
+                                },
+                                "query": {
+                                    "type": "string",
+                                    "description": "Search query for a song when video_id is omitted."
+                                },
+                                "provider": {
+                                    "type": "string",
+                                    "enum": ["youtube_music", "spotify"],
+                                    "description": "Optional music provider for this track (falls back to top-level provider or inferred from Spotify URI/URL)."
+                                },
+                                "title": {
+                                    "type": "string",
+                                    "description": "Track title; providing video_id, title, and artist constructs the track directly without network lookup."
+                                },
+                                "artist": {
+                                    "type": "string",
+                                    "description": "Track artist; providing video_id, title, and artist constructs the track directly without network lookup."
+                                },
+                                "album": {
+                                    "type": "string",
+                                    "description": "Optional album title."
+                                },
+                                "duration": {
+                                    "type": "string",
+                                    "description": "Optional formatted duration string (for example '3:45')."
+                                },
+                                "duration_secs": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "description": "Optional track duration in seconds."
+                                },
+                                "thumbnail_url": {
+                                    "type": "string",
+                                    "description": "Optional artwork thumbnail URL."
+                                }
+                            }
+                        },
+                        "description": "Batch of 1-50 track specifications (for actions 'add_many', 'play_next_many', and 'set')."
+                    },
+                    "play_now": {
+                        "type": "boolean",
+                        "description": "Start playing immediately after updating the queue (defaults to true for 'set' and false for 'add_many' and 'play_next_many')."
+                    },
+                    "start_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Zero-based index in the new queue to start playback from on action 'set'."
                     },
                     "index": {
                         "type": "integer",
@@ -630,14 +690,25 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_session_signals",
-            "description": "Fetch timestamped in-session user listening signals (likes/unlikes, early/mid skips, full completions, replays, and queue removals) with cumulative summary counts and an incremental since_id cursor for DJ and queue-steering workflows.",
+            "description": "Fetch timestamped listening signals persisted in SQLite across app restarts (likes/unlikes, early/mid skips, full completions, replays, and queue removals) with cumulative summary counts, queued_by provenance ('user', 'mcp', 'radio'), scope ('session' vs 'all'), and incremental since_id or since_ms cursors for DJ and queue-steering workflows.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["session", "all"],
+                        "default": "session",
+                        "description": "Query scope: 'session' returns signals from the current app session; 'all' returns SQLite-persisted history across restarts."
+                    },
                     "since_id": {
                         "type": "integer",
                         "minimum": 0,
                         "description": "Only return signals with id greater than this cursor (pass the previous response's cursor for incremental polling)."
+                    },
+                    "since_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Only return signals with timestamp_ms greater than or equal to this Unix epoch millisecond timestamp."
                     },
                     "limit": {
                         "type": "integer",
@@ -654,6 +725,37 @@ fn tool_definitions() -> Vec<Value> {
                         },
                         "description": "Optional filter limiting returned signals to specific event kinds."
                     }
+                }
+            }
+        }),
+        json!({
+            "name": "get_taste_profile",
+            "description": "Return a pre-aggregated DJ listening taste profile computed from SQLite-persisted listening signals across restarts, including top_tracks, top_artists, hard_vetoes, recent_cooldown, time_of_day buckets (morning, afternoon, evening, late_night), and mcp_feedback acceptance metrics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "default": 30,
+                        "description": "Lookback window in days for aggregating listening signals (1-365)."
+                    },
+                    "cooldown_hours": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 168,
+                        "default": 48,
+                        "description": "Recent play cooldown window in hours for recent_cooldown tracks (1-168)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 20,
+                        "description": "Maximum number of entries to return per ranked list (1-100)."
+                    },
+                    "provider": provider_property_schema()
                 }
             }
         }),
@@ -929,6 +1031,8 @@ mod tests {
         assert!(SERVER_INSTRUCTIONS.contains("Spotify"));
         assert!(SERVER_INSTRUCTIONS.contains("playlists"));
         assert!(SERVER_INSTRUCTIONS.contains("get_session_signals"));
+        assert!(SERVER_INSTRUCTIONS.contains("get_taste_profile"));
+        assert!(SERVER_INSTRUCTIONS.contains("queue_modify"));
 
         let get_status = defs.iter().find(|d| d["name"] == "get_status").unwrap();
         let status_desc = get_status["description"].as_str().unwrap();
@@ -964,6 +1068,7 @@ mod tests {
             "get_liked_songs",
             "get_playlists",
             "get_history",
+            "get_taste_profile",
             "open_collection",
             "like_track",
             "navigate",
@@ -1175,16 +1280,95 @@ mod tests {
             json!(["offset_ms"])
         );
 
+        let queue_modify = defs.iter().find(|d| d["name"] == "queue_modify").unwrap();
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["action"]["enum"],
+            json!([
+                "add",
+                "add_many",
+                "play_next_many",
+                "set",
+                "play_index",
+                "remove",
+                "clear"
+            ])
+        );
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["tracks"]["type"],
+            json!("array")
+        );
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["tracks"]["minItems"],
+            json!(1)
+        );
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["tracks"]["maxItems"],
+            json!(50)
+        );
+        let track_item_props = &queue_modify["inputSchema"]["properties"]["tracks"]["items"]["properties"];
+        for field in [
+            "video_id",
+            "query",
+            "provider",
+            "title",
+            "artist",
+            "album",
+            "duration",
+            "duration_secs",
+            "thumbnail_url",
+        ] {
+            assert!(
+                !track_item_props[field].is_null(),
+                "missing tracks item property '{field}'"
+            );
+        }
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["play_now"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["start_index"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["start_index"]["minimum"],
+            json!(0)
+        );
+        assert_eq!(
+            queue_modify["inputSchema"]["properties"]["start_index"]["default"],
+            json!(0)
+        );
+
         let get_session_signals = defs
             .iter()
             .find(|d| d["name"] == "get_session_signals")
             .unwrap();
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["scope"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["scope"]["enum"],
+            json!(["session", "all"])
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["scope"]["default"],
+            json!("session")
+        );
         assert_eq!(
             get_session_signals["inputSchema"]["properties"]["since_id"]["type"],
             json!("integer")
         );
         assert_eq!(
             get_session_signals["inputSchema"]["properties"]["since_id"]["minimum"],
+            json!(0)
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["since_ms"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["since_ms"]["minimum"],
             json!(0)
         );
         assert_eq!(
@@ -1224,6 +1408,60 @@ mod tests {
             ])
         );
         assert!(get_session_signals["inputSchema"]["required"].is_null());
+
+        let get_taste_profile = defs
+            .iter()
+            .find(|d| d["name"] == "get_taste_profile")
+            .unwrap();
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["days"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["days"]["minimum"],
+            json!(1)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["days"]["maximum"],
+            json!(365)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["days"]["default"],
+            json!(30)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["cooldown_hours"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["cooldown_hours"]["minimum"],
+            json!(1)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["cooldown_hours"]["maximum"],
+            json!(168)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["cooldown_hours"]["default"],
+            json!(48)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["limit"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["limit"]["minimum"],
+            json!(1)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["limit"]["maximum"],
+            json!(100)
+        );
+        assert_eq!(
+            get_taste_profile["inputSchema"]["properties"]["limit"]["default"],
+            json!(20)
+        );
+        assert!(get_taste_profile["inputSchema"]["required"].is_null());
     }
 
     #[test]
@@ -1246,6 +1484,7 @@ mod tests {
             .collect();
         assert_eq!(names, KNOWN_TOOLS);
         assert!(names.contains(&"get_session_signals"));
+        assert!(names.contains(&"get_taste_profile"));
         assert!(names.contains(&"create_playlist"));
         assert!(names.contains(&"add_to_playlist"));
         assert!(names.contains(&"remove_from_playlist"));

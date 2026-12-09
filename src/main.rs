@@ -44,6 +44,7 @@ fn main() -> ExitCode {
     let saved_settings = settings::load_settings();
     let initial_scheme = mode_override.unwrap_or(saved_settings.mode).color_scheme();
     state::set_cli_theme_overrides(theme_override, mode_override);
+    state::set_cli_in_memory_signals(!is_interactive_gui);
 
     rune::prewarm_gpu();
 
