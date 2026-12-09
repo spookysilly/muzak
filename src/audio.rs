@@ -62,8 +62,9 @@ use ios_player::{
     STREAM_START_MIN_BYTES, ios_http_client, resolve_ios_fast_stream,
 };
 use stream_source::StreamBuffer;
+pub use webkit_player::WebKitSyncedCookies;
 use webkit_player::{
-    WebKitEventType, WebKitPlaybackStatus, WebKitPlayerEvent, WebKitYtmPlayer,
+    WebKitBridgeEvent, WebKitEventType, WebKitPlaybackStatus, WebKitPlayerEvent, WebKitYtmPlayer,
 };
 use ytdlp_worker::{ResolvePriority, YtdlpAuthConfig, YtdlpWorker, resolve_stream_via_cli};
 
@@ -606,6 +607,7 @@ impl AudioEngine {
                 allow_webkit: AtomicBool::new(false),
                 youtube_cookie: Mutex::new(None),
                 last_seeded_webkit_cookie: Mutex::new(None),
+                pending_synced_cookies: Mutex::new(None),
                 webkit_player: Mutex::new(None),
             }),
         }
@@ -636,7 +638,7 @@ impl AudioEngine {
             return;
         }
         if let Ok(player) = self.shared.ensure_webkit_player() {
-            self.shared.seed_webkit_cookies_if_needed(&player);
+            self.shared.seed_webkit_cookies_if_needed(&player, false);
             player.open_login_window();
         }
     }
@@ -662,10 +664,70 @@ impl AudioEngine {
         if cookie.is_none() {
             *lock_unpoison(&self.shared.last_seeded_webkit_cookie) = None;
         } else if let Some(player) = self.shared.webkit_player_handle() {
-            self.shared.seed_webkit_cookies_if_needed(&player);
+            self.shared.seed_webkit_cookies_if_needed(&player, false);
         }
         let auth = creds.and_then(ytdlp_auth_from_credentials);
         self.shared.ytdlp_worker.set_auth(auth);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_youtube_auth_forced(&self, creds: &AuthCredentials) {
+        {
+            let mut guard = lock_unpoison(&self.shared.youtube_cookie);
+            *guard = Some(creds.cookie.clone());
+        }
+        *lock_unpoison(&self.shared.pending_synced_cookies) = None;
+        self.shared
+            .ytdlp_worker
+            .set_auth(ytdlp_auth_from_credentials(creds));
+        if cfg!(target_os = "macos")
+            && self.shared.allow_webkit.load(Ordering::Acquire)
+            && !self.shared.is_shutdown.load(Ordering::Acquire)
+        {
+            if let Ok(player) = self.shared.ensure_webkit_player() {
+                self.shared.seed_webkit_cookies_if_needed(&player, true);
+            }
+        } else if let Some(player) = self.shared.webkit_player_handle() {
+            self.shared.seed_webkit_cookies_if_needed(&player, true);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn sync_youtube_auth_from_webkit(&self, creds: &AuthCredentials) {
+        {
+            let mut guard = lock_unpoison(&self.shared.youtube_cookie);
+            *guard = Some(creds.cookie.clone());
+        }
+        {
+            let mut last = lock_unpoison(&self.shared.last_seeded_webkit_cookie);
+            *last = Some(creds.cookie.clone());
+        }
+        self.shared
+            .ytdlp_worker
+            .set_auth(ytdlp_auth_from_credentials(creds));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_youtube_auth(&self) {
+        *lock_unpoison(&self.shared.youtube_cookie) = None;
+        *lock_unpoison(&self.shared.last_seeded_webkit_cookie) = None;
+        *lock_unpoison(&self.shared.pending_synced_cookies) = None;
+        self.shared.ytdlp_worker.set_auth(None);
+        if cfg!(target_os = "macos")
+            && self.shared.allow_webkit.load(Ordering::Acquire)
+            && !self.shared.is_shutdown.load(Ordering::Acquire)
+        {
+            if let Ok(player) = self.shared.ensure_webkit_player() {
+                player.clear_cookies();
+            }
+        } else if let Some(player) = self.shared.webkit_player_handle() {
+            player.clear_cookies();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn take_synced_cookies(&self) -> Option<WebKitSyncedCookies> {
+        lock_unpoison(&self.shared.pending_synced_cookies).take()
     }
 
     #[allow(dead_code)]
@@ -934,10 +996,18 @@ impl AudioEngine {
 
     #[allow(dead_code)]
     pub fn prewarm(&self) {
-        if self.shared.is_shutdown.load(Ordering::Acquire) || self.shared.is_webkit_preferred() {
+        if self.shared.is_shutdown.load(Ordering::Acquire) {
             return;
         }
-        self.shared.ytdlp_worker.prewarm();
+        if cfg!(target_os = "macos")
+            && self.shared.allow_webkit.load(Ordering::Acquire)
+            && let Ok(player) = self.shared.ensure_webkit_player()
+        {
+            self.shared.probe_webkit_cookies_on_startup(&player);
+        }
+        if !self.shared.is_webkit_preferred() {
+            self.shared.ytdlp_worker.prewarm();
+        }
     }
 
     #[allow(dead_code)]
@@ -989,6 +1059,7 @@ impl AudioEngine {
             (old_output, old_warm)
         };
 
+        *lock_unpoison(&self.shared.pending_synced_cookies) = None;
         let old_webkit = lock_unpoison(&self.shared.webkit_player).take();
         if let Some(player) = old_webkit {
             player.shutdown();
@@ -1110,7 +1181,7 @@ impl AudioEngine {
         if use_webkit {
             match self.shared.ensure_webkit_player() {
                 Ok(player) => {
-                    self.shared.seed_webkit_cookies_if_needed(&player);
+                    self.shared.seed_webkit_cookies_if_needed(&player, false);
                     let eq = self.shared.eq.get().normalized();
                     if self.shared.is_current(generation) {
                         player.load_and_play(generation, &trimmed, volume, is_muted, &eq);
@@ -1572,6 +1643,7 @@ struct EngineShared {
     allow_webkit: AtomicBool,
     youtube_cookie: Mutex<Option<String>>,
     last_seeded_webkit_cookie: Mutex<Option<String>>,
+    pending_synced_cookies: Mutex<Option<WebKitSyncedCookies>>,
     webkit_player: Mutex<Option<Arc<WebKitYtmPlayer>>>,
 }
 
@@ -1615,7 +1687,7 @@ impl EngineShared {
         let weak_shared = Arc::downgrade(self);
         let new_player = WebKitYtmPlayer::new(move |ev| {
             if let Some(shared) = weak_shared.upgrade() {
-                shared.handle_webkit_event(ev);
+                shared.handle_webkit_bridge_event(ev);
             }
         })?;
         let mut slot = lock_unpoison(&self.webkit_player);
@@ -1635,21 +1707,48 @@ impl EngineShared {
         Ok(player)
     }
 
-    fn seed_webkit_cookies_if_needed(&self, player: &WebKitYtmPlayer) {
+    fn probe_webkit_cookies_on_startup(&self, player: &WebKitYtmPlayer) {
+        let has_cookie = lock_unpoison(&self.youtube_cookie).is_some();
+        if has_cookie {
+            self.seed_webkit_cookies_if_needed(player, false);
+        } else {
+            player.seed_cookies("", false);
+        }
+    }
+
+    fn seed_webkit_cookies_if_needed(&self, player: &WebKitYtmPlayer, force_overwrite: bool) {
         let cookie = lock_unpoison(&self.youtube_cookie).clone();
         let Some(cookie) = cookie else {
             return;
         };
-        let needs_seed = {
+        if !force_overwrite {
             let last = lock_unpoison(&self.last_seeded_webkit_cookie);
-            last.as_deref() != Some(cookie.as_str())
-        };
-        if !needs_seed {
-            return;
+            if last.as_deref() == Some(cookie.as_str()) {
+                return;
+            }
         }
-        player.seed_cookies(&cookie);
+        player.seed_cookies(&cookie, force_overwrite);
         let mut last = lock_unpoison(&self.last_seeded_webkit_cookie);
         *last = Some(cookie);
+    }
+
+    fn handle_webkit_bridge_event(&self, event: WebKitBridgeEvent) {
+        match event {
+            WebKitBridgeEvent::Playback(ev) => self.handle_webkit_event(ev),
+            WebKitBridgeEvent::Cookies(mut synced) => {
+                if self.is_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                {
+                    let mut slot = lock_unpoison(&self.pending_synced_cookies);
+                    if let Some(existing) = slot.as_ref() {
+                        synced.from_login |= existing.from_login;
+                    }
+                    *slot = Some(synced);
+                }
+                self.wake_ui();
+            }
+        }
     }
 
     fn handle_webkit_event(&self, event: WebKitPlayerEvent) {

@@ -16,7 +16,11 @@ void *muzak_webkit_create(
     void *ctx,
     MuzakWebKitContextRelease ctx_release);
 void muzak_webkit_destroy(void *handle);
-void muzak_webkit_seed_cookies(void *handle, const char *cookie_header_utf8);
+void muzak_webkit_seed_cookies(
+    void *handle,
+    const char *cookie_header_utf8,
+    bool force_overwrite);
+void muzak_webkit_clear_cookies(void *handle);
 void muzak_webkit_load_and_play(
     void *handle,
     uint64_t generation,
@@ -122,6 +126,165 @@ static NSString *muzak_validate_video_id(NSString *videoId) {
         }
     }
     return trimmed;
+}
+
+static BOOL muzak_string_is_ascii_printable(NSString *str) {
+    if (str == nil) {
+        return NO;
+    }
+    NSUInteger len = str.length;
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar ch = [str characterAtIndex:i];
+        if (ch < 0x20 || ch > 0x7E) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL muzak_is_ytm_cookie_domain(NSString *domain) {
+    if (domain == nil || domain.length == 0) {
+        return NO;
+    }
+    NSString *lower = [domain lowercaseString];
+    return [lower isEqualToString:@"music.youtube.com"] ||
+           [lower isEqualToString:@".music.youtube.com"] ||
+           [lower isEqualToString:@"youtube.com"] ||
+           [lower isEqualToString:@".youtube.com"];
+}
+
+static BOOL muzak_is_clearable_auth_domain(NSString *domain) {
+    if (domain == nil || domain.length == 0) {
+        return NO;
+    }
+    NSString *lower = [domain lowercaseString];
+    return [lower isEqualToString:@"youtube.com"] ||
+           [lower hasSuffix:@".youtube.com"] ||
+           [lower isEqualToString:@"google.com"] ||
+           [lower hasSuffix:@".google.com"] ||
+           [lower isEqualToString:@"googleusercontent.com"] ||
+           [lower hasSuffix:@".googleusercontent.com"];
+}
+
+static NSInteger muzak_cookie_domain_priority(NSString *domain) {
+    if (domain == nil || domain.length == 0) {
+        return 0;
+    }
+    NSString *lower = [domain lowercaseString];
+    if ([lower isEqualToString:@"music.youtube.com"]) {
+        return 4;
+    }
+    if ([lower isEqualToString:@".music.youtube.com"]) {
+        return 3;
+    }
+    if ([lower isEqualToString:@"youtube.com"]) {
+        return 2;
+    }
+    if ([lower isEqualToString:@".youtube.com"]) {
+        return 1;
+    }
+    return 0;
+}
+
+static BOOL muzak_is_ytm_cookie_path(NSString *path) {
+    if (path == nil || path.length == 0) {
+        return YES;
+    }
+    return [path isEqualToString:@"/"] ||
+           [path isEqualToString:@"/youtubei"] ||
+           [path hasPrefix:@"/youtubei/"];
+}
+
+static BOOL muzak_is_allowed_js_event_type(id typeValue) {
+    if (![typeValue isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    NSString *typeStr = (NSString *)typeValue;
+    return [typeStr isEqualToString:@"state"] ||
+           [typeStr isEqualToString:@"ended"] ||
+           [typeStr isEqualToString:@"error"];
+}
+
+static NSString *muzak_format_ytm_cookies(NSArray<NSHTTPCookie *> *cookies) {
+    if (cookies == nil || cookies.count == 0) {
+        return nil;
+    }
+    NSDate *now = [NSDate date];
+    NSMutableDictionary<NSString *, NSHTTPCookie *> *selected = [NSMutableDictionary dictionary];
+
+    for (NSHTTPCookie *cookie in cookies) {
+        if (!muzak_is_ytm_cookie_domain(cookie.domain)) {
+            continue;
+        }
+        if (!muzak_is_ytm_cookie_path(cookie.path)) {
+            continue;
+        }
+        NSString *name = cookie.name;
+        NSString *value = cookie.value;
+        if (name == nil || name.length == 0 || value == nil || value.length == 0) {
+            continue;
+        }
+        if (!muzak_string_is_ascii_printable(name) || !muzak_string_is_ascii_printable(value)) {
+            continue;
+        }
+        if ([name rangeOfString:@";"].location != NSNotFound ||
+            [name rangeOfString:@"="].location != NSNotFound ||
+            [value rangeOfString:@";"].location != NSNotFound) {
+            continue;
+        }
+        if (cookie.expiresDate != nil && [cookie.expiresDate compare:now] != NSOrderedDescending) {
+            continue;
+        }
+
+        NSHTTPCookie *existing = selected[name];
+        if (existing == nil) {
+            selected[name] = cookie;
+            continue;
+        }
+
+        NSInteger newPriority = muzak_cookie_domain_priority(cookie.domain);
+        NSInteger existingPriority = muzak_cookie_domain_priority(existing.domain);
+        BOOL shouldReplace = NO;
+        if (newPriority > existingPriority) {
+            shouldReplace = YES;
+        } else if (newPriority == existingPriority) {
+            NSUInteger newPathLen = cookie.path != nil ? cookie.path.length : 0;
+            NSUInteger existingPathLen = existing.path != nil ? existing.path.length : 0;
+            if (newPathLen > existingPathLen) {
+                shouldReplace = YES;
+            } else if (newPathLen == existingPathLen) {
+                if (cookie.expiresDate != nil && existing.expiresDate != nil) {
+                    shouldReplace = ([cookie.expiresDate compare:existing.expiresDate] == NSOrderedDescending);
+                } else if (cookie.expiresDate != nil && existing.expiresDate == nil) {
+                    shouldReplace = YES;
+                }
+            }
+        }
+        if (shouldReplace) {
+            selected[name] = cookie;
+        }
+    }
+
+    BOOL hasSapisid =
+        selected[@"SAPISID"] != nil ||
+        selected[@"__Secure-3PAPISID"] != nil ||
+        selected[@"__Secure-1PAPISID"] != nil;
+    BOOL hasSid =
+        selected[@"SID"] != nil ||
+        selected[@"__Secure-1PSID"] != nil ||
+        selected[@"__Secure-3PSID"] != nil;
+    if (!hasSapisid || !hasSid) {
+        return nil;
+    }
+
+    NSArray<NSString *> *sortedNames = [[selected allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray<NSString *> *pairs = [NSMutableArray arrayWithCapacity:sortedNames.count];
+    for (NSString *name in sortedNames) {
+        NSHTTPCookie *cookie = selected[name];
+        [pairs addObject:[NSString stringWithFormat:@"%@=%@", name, cookie.value]];
+    }
+    NSString *formatted = [pairs componentsJoinedByString:@"; "];
+    return formatted.length > 0 ? formatted : nil;
 }
 
 static BOOL muzak_string_has_control_chars(NSString *str) {
@@ -822,6 +985,30 @@ static NSString *muzak_controller_script(void) {
 
 @end
 
+@interface MuzakWeakCookieStoreObserver : NSObject <WKHTTPCookieStoreObserver>
+@property (nonatomic, weak) id<WKHTTPCookieStoreObserver> delegate;
+- (instancetype)initWithDelegate:(id<WKHTTPCookieStoreObserver>)delegate;
+@end
+
+@implementation MuzakWeakCookieStoreObserver
+
+- (instancetype)initWithDelegate:(id<WKHTTPCookieStoreObserver>)delegate {
+    self = [super init];
+    if (self != nil) {
+        _delegate = delegate;
+    }
+    return self;
+}
+
+- (void)cookiesDidChangeInCookieStore:(WKHTTPCookieStore *)cookieStore {
+    id<WKHTTPCookieStoreObserver> strongDelegate = self.delegate;
+    if (strongDelegate != nil) {
+        [strongDelegate cookiesDidChangeInCookieStore:cookieStore];
+    }
+}
+
+@end
+
 @interface MuzakSilentWebWindow : NSWindow
 @end
 
@@ -837,7 +1024,7 @@ static NSString *muzak_controller_script(void) {
 
 @end
 
-@interface MuzakWebKitPlayer : NSObject <WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate> {
+@interface MuzakWebKitPlayer : NSObject <WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate, WKHTTPCookieStoreObserver> {
 @public
     os_unfair_lock _cbLock;
     MuzakWebKitEventCallback _callback;
@@ -849,6 +1036,14 @@ static NSString *muzak_controller_script(void) {
 @property (nonatomic, strong, nullable) WKWebView *webView;
 @property (nonatomic, strong, nullable) NSWindow *loginWindow;
 @property (nonatomic, strong, nullable) WKWebView *loginWebView;
+@property (nonatomic, strong, nullable) MuzakWeakCookieStoreObserver *cookieObserver;
+@property (nonatomic, weak, nullable) WKHTTPCookieStore *observedCookieStore;
+@property (nonatomic, assign) uint64_t cookieSyncDebounceSeq;
+@property (nonatomic, copy, nullable) NSString *lastEmittedCookieHeader;
+@property (nonatomic, assign) BOOL lastEmittedFromLogin;
+@property (nonatomic, assign) BOOL loginSawNonYtmNavigation;
+@property (nonatomic, assign) BOOL isClearingCookies;
+@property (nonatomic, assign) uint64_t clearCookiesSeq;
 @property (nonatomic, assign) BOOL pageLoaded;
 @property (nonatomic, assign) NSInteger cookieSeedPendingCount;
 @property (nonatomic, assign) uint64_t cookieSeedGeneration;
@@ -876,6 +1071,11 @@ static NSString *muzak_controller_script(void) {
         _ctx = ctx;
         _ctxRelease = ctxRelease;
         _isDestroyed = NO;
+        _cookieSyncDebounceSeq = 0;
+        _lastEmittedFromLogin = NO;
+        _loginSawNonYtmNavigation = NO;
+        _isClearingCookies = NO;
+        _clearCookiesSeq = 0;
         _pageLoaded = NO;
         _cookieSeedPendingCount = 0;
         _cookieSeedGeneration = 0;
@@ -949,11 +1149,96 @@ static NSString *muzak_controller_script(void) {
     [self emitJsonString:json];
 }
 
+- (WKHTTPCookieStore *)activeCookieStoreOnMain {
+    return self.webView != nil
+        ? self.webView.configuration.websiteDataStore.httpCookieStore
+        : [WKWebsiteDataStore defaultDataStore].httpCookieStore;
+}
+
+- (void)ensureCookieObserverOnMain {
+    if ([self isDestroyed]) {
+        return;
+    }
+    WKHTTPCookieStore *cookieStore = [self activeCookieStoreOnMain];
+    if (cookieStore == nil) {
+        return;
+    }
+    if (self.cookieObserver != nil && self.observedCookieStore == cookieStore) {
+        return;
+    }
+    if (self.cookieObserver != nil && self.observedCookieStore != nil) {
+        [self.observedCookieStore removeObserver:self.cookieObserver];
+    }
+    if (self.cookieObserver == nil) {
+        self.cookieObserver = [[MuzakWeakCookieStoreObserver alloc] initWithDelegate:self];
+    }
+    [cookieStore addObserver:self.cookieObserver];
+    self.observedCookieStore = cookieStore;
+}
+
+- (void)emitFormattedCookiesIfChangedOnMain:(NSString *)header
+                                  fromLogin:(BOOL)fromLogin
+                             allowUnchanged:(BOOL)allowUnchanged {
+    if ([self isDestroyed] ||
+        self.isClearingCookies ||
+        self.cookieSeedPendingCount > 0 ||
+        header == nil ||
+        header.length == 0) {
+        return;
+    }
+    BOOL isSameHeader = (self.lastEmittedCookieHeader != nil &&
+                         [self.lastEmittedCookieHeader isEqualToString:header]);
+    if (isSameHeader) {
+        if (!fromLogin || !allowUnchanged || self.lastEmittedFromLogin) {
+            return;
+        }
+    }
+    self.lastEmittedCookieHeader = header;
+    self.lastEmittedFromLogin = fromLogin;
+    NSDictionary *payload = @{
+        @"type": @"cookies",
+        @"cookieHeader": header,
+        @"fromLogin": @(fromLogin),
+    };
+    NSString *json = muzak_serialize_js_json(payload);
+    [self emitJsonString:json];
+}
+
+- (void)exportCookiesFromStoreOnMainWithFromLogin:(BOOL)fromLogin
+                                   allowUnchanged:(BOOL)allowUnchanged {
+    if ([self isDestroyed] || self.isClearingCookies || self.cookieSeedPendingCount > 0) {
+        return;
+    }
+    [self ensureCookieObserverOnMain];
+    WKHTTPCookieStore *cookieStore = [self activeCookieStoreOnMain];
+    if (cookieStore == nil) {
+        return;
+    }
+    uint64_t clearSeq = self.clearCookiesSeq;
+    uint64_t seedGen = self.cookieSeedGeneration;
+    [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        muzak_run_on_main(^{
+            if ([self isDestroyed] ||
+                self.isClearingCookies ||
+                self.cookieSeedPendingCount > 0 ||
+                self.clearCookiesSeq != clearSeq ||
+                self.cookieSeedGeneration != seedGen) {
+                return;
+            }
+            NSString *header = muzak_format_ytm_cookies(cookies);
+            [self emitFormattedCookiesIfChangedOnMain:header
+                                            fromLogin:fromLogin
+                                       allowUnchanged:allowUnchanged];
+        });
+    }];
+}
+
 - (void)ensureWebViewOnMain {
     if ([self isDestroyed]) {
         return;
     }
     if (self.webView != nil) {
+        [self ensureCookieObserverOnMain];
         return;
     }
 
@@ -1003,6 +1288,7 @@ static NSString *muzak_controller_script(void) {
 
     self.webView = webView;
     self.hostWindow = hostWindow;
+    [self ensureCookieObserverOnMain];
 }
 
 - (BOOL)isWebViewOnYtmHost {
@@ -1060,7 +1346,7 @@ static NSString *muzak_controller_script(void) {
     if ([self isDestroyed]) {
         return;
     }
-    if (self.cookieSeedPendingCount > 0 || self.pendingLoad == nil) {
+    if (self.cookieSeedPendingCount > 0 || self.isClearingCookies || self.pendingLoad == nil) {
         return;
     }
     if (self.needsNavigationAfterCookies) {
@@ -1080,37 +1366,127 @@ static NSString *muzak_controller_script(void) {
     }
 }
 
-- (void)seedCookiesOnMain:(NSString *)cookieHeader {
+- (void)seedCookiesOnMain:(NSString *)cookieHeader forceOverwrite:(BOOL)forceOverwrite {
     if ([self isDestroyed]) {
         return;
     }
-    [self ensureWebViewOnMain];
-    NSArray<NSHTTPCookie *> *cookies = muzak_parse_cookies(cookieHeader);
-    if (cookies.count == 0) {
+    [self ensureCookieObserverOnMain];
+    WKHTTPCookieStore *cookieStore = [self activeCookieStoreOnMain];
+    if (cookieStore == nil) {
         return;
     }
-    WKHTTPCookieStore *cookieStore = self.webView != nil
-        ? self.webView.configuration.websiteDataStore.httpCookieStore
-        : [WKWebsiteDataStore defaultDataStore].httpCookieStore;
-    self.cookieSeedGeneration += 1;
-    uint64_t seedGen = self.cookieSeedGeneration;
-    self.cookieSeedPendingCount += (NSInteger)cookies.count;
-    for (NSHTTPCookie *cookie in cookies) {
-        [cookieStore setCookie:cookie completionHandler:^{
-            muzak_run_on_main(^{
-                if ([self isDestroyed] || seedGen <= self.cookieSeedTimedOutGeneration) {
+
+    if (forceOverwrite) {
+        NSArray<NSHTTPCookie *> *cookies = muzak_parse_cookies(cookieHeader);
+        if (cookies.count == 0) {
+            return;
+        }
+        self.clearCookiesSeq += 1;
+        self.isClearingCookies = NO;
+        self.cookieSyncDebounceSeq += 1;
+        self.cookieSeedTimedOutGeneration = self.cookieSeedGeneration;
+        self.cookieSeedPendingCount = 0;
+        self.cookieSeedGeneration += 1;
+        uint64_t seedGen = self.cookieSeedGeneration;
+        self.lastEmittedCookieHeader = nil;
+        self.lastEmittedFromLogin = NO;
+        self.cookieSeedPendingCount = 1;
+
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(),
+            ^{
+                if ([self isDestroyed] || self.cookieSeedGeneration != seedGen) {
                     return;
                 }
                 if (self.cookieSeedPendingCount > 0) {
-                    self.cookieSeedPendingCount -= 1;
-                }
-                if (self.cookieSeedPendingCount <= 0) {
+                    self.cookieSeedTimedOutGeneration = seedGen;
                     self.cookieSeedPendingCount = 0;
                     [self flushPendingLoadAfterCookiesOnMain];
                 }
             });
+
+        void (^applyNewCookies)(void) = ^{
+            if ([self isDestroyed] ||
+                self.isClearingCookies ||
+                seedGen != self.cookieSeedGeneration ||
+                seedGen <= self.cookieSeedTimedOutGeneration) {
+                return;
+            }
+            self.cookieSeedPendingCount = (NSInteger)cookies.count;
+            for (NSHTTPCookie *cookie in cookies) {
+                [cookieStore setCookie:cookie completionHandler:^{
+                    muzak_run_on_main(^{
+                        if ([self isDestroyed] ||
+                            self.isClearingCookies ||
+                            seedGen != self.cookieSeedGeneration ||
+                            seedGen <= self.cookieSeedTimedOutGeneration) {
+                            return;
+                        }
+                        if (self.cookieSeedPendingCount > 0) {
+                            self.cookieSeedPendingCount -= 1;
+                        }
+                        if (self.cookieSeedPendingCount <= 0) {
+                            self.cookieSeedPendingCount = 0;
+                            [self flushPendingLoadAfterCookiesOnMain];
+                        }
+                    });
+                }];
+            }
+        };
+
+        [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *existingCookies) {
+            muzak_run_on_main(^{
+                if ([self isDestroyed] ||
+                    self.isClearingCookies ||
+                    seedGen != self.cookieSeedGeneration ||
+                    seedGen <= self.cookieSeedTimedOutGeneration) {
+                    return;
+                }
+                NSMutableArray<NSHTTPCookie *> *toDelete = [NSMutableArray array];
+                for (NSHTTPCookie *cookie in existingCookies) {
+                    if (muzak_is_clearable_auth_domain(cookie.domain)) {
+                        [toDelete addObject:cookie];
+                    }
+                }
+                if (toDelete.count == 0) {
+                    applyNewCookies();
+                    return;
+                }
+                self.cookieSeedPendingCount = (NSInteger)toDelete.count + (NSInteger)cookies.count;
+                __block NSInteger remainingDeletes = (NSInteger)toDelete.count;
+                for (NSHTTPCookie *cookie in toDelete) {
+                    [cookieStore deleteCookie:cookie completionHandler:^{
+                        muzak_run_on_main(^{
+                            if ([self isDestroyed] ||
+                                self.isClearingCookies ||
+                                seedGen != self.cookieSeedGeneration ||
+                                seedGen <= self.cookieSeedTimedOutGeneration) {
+                                return;
+                            }
+                            if (self.cookieSeedPendingCount > 0) {
+                                self.cookieSeedPendingCount -= 1;
+                            }
+                            remainingDeletes -= 1;
+                            if (remainingDeletes <= 0) {
+                                applyNewCookies();
+                            }
+                        });
+                    }];
+                }
+            });
         }];
+        return;
     }
+
+    if (self.isClearingCookies) {
+        return;
+    }
+
+    self.cookieSeedTimedOutGeneration = self.cookieSeedGeneration;
+    self.cookieSeedGeneration += 1;
+    uint64_t seedGen = self.cookieSeedGeneration;
+    self.cookieSeedPendingCount = 1;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
         dispatch_get_main_queue(),
@@ -1124,6 +1500,121 @@ static NSString *muzak_controller_script(void) {
                 [self flushPendingLoadAfterCookiesOnMain];
             }
         });
+
+    [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *existingCookies) {
+        muzak_run_on_main(^{
+            if ([self isDestroyed] ||
+                self.isClearingCookies ||
+                seedGen != self.cookieSeedGeneration ||
+                seedGen <= self.cookieSeedTimedOutGeneration) {
+                return;
+            }
+            NSString *liveHeader = muzak_format_ytm_cookies(existingCookies);
+            if (liveHeader != nil && liveHeader.length > 0) {
+                self.cookieSeedPendingCount = 0;
+                [self flushPendingLoadAfterCookiesOnMain];
+                [self emitFormattedCookiesIfChangedOnMain:liveHeader fromLogin:NO allowUnchanged:NO];
+                return;
+            }
+
+            NSArray<NSHTTPCookie *> *cookies = muzak_parse_cookies(cookieHeader);
+            if (cookies.count == 0) {
+                self.cookieSeedPendingCount = 0;
+                [self flushPendingLoadAfterCookiesOnMain];
+                return;
+            }
+
+            self.cookieSeedPendingCount = (NSInteger)cookies.count;
+            for (NSHTTPCookie *cookie in cookies) {
+                [cookieStore setCookie:cookie completionHandler:^{
+                    muzak_run_on_main(^{
+                        if ([self isDestroyed] ||
+                            self.isClearingCookies ||
+                            seedGen != self.cookieSeedGeneration ||
+                            seedGen <= self.cookieSeedTimedOutGeneration) {
+                            return;
+                        }
+                        if (self.cookieSeedPendingCount > 0) {
+                            self.cookieSeedPendingCount -= 1;
+                        }
+                        if (self.cookieSeedPendingCount <= 0) {
+                            self.cookieSeedPendingCount = 0;
+                            [self flushPendingLoadAfterCookiesOnMain];
+                        }
+                    });
+                }];
+            }
+        });
+    }];
+}
+
+- (void)clearCookiesOnMain {
+    if ([self isDestroyed]) {
+        return;
+    }
+    self.isClearingCookies = YES;
+    self.clearCookiesSeq += 1;
+    uint64_t clearSeq = self.clearCookiesSeq;
+    self.cookieSyncDebounceSeq += 1;
+    self.lastEmittedCookieHeader = nil;
+    self.lastEmittedFromLogin = NO;
+    self.cookieSeedGeneration += 1;
+    self.cookieSeedTimedOutGeneration = self.cookieSeedGeneration;
+    self.cookieSeedPendingCount = 0;
+
+    WKHTTPCookieStore *cookieStore = [self activeCookieStoreOnMain];
+    if (cookieStore == nil) {
+        self.isClearingCookies = NO;
+        [self flushPendingLoadAfterCookiesOnMain];
+        return;
+    }
+
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(),
+        ^{
+            if ([self isDestroyed] || self.clearCookiesSeq != clearSeq) {
+                return;
+            }
+            if (self.isClearingCookies) {
+                self.isClearingCookies = NO;
+                [self flushPendingLoadAfterCookiesOnMain];
+            }
+        });
+
+    [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        muzak_run_on_main(^{
+            if ([self isDestroyed] || self.clearCookiesSeq != clearSeq) {
+                return;
+            }
+            NSMutableArray<NSHTTPCookie *> *toDelete = [NSMutableArray array];
+            for (NSHTTPCookie *cookie in cookies) {
+                if (muzak_is_clearable_auth_domain(cookie.domain)) {
+                    [toDelete addObject:cookie];
+                }
+            }
+            if (toDelete.count == 0) {
+                self.isClearingCookies = NO;
+                [self flushPendingLoadAfterCookiesOnMain];
+                return;
+            }
+            __block NSInteger remaining = (NSInteger)toDelete.count;
+            for (NSHTTPCookie *cookie in toDelete) {
+                [cookieStore deleteCookie:cookie completionHandler:^{
+                    muzak_run_on_main(^{
+                        if ([self isDestroyed] || self.clearCookiesSeq != clearSeq) {
+                            return;
+                        }
+                        remaining -= 1;
+                        if (remaining <= 0) {
+                            self.isClearingCookies = NO;
+                            [self flushPendingLoadAfterCookiesOnMain];
+                        }
+                    });
+                }];
+            }
+        });
+    }];
 }
 
 - (void)loadAndPlayOnMainWithGeneration:(uint64_t)generation
@@ -1175,7 +1666,7 @@ static NSString *muzak_controller_script(void) {
     } mutableCopy];
 
     if (canUseSpaFastPath) {
-        if (self.cookieSeedPendingCount > 0) {
+        if (self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
             self.pendingLoad = cmd;
             self.needsNavigationAfterCookies = NO;
         } else {
@@ -1185,7 +1676,7 @@ static NSString *muzak_controller_script(void) {
         }
     } else {
         self.pendingLoad = cmd;
-        if (self.cookieSeedPendingCount > 0) {
+        if (self.cookieSeedPendingCount > 0 || self.isClearingCookies) {
             self.needsNavigationAfterCookies = YES;
         } else {
             self.needsNavigationAfterCookies = NO;
@@ -1290,6 +1781,7 @@ static NSString *muzak_controller_script(void) {
     if ([self isDestroyed]) {
         return;
     }
+    [self ensureCookieObserverOnMain];
     if (self.loginWindow != nil) {
         [self.loginWindow makeKeyAndOrderFront:nil];
         if (@available(macOS 14.0, *)) {
@@ -1297,6 +1789,8 @@ static NSString *muzak_controller_script(void) {
         }
         return;
     }
+    self.lastEmittedFromLogin = NO;
+    self.loginSawNonYtmNavigation = NO;
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
@@ -1304,6 +1798,7 @@ static NSString *muzak_controller_script(void) {
 
     NSRect frame = NSMakeRect(0.0, 0.0, 1024.0, 720.0);
     WKWebView *loginWebView = [[WKWebView alloc] initWithFrame:frame configuration:config];
+    loginWebView.navigationDelegate = self;
 
     NSWindowStyleMask style =
         NSWindowStyleMaskTitled |
@@ -1337,6 +1832,21 @@ static NSString *muzak_controller_script(void) {
     self.pendingLoad = nil;
     self.needsNavigationAfterCookies = NO;
     self.pageLoaded = NO;
+    self.cookieSyncDebounceSeq += 1;
+    self.clearCookiesSeq += 1;
+    self.isClearingCookies = NO;
+    self.cookieSeedGeneration += 1;
+    self.cookieSeedTimedOutGeneration = self.cookieSeedGeneration;
+    self.cookieSeedPendingCount = 0;
+    self.lastEmittedCookieHeader = nil;
+    self.lastEmittedFromLogin = NO;
+    self.loginSawNonYtmNavigation = NO;
+
+    if (self.cookieObserver != nil && self.observedCookieStore != nil) {
+        [self.observedCookieStore removeObserver:self.cookieObserver];
+    }
+    self.observedCookieStore = nil;
+    self.cookieObserver = nil;
 
     if (self.webView != nil) {
         NSString *teardownJson = muzak_serialize_js_json(@{ @"action": @"teardown" });
@@ -1358,6 +1868,7 @@ static NSString *muzak_controller_script(void) {
     }
 
     if (self.loginWebView != nil) {
+        self.loginWebView.navigationDelegate = nil;
         [self.loginWebView stopLoading];
         self.loginWebView = nil;
     }
@@ -1382,19 +1893,53 @@ static NSString *muzak_controller_script(void) {
     if (![message.name isEqualToString:kMuzakScriptHandlerName]) {
         return;
     }
-    if ([message.body isKindOfClass:[NSString class]]) {
-        [self emitJsonString:(NSString *)message.body];
-    } else if ([message.body isKindOfClass:[NSDictionary class]]) {
-        NSString *json = muzak_serialize_js_json((NSDictionary *)message.body);
-        [self emitJsonString:json];
+    if (message.frameInfo == nil || !message.frameInfo.isMainFrame) {
+        return;
     }
+    NSDictionary *payload = nil;
+    if ([message.body isKindOfClass:[NSDictionary class]]) {
+        payload = (NSDictionary *)message.body;
+    } else if ([message.body isKindOfClass:[NSString class]]) {
+        NSData *data = [(NSString *)message.body dataUsingEncoding:NSUTF8StringEncoding];
+        if (data == nil) {
+            return;
+        }
+        NSError *error = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+        if (error != nil || ![parsed isKindOfClass:[NSDictionary class]]) {
+            return;
+        }
+        payload = (NSDictionary *)parsed;
+    } else {
+        return;
+    }
+    if (!muzak_is_allowed_js_event_type(payload[@"type"])) {
+        return;
+    }
+    NSString *json = muzak_serialize_js_json(payload);
+    [self emitJsonString:json];
 }
 
 #pragma mark - WKNavigationDelegate
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
-    if ([self isDestroyed] || webView != self.webView) {
+    if ([self isDestroyed]) {
+        return;
+    }
+    if (webView == self.loginWebView) {
+        NSString *host = webView.URL.host;
+        if (host != nil && host.length > 0) {
+            if ([host caseInsensitiveCompare:kMuzakYtmHost] == NSOrderedSame) {
+                [self exportCookiesFromStoreOnMainWithFromLogin:YES
+                                                 allowUnchanged:self.loginSawNonYtmNavigation];
+            } else {
+                self.loginSawNonYtmNavigation = YES;
+            }
+        }
+        return;
+    }
+    if (webView != self.webView) {
         return;
     }
     if (![self isWebViewOnYtmHost]) {
@@ -1411,10 +1956,11 @@ static NSString *muzak_controller_script(void) {
         return;
     }
     self.pageLoaded = YES;
+    [self exportCookiesFromStoreOnMainWithFromLogin:NO allowUnchanged:NO];
 
     uint64_t expectedSeq = self.loadSequence;
     NSMutableDictionary *pending = nil;
-    if (self.pendingLoad != nil && self.cookieSeedPendingCount == 0) {
+    if (self.pendingLoad != nil && self.cookieSeedPendingCount == 0 && !self.isClearingCookies) {
         pending = [self.pendingLoad mutableCopy];
         pending[@"volume"] = @(self.latestVolume);
         pending[@"muted"] = @(self.latestMuted);
@@ -1482,11 +2028,42 @@ static NSString *muzak_controller_script(void) {
     [self emitErrorForGeneration:gen videoId:vid message:desc];
 }
 
+#pragma mark - WKHTTPCookieStoreObserver
+
+- (void)cookiesDidChangeInCookieStore:(WKHTTPCookieStore *)cookieStore {
+    (void)cookieStore;
+    muzak_run_on_main(^{
+        if ([self isDestroyed] || self.isClearingCookies || self.cookieSeedPendingCount > 0) {
+            return;
+        }
+        self.cookieSyncDebounceSeq += 1;
+        uint64_t seq = self.cookieSyncDebounceSeq;
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(),
+            ^{
+                if ([self isDestroyed] ||
+                    self.isClearingCookies ||
+                    self.cookieSeedPendingCount > 0 ||
+                    self.cookieSyncDebounceSeq != seq) {
+                    return;
+                }
+                [self exportCookiesFromStoreOnMainWithFromLogin:NO allowUnchanged:NO];
+            });
+    });
+}
+
 #pragma mark - NSWindowDelegate
 
 - (void)windowWillClose:(NSNotification *)notification {
     if (notification.object == self.loginWindow) {
+        if (![self isDestroyed]) {
+            [self exportCookiesFromStoreOnMainWithFromLogin:YES
+                                             allowUnchanged:self.loginSawNonYtmNavigation];
+        }
+        self.loginSawNonYtmNavigation = NO;
         if (self.loginWebView != nil) {
+            self.loginWebView.navigationDelegate = nil;
             [self.loginWebView stopLoading];
             self.loginWebView = nil;
         }
@@ -1530,18 +2107,42 @@ void muzak_webkit_destroy(void *handle) {
     }
 }
 
-void muzak_webkit_seed_cookies(void *handle, const char *cookie_header_utf8) {
-    if (handle == NULL || cookie_header_utf8 == NULL) {
+void muzak_webkit_seed_cookies(
+    void *handle,
+    const char *cookie_header_utf8,
+    bool force_overwrite) {
+    if (handle == NULL) {
         return;
     }
     @autoreleasepool {
         MuzakWebKitPlayer *player = (__bridge MuzakWebKitPlayer *)handle;
-        NSString *cookieHeader = [NSString stringWithUTF8String:cookie_header_utf8];
-        if (cookieHeader == nil || cookieHeader.length == 0) {
+        NSString *cookieHeader = @"";
+        if (cookie_header_utf8 != NULL) {
+            NSString *decoded = [NSString stringWithUTF8String:cookie_header_utf8];
+            if (decoded != nil) {
+                cookieHeader = decoded;
+            } else if (force_overwrite) {
+                return;
+            }
+        }
+        if (force_overwrite && cookieHeader.length == 0) {
             return;
         }
+        BOOL forceOverwrite = force_overwrite ? YES : NO;
         muzak_run_on_main(^{
-            [player seedCookiesOnMain:cookieHeader];
+            [player seedCookiesOnMain:cookieHeader forceOverwrite:forceOverwrite];
+        });
+    }
+}
+
+void muzak_webkit_clear_cookies(void *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        MuzakWebKitPlayer *player = (__bridge MuzakWebKitPlayer *)handle;
+        muzak_run_on_main(^{
+            [player clearCookiesOnMain];
         });
     }
 }

@@ -29,6 +29,41 @@ const MAX_LIKED_PAGES: usize = 50;
 const MAX_LIBRARY_SHELF_PAGES: usize = 20;
 const MAX_COLLECTION_PAGES: usize = 25;
 
+pub const YTM_SESSION_EXPIRED_ERROR: &str =
+    "Your YouTube Music session has expired. Sign in again to restore your library.";
+
+pub fn is_session_expired_error(err: &str) -> bool {
+    err == YTM_SESSION_EXPIRED_ERROR
+        || err.contains("session has expired")
+        || err.contains("YouTube Music rejected authentication")
+}
+
+pub fn is_response_logged_out(resp: &Value) -> bool {
+    if resp
+        .pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+
+    resp.pointer("/responseContext/serviceTrackingParams")
+        .and_then(Value::as_array)
+        .is_some_and(|services| {
+            services.iter().any(|service| {
+                service
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .is_some_and(|params| {
+                        params.iter().any(|param| {
+                            param.get("key").and_then(Value::as_str) == Some("logged_in")
+                                && param.get("value").and_then(Value::as_str) == Some("0")
+                        })
+                    })
+            })
+        })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WebRemixAudioFormat {
     pub video_id: String,
@@ -113,8 +148,16 @@ impl InnerTubeClient {
             .is_some()
     }
 
+    fn ensure_authenticated_response(&self, resp: &Value) -> Result<(), String> {
+        if self.is_authenticated() && is_response_logged_out(resp) {
+            return Err(YTM_SESSION_EXPIRED_ERROR.to_string());
+        }
+        Ok(())
+    }
+
     pub fn fetch_home(&self) -> Result<Vec<HomeShelf>, String> {
         let home_resp = self.post_endpoint("browse", json!({ "browseId": "FEmusic_home" }))?;
+        self.ensure_authenticated_response(&home_resp)?;
         let mut shelves = parse_home_shelves(&home_resp);
 
         let needs_explore = !self.is_authenticated()
@@ -250,14 +293,17 @@ impl InnerTubeClient {
             return None;
         }
 
-        let playlists_0 = self
+        let playlists_0_resp = self
             .post_endpoint_with_auth_user(
                 "browse",
                 json!({ "browseId": "FEmusic_liked_playlists" }),
                 Some("0"),
             )
-            .ok()
-            .map(|resp| parse_library_playlists(&resp).len())?;
+            .ok()?;
+        if is_response_logged_out(&playlists_0_resp) {
+            return None;
+        }
+        let playlists_0 = parse_library_playlists(&playlists_0_resp).len();
 
         if playlists_0 > 0 {
             return Some("0".to_string());
@@ -358,24 +404,13 @@ impl InnerTubeClient {
             )
         });
 
-        let liked_songs = liked_result?;
-        let playlists = if liked_songs.is_empty() && playlists_result.is_err() {
-            playlists_result?
-        } else {
-            playlists_result.unwrap_or_default()
-        };
-        let albums = albums_result.unwrap_or_default();
-        let artists = merge_library_artists(
-            subscribed_artists_result.unwrap_or_default(),
-            track_artists_result.unwrap_or_default(),
-        );
-
-        Ok(LibraryData {
-            liked_songs,
-            playlists,
-            albums,
-            artists,
-        })
+        combine_library_results(
+            liked_result,
+            playlists_result,
+            albums_result,
+            subscribed_artists_result,
+            track_artists_result,
+        )
     }
 
     fn fetch_library_liked_songs(&self) -> Result<Vec<Track>, String> {
@@ -385,20 +420,27 @@ impl InnerTubeClient {
         let (vllm_page, vllm_failed) =
             match self.post_endpoint("browse", json!({ "browseId": "VLLM" })) {
                 Ok(resp) => {
+                    self.ensure_authenticated_response(&resp)?;
                     collect_browse_tracks(&resp, &mut liked_songs, &mut seen_videos);
                     (Some(resp), false)
                 }
-                Err(_) => (None, true),
+                Err(err) => {
+                    if is_session_expired_error(&err) {
+                        return Err(err);
+                    }
+                    (None, true)
+                }
             };
 
         let active_first_page = if liked_songs.is_empty() {
             match self.post_endpoint("browse", json!({ "browseId": "FEmusic_liked_videos" })) {
                 Ok(resp) => {
+                    self.ensure_authenticated_response(&resp)?;
                     collect_browse_tracks(&resp, &mut liked_songs, &mut seen_videos);
                     Some(resp)
                 }
                 Err(fallback_err) => {
-                    if vllm_failed {
+                    if vllm_failed || is_session_expired_error(&fallback_err) {
                         return Err(fallback_err);
                     }
                     vllm_page
@@ -427,6 +469,7 @@ impl InnerTubeClient {
     fn fetch_library_playlists(&self) -> Result<Vec<BrowseSummary>, String> {
         let first_page =
             self.post_endpoint("browse", json!({ "browseId": "FEmusic_liked_playlists" }))?;
+        self.ensure_authenticated_response(&first_page)?;
         let mut playlists = Vec::new();
         let mut seen = HashSet::new();
         paginate_innertube_responses(
@@ -441,6 +484,7 @@ impl InnerTubeClient {
     fn fetch_library_albums(&self) -> Result<Vec<BrowseSummary>, String> {
         let first_page =
             self.post_endpoint("browse", json!({ "browseId": "FEmusic_liked_albums" }))?;
+        self.ensure_authenticated_response(&first_page)?;
         let mut albums = Vec::new();
         let mut seen = HashSet::new();
         paginate_innertube_responses(
@@ -454,6 +498,7 @@ impl InnerTubeClient {
 
     fn fetch_library_artists_endpoint(&self, browse_id: &str) -> Result<Vec<BrowseSummary>, String> {
         let first_page = self.post_endpoint("browse", json!({ "browseId": browse_id }))?;
+        self.ensure_authenticated_response(&first_page)?;
         let mut artists = Vec::new();
         let mut seen = HashSet::new();
         paginate_innertube_responses(
@@ -474,6 +519,7 @@ impl InnerTubeClient {
         }
 
         let resp = self.post_endpoint("browse", json!({ "browseId": "FEmusic_history" }))?;
+        self.ensure_authenticated_response(&resp)?;
         Ok(parse_history_sections(&resp))
     }
 
@@ -486,7 +532,8 @@ impl InnerTubeClient {
         } else {
             "like/removelike"
         };
-        let _ = self.post_endpoint(endpoint, json!({ "target": { "videoId": video_id } }))?;
+        let resp = self.post_endpoint(endpoint, json!({ "target": { "videoId": video_id } }))?;
+        self.ensure_authenticated_response(&resp)?;
         Ok(())
     }
 
@@ -517,6 +564,7 @@ impl InnerTubeClient {
             &cleaned_ids,
         );
         let resp = self.post_endpoint("playlist/create", body)?;
+        self.ensure_authenticated_response(&resp)?;
         validate_edit_playlist_response(&resp, "create playlist")?;
         let created_id = extract_created_playlist_id(&resp)
             .ok_or_else(|| "YouTube Music did not return a playlist ID.".to_string())?;
@@ -561,6 +609,7 @@ impl InnerTubeClient {
 
         let body = build_add_to_playlist_body(&raw_id, &cleaned_ids);
         let resp = self.post_endpoint("browse/edit_playlist", body)?;
+        self.ensure_authenticated_response(&resp)?;
         validate_edit_playlist_response(&resp, "add tracks to playlist")?;
         Ok(cleaned_ids.len())
     }
@@ -595,6 +644,7 @@ impl InnerTubeClient {
 
         let body = build_remove_from_playlist_body(&raw_id, &cleaned);
         let resp = self.post_endpoint("browse/edit_playlist", body)?;
+        self.ensure_authenticated_response(&resp)?;
         validate_edit_playlist_response(&resp, "remove tracks from playlist")?;
         Ok(cleaned.len())
     }
@@ -609,6 +659,7 @@ impl InnerTubeClient {
         }
 
         let resp = self.post_endpoint("playlist/delete", json!({ "playlistId": raw_id }))?;
+        self.ensure_authenticated_response(&resp)?;
         validate_edit_playlist_response(&resp, "delete playlist")?;
         Ok(())
     }
@@ -775,6 +826,48 @@ impl InnerTubeClient {
 
         Ok(headers)
     }
+}
+
+fn combine_library_results(
+    liked_result: Result<Vec<Track>, String>,
+    playlists_result: Result<Vec<BrowseSummary>, String>,
+    albums_result: Result<Vec<BrowseSummary>, String>,
+    subscribed_artists_result: Result<Vec<BrowseSummary>, String>,
+    track_artists_result: Result<Vec<BrowseSummary>, String>,
+) -> Result<LibraryData, String> {
+    for err in [
+        liked_result.as_ref().err(),
+        playlists_result.as_ref().err(),
+        albums_result.as_ref().err(),
+        subscribed_artists_result.as_ref().err(),
+        track_artists_result.as_ref().err(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_session_expired_error(err) {
+            return Err(err.clone());
+        }
+    }
+
+    let liked_songs = liked_result?;
+    let playlists = if liked_songs.is_empty() && playlists_result.is_err() {
+        playlists_result?
+    } else {
+        playlists_result.unwrap_or_default()
+    };
+    let albums = albums_result.unwrap_or_default();
+    let artists = merge_library_artists(
+        subscribed_artists_result.unwrap_or_default(),
+        track_artists_result.unwrap_or_default(),
+    );
+
+    Ok(LibraryData {
+        liked_songs,
+        playlists,
+        albums,
+        artists,
+    })
 }
 
 fn build_web_remix_player_body(video_id: &str, signature_timestamp: Option<u64>) -> Value {
@@ -7159,5 +7252,142 @@ mod tests {
         );
         let err_ids: Vec<&str> = err_tracks.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(err_ids, vec!["e1", "e2"]);
+    }
+
+    #[test]
+    fn is_response_logged_out_detects_logged_out_signals() {
+        let logged_in_zero = json!({
+            "responseContext": {
+                "serviceTrackingParams": [
+                    {
+                        "service": "GFEEDBACK",
+                        "params": [
+                            { "key": "logged_in", "value": "0" }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert!(is_response_logged_out(&logged_in_zero));
+
+        let logged_in_one = json!({
+            "responseContext": {
+                "serviceTrackingParams": [
+                    {
+                        "service": "GFEEDBACK",
+                        "params": [
+                            { "key": "logged_in", "value": "1" }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert!(!is_response_logged_out(&logged_in_one));
+
+        let logged_out_true = json!({
+            "responseContext": {
+                "mainAppWebResponseContext": {
+                    "loggedOut": true
+                }
+            }
+        });
+        assert!(is_response_logged_out(&logged_out_true));
+
+        let logged_out_false = json!({
+            "responseContext": {
+                "mainAppWebResponseContext": {
+                    "loggedOut": false
+                }
+            }
+        });
+        assert!(!is_response_logged_out(&logged_out_false));
+
+        assert!(!is_response_logged_out(&json!({})));
+        assert!(!is_response_logged_out(&json!({ "responseContext": {} })));
+    }
+
+    #[test]
+    fn is_session_expired_error_recognizes_expired_and_auth_rejection_messages() {
+        assert!(is_session_expired_error(YTM_SESSION_EXPIRED_ERROR));
+        assert!(is_session_expired_error(
+            "YouTube Music rejected authentication (browse, HTTP 401). Try re-copying your Cookie header from music.youtube.com."
+        ));
+        assert!(is_session_expired_error(
+            "YouTube Music rejected authentication (player, HTTP 403). Try re-copying your Cookie header from music.youtube.com."
+        ));
+        assert!(!is_session_expired_error(
+            "Network error calling YouTube Music (browse): connection reset"
+        ));
+    }
+
+    #[test]
+    fn ensure_authenticated_response_checks_logged_out_only_when_authenticated() {
+        let auth_client = InnerTubeClient::new(Some(AuthCredentials {
+            cookie: "SAPISID=test-sapisid-value".to_string(),
+            account_label: None,
+            auth_user: None,
+        }));
+        assert!(auth_client.is_authenticated());
+
+        let guest_client = InnerTubeClient::new(None);
+        assert!(!guest_client.is_authenticated());
+
+        let logged_out_resp = json!({
+            "responseContext": {
+                "serviceTrackingParams": [{
+                    "service": "GFEEDBACK",
+                    "params": [{ "key": "logged_in", "value": "0" }]
+                }]
+            }
+        });
+        let logged_in_resp = json!({
+            "responseContext": {
+                "serviceTrackingParams": [{
+                    "service": "GFEEDBACK",
+                    "params": [{ "key": "logged_in", "value": "1" }]
+                }]
+            }
+        });
+
+        assert_eq!(
+            auth_client.ensure_authenticated_response(&logged_out_resp),
+            Err(YTM_SESSION_EXPIRED_ERROR.to_string())
+        );
+        assert_eq!(
+            guest_client.ensure_authenticated_response(&logged_out_resp),
+            Ok(())
+        );
+        assert_eq!(
+            auth_client.ensure_authenticated_response(&logged_in_resp),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn combine_library_results_propagates_session_expired_errors() {
+        fn expired<T>() -> Result<T, String> {
+            Err(YTM_SESSION_EXPIRED_ERROR.to_string())
+        }
+
+        assert_eq!(
+            combine_library_results(expired(), Ok(vec![]), Ok(vec![]), Ok(vec![]), Ok(vec![])),
+            Err(YTM_SESSION_EXPIRED_ERROR.to_string())
+        );
+        assert_eq!(
+            combine_library_results(Ok(vec![]), expired(), Ok(vec![]), Ok(vec![]), Ok(vec![])),
+            Err(YTM_SESSION_EXPIRED_ERROR.to_string())
+        );
+        assert_eq!(
+            combine_library_results(Ok(vec![]), Ok(vec![]), expired(), Ok(vec![]), Ok(vec![])),
+            Err(YTM_SESSION_EXPIRED_ERROR.to_string())
+        );
+        assert_eq!(
+            combine_library_results(Ok(vec![]), Ok(vec![]), Ok(vec![]), expired(), Ok(vec![])),
+            Err(YTM_SESSION_EXPIRED_ERROR.to_string())
+        );
+        assert_eq!(
+            combine_library_results(Ok(vec![]), Ok(vec![]), Ok(vec![]), Ok(vec![]), expired()),
+            Err(YTM_SESSION_EXPIRED_ERROR.to_string())
+        );
     }
 }

@@ -43,6 +43,27 @@ pub struct WebKitPlayerEvent {
     pub error: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebKitSyncedCookies {
+    pub cookie_header: String,
+    pub from_login: bool,
+}
+
+impl std::fmt::Debug for WebKitSyncedCookies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebKitSyncedCookies")
+            .field("cookie_header", &"<redacted>")
+            .field("from_login", &self.from_login)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WebKitBridgeEvent {
+    Playback(WebKitPlayerEvent),
+    Cookies(WebKitSyncedCookies),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedCookie {
     pub name: String,
@@ -68,9 +89,7 @@ fn sanitize_non_negative_secs(val: f64) -> f64 {
     }
 }
 
-pub fn parse_webkit_event_json(raw: &str) -> Result<WebKitPlayerEvent, String> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|err| format!("Invalid WebKit event JSON: {err}"))?;
+fn parse_webkit_event_json_value(value: &Value) -> Result<WebKitPlayerEvent, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "WebKit event JSON must be an object".to_string())?;
@@ -168,6 +187,51 @@ pub fn parse_webkit_event_json(raw: &str) -> Result<WebKitPlayerEvent, String> {
     })
 }
 
+pub fn parse_webkit_event_json(raw: &str) -> Result<WebKitPlayerEvent, String> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|err| format!("Invalid WebKit event JSON: {err}"))?;
+    parse_webkit_event_json_value(&value)
+}
+
+pub fn parse_webkit_bridge_event_json(raw: &str) -> Result<WebKitBridgeEvent, String> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|err| format!("Invalid WebKit event JSON: {err}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "WebKit event JSON must be an object".to_string())?;
+
+    if obj.get("type").and_then(Value::as_str) == Some("cookies") {
+        let cookie_header = obj
+            .get("cookieHeader")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or_else(|| "Missing or invalid WebKit cookies 'cookieHeader'".to_string())?;
+        if cookie_header.is_empty() {
+            return Err("Empty WebKit cookies 'cookieHeader'".to_string());
+        }
+        if has_invalid_cookie_chars(cookie_header) {
+            return Err(
+                "Invalid WebKit cookies 'cookieHeader' (contains control characters)".to_string(),
+            );
+        }
+
+        let from_login = match obj.get("fromLogin") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err("Invalid WebKit cookies 'fromLogin' (expected boolean)".to_string());
+            }
+        };
+
+        return Ok(WebKitBridgeEvent::Cookies(WebKitSyncedCookies {
+            cookie_header: cookie_header.to_string(),
+            from_login,
+        }));
+    }
+
+    parse_webkit_event_json_value(&value).map(WebKitBridgeEvent::Playback)
+}
+
 fn has_invalid_cookie_chars(s: &str) -> bool {
     s.chars()
         .any(|ch| matches!(ch, '\r' | '\n' | '\0') || ch.is_control())
@@ -237,7 +301,9 @@ mod macos_ffi {
         pub(super) fn muzak_webkit_seed_cookies(
             handle: *mut c_void,
             cookie_header_utf8: *const c_char,
+            force_overwrite: bool,
         );
+        pub(super) fn muzak_webkit_clear_cookies(handle: *mut c_void);
         pub(super) fn muzak_webkit_load_and_play(
             handle: *mut c_void,
             generation: u64,
@@ -258,7 +324,7 @@ mod macos_ffi {
 
     pub(super) struct CallbackContext {
         pub(super) active: AtomicBool,
-        pub(super) on_event: Box<dyn Fn(WebKitPlayerEvent) + Send + Sync + 'static>,
+        pub(super) on_event: Box<dyn Fn(WebKitBridgeEvent) + Send + Sync + 'static>,
     }
 
     pub(super) struct MacHandle {
@@ -279,7 +345,7 @@ mod macos_ffi {
             }
             let c_str = unsafe { CStr::from_ptr(json_utf8) };
             if let Ok(raw) = c_str.to_str()
-                && let Ok(event) = parse_webkit_event_json(raw)
+                && let Ok(event) = parse_webkit_bridge_event_json(raw)
                 && callback_ctx.active.load(Ordering::Acquire)
             {
                 (callback_ctx.on_event)(event);
@@ -309,7 +375,7 @@ pub struct WebKitYtmPlayer;
 impl WebKitYtmPlayer {
     pub fn new<F>(on_event: F) -> Result<Self, String>
     where
-        F: Fn(WebKitPlayerEvent) + Send + Sync + 'static,
+        F: Fn(WebKitBridgeEvent) + Send + Sync + 'static,
     {
         let cb_ctx = Arc::new(macos_ffi::CallbackContext {
             active: AtomicBool::new(true),
@@ -334,8 +400,21 @@ impl WebKitYtmPlayer {
         })
     }
 
-    pub fn seed_cookies(&self, cookie_header: &str) {
+    pub fn seed_cookies(&self, cookie_header: &str, force_overwrite: bool) {
         if cookie_header.is_empty() {
+            if force_overwrite {
+                return;
+            }
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(handle) = guard.as_ref() {
+                unsafe {
+                    macos_ffi::muzak_webkit_seed_cookies(
+                        handle.raw.as_ptr(),
+                        std::ptr::null(),
+                        false,
+                    );
+                }
+            }
             return;
         }
         let c_header = match CString::new(cookie_header) {
@@ -347,6 +426,19 @@ impl WebKitYtmPlayer {
                     .collect::<Vec<_>>()
                     .join("; ");
                 if sanitized.is_empty() {
+                    if force_overwrite {
+                        return;
+                    }
+                    let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(handle) = guard.as_ref() {
+                        unsafe {
+                            macos_ffi::muzak_webkit_seed_cookies(
+                                handle.raw.as_ptr(),
+                                std::ptr::null(),
+                                false,
+                            );
+                        }
+                    }
                     return;
                 }
                 match CString::new(sanitized) {
@@ -358,7 +450,20 @@ impl WebKitYtmPlayer {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(handle) = guard.as_ref() {
             unsafe {
-                macos_ffi::muzak_webkit_seed_cookies(handle.raw.as_ptr(), c_header.as_ptr());
+                macos_ffi::muzak_webkit_seed_cookies(
+                    handle.raw.as_ptr(),
+                    c_header.as_ptr(),
+                    force_overwrite,
+                );
+            }
+        }
+    }
+
+    pub fn clear_cookies(&self) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = guard.as_ref() {
+            unsafe {
+                macos_ffi::muzak_webkit_clear_cookies(handle.raw.as_ptr());
             }
         }
     }
@@ -379,7 +484,7 @@ impl WebKitYtmPlayer {
             if let Some(cb_ctx) = cb_ctx
                 && cb_ctx.active.load(Ordering::Acquire)
             {
-                (cb_ctx.on_event)(WebKitPlayerEvent {
+                (cb_ctx.on_event)(WebKitBridgeEvent::Playback(WebKitPlayerEvent {
                     event_type: WebKitEventType::Error,
                     generation,
                     video_id: video_id.trim().to_string(),
@@ -389,7 +494,7 @@ impl WebKitYtmPlayer {
                     codec: None,
                     bitrate_kbps: None,
                     error: Some("Invalid video ID (contains NUL byte)".to_string()),
-                });
+                }));
             }
             return;
         };
@@ -517,12 +622,14 @@ impl WebKitYtmPlayer {
 impl WebKitYtmPlayer {
     pub fn new<F>(_on_event: F) -> Result<Self, String>
     where
-        F: Fn(WebKitPlayerEvent) + Send + Sync + 'static,
+        F: Fn(WebKitBridgeEvent) + Send + Sync + 'static,
     {
         Err("WebKit player is only supported on macOS".to_string())
     }
 
-    pub fn seed_cookies(&self, _cookie_header: &str) {}
+    pub fn seed_cookies(&self, _cookie_header: &str, _force_overwrite: bool) {}
+
+    pub fn clear_cookies(&self) {}
 
     pub fn load_and_play(
         &self,
@@ -767,5 +874,145 @@ mod tests {
         assert_eq!(ext_bands[2].as_f64(), Some(0.0));
         assert_eq!(ext_bands[3].as_f64(), Some(0.0));
         assert_eq!(ext_bands[4].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn parse_bridge_event_cookies_variants() {
+        let login_raw = r#"{
+            "type": "cookies",
+            "cookieHeader": "  SAPISID=tok1; SID=tok2  ",
+            "fromLogin": true
+        }"#;
+        let login_event = parse_webkit_bridge_event_json(login_raw).expect("valid login cookies");
+        assert_eq!(
+            login_event,
+            WebKitBridgeEvent::Cookies(WebKitSyncedCookies {
+                cookie_header: "SAPISID=tok1; SID=tok2".to_string(),
+                from_login: true,
+            })
+        );
+
+        let background_raw = r#"{
+            "type": "cookies",
+            "cookieHeader": "SAPISID=tok3; SID=tok4",
+            "fromLogin": false
+        }"#;
+        let background_event =
+            parse_webkit_bridge_event_json(background_raw).expect("valid background cookies");
+        assert_eq!(
+            background_event,
+            WebKitBridgeEvent::Cookies(WebKitSyncedCookies {
+                cookie_header: "SAPISID=tok3; SID=tok4".to_string(),
+                from_login: false,
+            })
+        );
+
+        let omitted_raw = r#"{
+            "type": "cookies",
+            "cookieHeader": "SAPISID=tok5; SID=tok6"
+        }"#;
+        let omitted_event =
+            parse_webkit_bridge_event_json(omitted_raw).expect("valid cookies without fromLogin");
+        assert_eq!(
+            omitted_event,
+            WebKitBridgeEvent::Cookies(WebKitSyncedCookies {
+                cookie_header: "SAPISID=tok5; SID=tok6".to_string(),
+                from_login: false,
+            })
+        );
+
+        let null_from_login_raw = r#"{
+            "type": "cookies",
+            "cookieHeader": "SAPISID=tok7; SID=tok8",
+            "fromLogin": null
+        }"#;
+        let null_event = parse_webkit_bridge_event_json(null_from_login_raw)
+            .expect("valid cookies with null fromLogin");
+        assert_eq!(
+            null_event,
+            WebKitBridgeEvent::Cookies(WebKitSyncedCookies {
+                cookie_header: "SAPISID=tok7; SID=tok8".to_string(),
+                from_login: false,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_bridge_event_delegates_playback_events() {
+        let raw = r#"{
+            "type": "state",
+            "generation": 11,
+            "videoId": "dQw4w9WgXcQ",
+            "status": "playing",
+            "positionSecs": 4.5,
+            "durationSecs": 120.0,
+            "codec": "WebKit · Opus",
+            "bitrateKbps": 160,
+            "error": null
+        }"#;
+        let bridge_event =
+            parse_webkit_bridge_event_json(raw).expect("valid playback bridge event");
+        let direct_event = parse_webkit_event_json(raw).expect("valid direct playback event");
+        assert_eq!(bridge_event, WebKitBridgeEvent::Playback(direct_event));
+    }
+
+    #[test]
+    fn parse_bridge_event_rejects_invalid_cookies_without_leaking_values() {
+        let secret = "SUPER_SECRET_COOKIE_TOKEN_98765";
+
+        let missing = parse_webkit_bridge_event_json(r#"{"type":"cookies"}"#);
+        assert!(missing.is_err());
+
+        let empty = parse_webkit_bridge_event_json(r#"{"type":"cookies","cookieHeader":""}"#);
+        assert!(empty.is_err());
+
+        let whitespace =
+            parse_webkit_bridge_event_json(r#"{"type":"cookies","cookieHeader":"   "}"#);
+        assert!(whitespace.is_err());
+
+        let non_string = parse_webkit_bridge_event_json(r#"{"type":"cookies","cookieHeader":123}"#);
+        assert!(non_string.is_err());
+
+        let ctrl_json =
+            format!(r#"{{"type":"cookies","cookieHeader":"SAPISID={secret}\r\nSID=abc"}}"#);
+        let ctrl_err = parse_webkit_bridge_event_json(&ctrl_json).expect_err("reject CRLF");
+        assert!(
+            !ctrl_err.contains(secret),
+            "error leaked cookie value: {ctrl_err}"
+        );
+
+        let nul_json = format!(r#"{{"type":"cookies","cookieHeader":"SAPISID={secret}\u0000"}}"#);
+        let nul_err = parse_webkit_bridge_event_json(&nul_json).expect_err("reject NUL");
+        assert!(
+            !nul_err.contains(secret),
+            "error leaked cookie value: {nul_err}"
+        );
+
+        let bad_from_login_json =
+            format!(r#"{{"type":"cookies","cookieHeader":"SAPISID={secret}","fromLogin":"yes"}}"#);
+        let bad_from_login_err = parse_webkit_bridge_event_json(&bad_from_login_json)
+            .expect_err("reject non-bool fromLogin");
+        assert!(
+            !bad_from_login_err.contains(secret),
+            "error leaked cookie value: {bad_from_login_err}"
+        );
+    }
+
+    #[test]
+    fn synced_cookies_debug_redacts_cookie_header() {
+        let secret = "SENSITIVE_SAPISID_VALUE_XYZ";
+        let synced = WebKitSyncedCookies {
+            cookie_header: format!("SAPISID={secret}; SID=another_secret"),
+            from_login: true,
+        };
+        let direct_debug = format!("{synced:?}");
+        assert!(direct_debug.contains("<redacted>"));
+        assert!(!direct_debug.contains(secret));
+        assert!(!direct_debug.contains("another_secret"));
+
+        let enum_debug = format!("{:?}", WebKitBridgeEvent::Cookies(synced));
+        assert!(enum_debug.contains("<redacted>"));
+        assert!(!enum_debug.contains(secret));
+        assert!(!enum_debug.contains("another_secret"));
     }
 }

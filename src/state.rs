@@ -20,7 +20,7 @@ use crate::clipboard_offer::{
     self, ClipboardMediaTarget, ClipboardOfferState, ClipboardOfferStatus,
 };
 use crate::history::{self, LocalPlayEntry};
-use crate::innertube::InnerTubeClient;
+use crate::innertube::{self, InnerTubeClient};
 use crate::models::{
     AudioOutputDevice, AudioOutputKind, AudioOutputsSnapshot, AudioQuality, AuthCredentials,
     BrowseKind, BrowseSummary, CollectionDetail, ContextMenuState, ContextMenuTarget,
@@ -300,6 +300,8 @@ pub struct AppState {
     pub accounts_modal_open: bool,
     pub ytm_cookie_editor_open: bool,
     pub auth: Option<AuthCredentials>,
+    pub ytm_session_expired: bool,
+    should_ignore_passive_webkit_cookies: bool,
     auth_epoch: u64,
     pub is_resolving_auth: bool,
     has_attempted_auth_resolve: bool,
@@ -492,6 +494,8 @@ impl AppState {
             accounts_modal_open: false,
             ytm_cookie_editor_open: false,
             auth,
+            ytm_session_expired: false,
+            should_ignore_passive_webkit_cookies: false,
             auth_epoch: 0,
             is_resolving_auth: false,
             has_attempted_auth_resolve: false,
@@ -956,6 +960,7 @@ impl AppState {
         if self.is_demo_scene {
             return;
         }
+        self.should_ignore_passive_webkit_cookies = false;
         self.audio.open_webkit_login_window();
     }
 
@@ -1590,8 +1595,17 @@ impl AppState {
                             let cache = self.cache_mut(provider);
                             cache.home_error = None;
                             cache.home_shelves = shelves;
+                            if provider == MusicProvider::YouTubeMusic {
+                                self.refresh_ytm_session_expired_on_success();
+                            }
                         }
                         Err(err) => {
+                            if provider == MusicProvider::YouTubeMusic
+                                && self.auth.is_some()
+                                && innertube::is_session_expired_error(&err)
+                            {
+                                self.ytm_session_expired = true;
+                            }
                             self.cache_mut(provider).home_error = Some(err);
                         }
                     }
@@ -1776,8 +1790,17 @@ impl AppState {
                             cache.library_error = None;
                             cache.has_loaded_library = true;
                             cache.library = library;
+                            if provider == MusicProvider::YouTubeMusic {
+                                self.refresh_ytm_session_expired_on_success();
+                            }
                         }
                         Err(err) => {
+                            if provider == MusicProvider::YouTubeMusic
+                                && self.auth.is_some()
+                                && innertube::is_session_expired_error(&err)
+                            {
+                                self.ytm_session_expired = true;
+                            }
                             self.cache_mut(provider).library_error = Some(err);
                         }
                     }
@@ -1808,8 +1831,17 @@ impl AppState {
                             cache.history_error = None;
                             cache.has_loaded_cloud_history = true;
                             cache.cloud_history = sections;
+                            if provider == MusicProvider::YouTubeMusic {
+                                self.refresh_ytm_session_expired_on_success();
+                            }
                         }
                         Err(err) => {
+                            if provider == MusicProvider::YouTubeMusic
+                                && self.auth.is_some()
+                                && innertube::is_session_expired_error(&err)
+                            {
+                                self.ytm_session_expired = true;
+                            }
                             self.cache_mut(provider).history_error = Some(err);
                         }
                     }
@@ -1870,6 +1902,11 @@ impl AppState {
                         self.apply_like_locally(provider, &video_id, !liked, previous_track);
                         match provider {
                             MusicProvider::YouTubeMusic => {
+                                if self.auth.is_some()
+                                    && innertube::is_session_expired_error(&err)
+                                {
+                                    self.ytm_session_expired = true;
+                                }
                                 self.auth_status_notice = Some(err);
                             }
                             MusicProvider::Spotify => {
@@ -1990,6 +2027,12 @@ impl AppState {
                             self.load_library_for(provider);
                         }
                         Err(err) => {
+                            if provider == MusicProvider::YouTubeMusic
+                                && self.auth.is_some()
+                                && innertube::is_session_expired_error(&err)
+                            {
+                                self.ytm_session_expired = true;
+                            }
                             if seq == self.playlist_op_seq
                                 && let Some(ref mut modal) = self.create_playlist_modal
                             {
@@ -2049,6 +2092,12 @@ impl AppState {
                             self.load_library_for(provider);
                         }
                         Err(err) => {
+                            if provider == MusicProvider::YouTubeMusic
+                                && self.auth.is_some()
+                                && innertube::is_session_expired_error(&err)
+                            {
+                                self.ytm_session_expired = true;
+                            }
                             if seq == self.playlist_op_seq
                                 && let Some(ref mut modal) = self.add_to_playlist_modal
                             {
@@ -2104,6 +2153,12 @@ impl AppState {
                             self.load_library_for(provider);
                         }
                         Err(err) => {
+                            if provider == MusicProvider::YouTubeMusic
+                                && self.auth.is_some()
+                                && innertube::is_session_expired_error(&err)
+                            {
+                                self.ytm_session_expired = true;
+                            }
                             if let Some(active_id) =
                                 self.active_playlist_id_if_matches(provider, &playlist_browse_id)
                             {
@@ -2139,6 +2194,12 @@ impl AppState {
         }
 
         if !self.is_demo_scene {
+            if let Some(synced) = self.audio.take_synced_cookies()
+                && self.apply_webkit_synced_cookies(synced, tx)
+            {
+                changed = true;
+            }
+
             let mut had_route_pause_notice = false;
             if let Some(notice) = self.audio.take_route_pause_notice() {
                 self.show_toast("audio-route-pause", notice, None, ToastTone::Neutral, tx);
@@ -5960,6 +6021,176 @@ impl AppState {
         });
     }
 
+    fn refresh_ytm_session_expired_on_success(&mut self) {
+        let still_expired = self
+            .ytm_cache
+            .home_error
+            .as_deref()
+            .is_some_and(innertube::is_session_expired_error)
+            || self
+                .ytm_cache
+                .library_error
+                .as_deref()
+                .is_some_and(innertube::is_session_expired_error)
+            || self
+                .ytm_cache
+                .history_error
+                .as_deref()
+                .is_some_and(innertube::is_session_expired_error);
+        if !still_expired {
+            self.ytm_session_expired = false;
+        }
+    }
+
+    pub(crate) fn apply_webkit_synced_cookies(
+        &mut self,
+        synced: crate::audio::webkit_player::WebKitSyncedCookies,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.is_demo_scene {
+            return false;
+        }
+        if !synced.from_login && self.auth.is_none() && self.should_ignore_passive_webkit_cookies {
+            return false;
+        }
+        let Ok(cleaned_cookie) = auth::validate_cookie(&synced.cookie_header) else {
+            return false;
+        };
+        if synced.from_login {
+            self.should_ignore_passive_webkit_cookies = false;
+        }
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(|c| c.cookie == cleaned_cookie)
+        {
+            if !synced.from_login {
+                return false;
+            }
+            self.auth_error = None;
+            self.ytm_cookie_editor_open = false;
+            self.cookie_input.clear();
+            self.auth_status_notice = Some("Signed in to YouTube Music.".to_string());
+            if self.ytm_session_expired
+                || !self.ytm_cache.has_loaded_library
+                || self.ytm_cache.library_error.is_some()
+                || self.ytm_cache.home_error.is_some()
+                || self.ytm_cache.history_error.is_some()
+            {
+                self.ytm_session_expired = false;
+                {
+                    let cache = &mut self.ytm_cache;
+                    cache.home_error = None;
+                    cache.library_error = None;
+                    cache.history_error = None;
+                    cache.has_loaded_library = false;
+                    cache.has_loaded_cloud_history = false;
+                }
+                self.rebuild_pooled_home();
+                self.rebuild_pooled_library();
+                self.rebuild_merged_history();
+                if !self.is_resolving_auth
+                    && self.auth.as_ref().is_some_and(|c| c.auth_user.is_none())
+                {
+                    self.has_attempted_auth_resolve = false;
+                    self.resolve_and_load_authenticated();
+                } else {
+                    self.load_home_for(MusicProvider::YouTubeMusic);
+                    self.load_library_for(MusicProvider::YouTubeMusic);
+                    self.load_history_for(MusicProvider::YouTubeMusic);
+                }
+            }
+            if self.accounts_modal_open {
+                self.close_accounts_modal();
+            }
+            self.show_toast(
+                "ytm-webkit-signin",
+                "Signed in to YouTube Music",
+                None,
+                ToastTone::Success,
+                tx,
+            );
+            return true;
+        }
+
+        let was_unauthenticated = self.auth.is_none();
+        let was_session_expired = self.ytm_session_expired;
+        let should_reload = synced.from_login
+            || was_unauthenticated
+            || was_session_expired
+            || self.is_resolving_auth
+            || !self.ytm_cache.has_loaded_library
+            || self.ytm_cache.library_error.is_some()
+            || self.ytm_cache.home_error.is_some()
+            || self.ytm_cache.history_error.is_some();
+        let creds = if synced.from_login {
+            AuthCredentials {
+                cookie: cleaned_cookie,
+                account_label: Some("YouTube Music".to_string()),
+                auth_user: None,
+            }
+        } else {
+            AuthCredentials {
+                cookie: cleaned_cookie,
+                account_label: self
+                    .auth
+                    .as_ref()
+                    .and_then(|c| c.account_label.clone())
+                    .or_else(|| Some("YouTube Music".to_string())),
+                auth_user: self.auth.as_ref().and_then(|c| c.auth_user.clone()),
+            }
+        };
+        if !cfg!(test) {
+            let _ = auth::save_credentials(&creds);
+        }
+        if should_reload {
+            self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        }
+        self.auth = Some(creds.clone());
+        self.audio.sync_youtube_auth_from_webkit(&creds);
+        self.ytm_session_expired = false;
+        self.auth_error = None;
+        self.ytm_cookie_editor_open = false;
+        self.cookie_input.clear();
+
+        if should_reload {
+            self.is_resolving_auth = false;
+            {
+                let cache = &mut self.ytm_cache;
+                cache.home_error = None;
+                cache.library_error = None;
+                cache.history_error = None;
+                cache.has_loaded_library = false;
+                cache.has_loaded_cloud_history = false;
+            }
+            self.rebuild_pooled_home();
+            self.rebuild_pooled_library();
+            self.rebuild_merged_history();
+            if creds.auth_user.is_none() {
+                self.has_attempted_auth_resolve = false;
+                self.resolve_and_load_authenticated();
+            } else {
+                self.load_home_for(MusicProvider::YouTubeMusic);
+                self.load_library_for(MusicProvider::YouTubeMusic);
+                self.load_history_for(MusicProvider::YouTubeMusic);
+            }
+        }
+        if synced.from_login {
+            self.auth_status_notice = Some("Signed in to YouTube Music.".to_string());
+            if self.accounts_modal_open {
+                self.close_accounts_modal();
+            }
+            self.show_toast(
+                "ytm-webkit-signin",
+                "Signed in to YouTube Music",
+                None,
+                ToastTone::Success,
+                tx,
+            );
+        }
+        true
+    }
+
     pub fn save_auth_cookie(&mut self) {
         let raw = self.cookie_input.text.trim().to_string();
         if raw.is_empty() {
@@ -5983,8 +6214,12 @@ impl AppState {
                     Ok(()) => {
                         self.auth_epoch = self.auth_epoch.wrapping_add(1);
                         self.auth = Some(creds);
-                        if !self.is_demo_scene {
-                            self.audio.set_youtube_auth(self.auth.as_ref());
+                        self.ytm_session_expired = false;
+                        self.should_ignore_passive_webkit_cookies = false;
+                        if !self.is_demo_scene
+                            && let Some(ref c) = self.auth
+                        {
+                            self.audio.set_youtube_auth_forced(c);
                         }
                         {
                             let cache = &mut self.ytm_cache;
@@ -6028,8 +6263,10 @@ impl AppState {
         }
         self.auth_epoch = self.auth_epoch.wrapping_add(1);
         self.auth = None;
+        self.ytm_session_expired = false;
+        self.should_ignore_passive_webkit_cookies = true;
         if !self.is_demo_scene && !cfg!(test) {
-            self.audio.set_youtube_auth(None);
+            self.audio.clear_youtube_auth();
         }
         {
             let cache = &mut self.ytm_cache;
@@ -6484,6 +6721,8 @@ impl AppState {
             account_label: Some("Alex Rivera".to_string()),
             auth_user: None,
         });
+        self.ytm_session_expired = false;
+        self.should_ignore_passive_webkit_cookies = false;
         self.spotify_authenticated = false;
         self.spotify_account_label = None;
         self.is_signing_in_spotify = false;
@@ -7174,6 +7413,8 @@ impl AppState {
         self.artist_liked_songs_expanded = false;
         self.search_liked_songs_expanded = false;
         self.auth = None;
+        self.ytm_session_expired = false;
+        self.should_ignore_passive_webkit_cookies = false;
         self.spotify_authenticated = true;
         self.spotify_account_label = Some("Alex Rivera".to_string());
         self.is_signing_in_spotify = false;

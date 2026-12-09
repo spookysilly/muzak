@@ -332,7 +332,10 @@ fn home_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
             k,
             "home-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.load_home())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.load_home()),
+            )),
         ));
     }
 
@@ -713,7 +716,10 @@ fn search_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
             k,
             "search-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.submit_search())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.submit_search()),
+            )),
         ));
     }
 
@@ -1260,7 +1266,10 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                 k,
                 "collection-error",
                 err.clone(),
-                Some(("Retry", |s: &mut AppState| s.retry_active_collection())),
+                Some(error_action_for_message(
+                    err,
+                    ("Retry", |s: &mut AppState| s.retry_active_collection()),
+                )),
             ));
         }
 
@@ -1493,7 +1502,10 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
             k,
             "collection-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.retry_active_collection())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.retry_active_collection()),
+            )),
         ));
     }
 
@@ -1778,7 +1790,10 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
             k,
             "liked-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.load_library())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.load_library()),
+            )),
         ));
     }
 
@@ -1883,7 +1898,10 @@ fn playlists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El
             k,
             "playlists-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.load_library())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.load_library()),
+            )),
         ));
     }
 
@@ -1989,7 +2007,10 @@ fn albums_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
             k,
             "albums-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.load_library())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.load_library()),
+            )),
         ));
     }
 
@@ -2072,7 +2093,10 @@ fn artists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
             k,
             "artists-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.load_library())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.load_library()),
+            )),
         ));
     }
 
@@ -2219,7 +2243,10 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
             k,
             "history-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.load_history())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.load_history()),
+            )),
         ));
     }
 
@@ -2286,7 +2313,10 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
             k,
             "history-inline-error",
             err.clone(),
-            Some(("Retry", |s: &mut AppState| s.load_history())),
+            Some(error_action_for_message(
+                err,
+                ("Retry", |s: &mut AppState| s.load_history()),
+            )),
         ));
     }
 
@@ -2822,6 +2852,23 @@ fn has_mixed_providers<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> bool 
 }
 
 type CalloutAction = (&'static str, fn(&mut AppState));
+
+fn error_action_for_message(err: &str, retry_action: CalloutAction) -> CalloutAction {
+    if crate::innertube::is_session_expired_error(err) {
+        #[cfg(target_os = "macos")]
+        {
+            ("Sign in via WebKit", |s: &mut AppState| {
+                s.open_webkit_login_window()
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            ("Open Accounts", |s: &mut AppState| s.open_accounts_modal())
+        }
+    } else {
+        retry_action
+    }
+}
 
 fn loading_callout(k: &Kit, key: &'static str, message: &'static str) -> El {
     el().w_full()

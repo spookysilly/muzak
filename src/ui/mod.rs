@@ -302,7 +302,9 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     }
 
     let ytm_connected = s.auth.is_some();
-    let ytm_status = if let Some(ref creds) = s.auth {
+    let ytm_status = if ytm_connected && s.ytm_session_expired {
+        "Session expired"
+    } else if let Some(ref creds) = s.auth {
         creds
             .account_label
             .as_deref()
@@ -370,7 +372,9 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                         el().key("accounts-ytm-dot")
                             .size(8.0, 8.0)
                             .radius(4.0)
-                            .fill(if ytm_connected {
+                            .fill(if ytm_connected && s.ytm_session_expired {
+                                k.c.danger.icon
+                            } else if ytm_connected {
                                 k.c.success.icon
                             } else {
                                 k.c.border_strong
