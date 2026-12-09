@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, multi-room AirPlay 2 / HomePod and multi-AirPods audio output routing via list_outputs/set_outputs/set_output_volume/set_sync_offset, 10-band equalizer, search, queue, library, creating and managing playlists, listening history, collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
+const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, multi-room AirPlay 2 / HomePod and multi-AirPods audio output routing via list_outputs/set_outputs/set_output_volume/set_sync_offset, 10-band equalizer, search, queue, library, creating and managing playlists, listening history, live session listening signals (get_session_signals), collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
 
 const KNOWN_TOOLS: &[&str] = &[
     "get_status",
@@ -22,6 +22,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "add_to_playlist",
     "remove_from_playlist",
     "get_history",
+    "get_session_signals",
     "open_collection",
     "like_track",
     "list_themes",
@@ -628,6 +629,35 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "get_session_signals",
+            "description": "Fetch timestamped in-session user listening signals (likes/unlikes, early/mid skips, full completions, replays, and queue removals) with cumulative summary counts and an incremental since_id cursor for DJ and queue-steering workflows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Only return signals with id greater than this cursor (pass the previous response's cursor for incremental polling)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 50,
+                        "description": "Maximum number of matching signals to return (1-200; returns the most recent matching entries in chronological order)."
+                    },
+                    "kinds": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["liked", "unliked", "completed", "skipped_early", "skipped_mid", "replayed", "queue_removed"]
+                        },
+                        "description": "Optional filter limiting returned signals to specific event kinds."
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "open_collection",
             "description": "Open an album, playlist, or artist collection by browse_id (YouTube Music browse ID or Spotify URI/URL/ID) and optionally start playback.",
             "inputSchema": {
@@ -898,6 +928,7 @@ mod tests {
         assert!(SERVER_INSTRUCTIONS.contains("YouTube Music"));
         assert!(SERVER_INSTRUCTIONS.contains("Spotify"));
         assert!(SERVER_INSTRUCTIONS.contains("playlists"));
+        assert!(SERVER_INSTRUCTIONS.contains("get_session_signals"));
 
         let get_status = defs.iter().find(|d| d["name"] == "get_status").unwrap();
         let status_desc = get_status["description"].as_str().unwrap();
@@ -1143,6 +1174,56 @@ mod tests {
             set_sync_offset["inputSchema"]["required"],
             json!(["offset_ms"])
         );
+
+        let get_session_signals = defs
+            .iter()
+            .find(|d| d["name"] == "get_session_signals")
+            .unwrap();
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["since_id"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["since_id"]["minimum"],
+            json!(0)
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["limit"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["limit"]["minimum"],
+            json!(1)
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["limit"]["maximum"],
+            json!(200)
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["limit"]["default"],
+            json!(50)
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["kinds"]["type"],
+            json!("array")
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["kinds"]["items"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            get_session_signals["inputSchema"]["properties"]["kinds"]["items"]["enum"],
+            json!([
+                "liked",
+                "unliked",
+                "completed",
+                "skipped_early",
+                "skipped_mid",
+                "replayed",
+                "queue_removed"
+            ])
+        );
+        assert!(get_session_signals["inputSchema"]["required"].is_null());
     }
 
     #[test]
@@ -1164,6 +1245,7 @@ mod tests {
             .map(|t| t["name"].as_str().expect("tool name"))
             .collect();
         assert_eq!(names, KNOWN_TOOLS);
+        assert!(names.contains(&"get_session_signals"));
         assert!(names.contains(&"create_playlist"));
         assert!(names.contains(&"add_to_playlist"));
         assert!(names.contains(&"remove_from_playlist"));

@@ -31,6 +31,10 @@ use crate::models::{
 use crate::now_playing::{
     NowPlayingController, NowPlayingMetadata, NowPlayingPlayback, NowPlayingSnapshot,
 };
+use crate::session_signals::{
+    REPLAY_COOLDOWN, REPLAY_RESTART_THRESHOLD_SECS, REPLAY_SEEK_BACK_THRESHOLD_SECS,
+    SessionSignalKind, SessionSignalsLog, classify_track_departure,
+};
 use crate::settings::{self, AppSettings};
 use crate::spotify::{SpotifyAuthSummary, SpotifyClient};
 use crate::theme::{self, ThemeMode};
@@ -248,6 +252,12 @@ pub struct AppState {
     pub is_loading_history: bool,
     pub history_error: Option<String>,
 
+    // Session Signals
+    pub session_signals: SessionSignalsLog,
+    current_play_seq: u64,
+    last_departed_play_seq: u64,
+    last_replay_signal_at: Option<Instant>,
+
     // Queue & Playback
     pub queue: Vec<Track>,
     pub queue_index: Option<usize>,
@@ -424,6 +434,11 @@ impl AppState {
             history_sections,
             is_loading_history: false,
             history_error: None,
+
+            session_signals: SessionSignalsLog::new(),
+            current_play_seq: 0,
+            last_departed_play_seq: 0,
+            last_replay_signal_at: None,
 
             queue: Vec::new(),
             queue_index: None,
@@ -2090,19 +2105,11 @@ impl AppState {
             }
 
             let mut track_ended_handled = false;
-            if let Some(ended_id) = self.audio.take_track_ended() {
-                let is_current = self
-                    .current_track()
-                    .is_some_and(|t| t.video_id == ended_id);
-                if is_current {
-                    if self.has_next_track() {
-                        self.next_track();
-                    } else {
-                        self.playback.status = PlaybackStatus::Ended;
-                    }
-                    track_ended_handled = true;
-                    changed = true;
-                }
+            if let Some(ended_id) = self.audio.take_track_ended()
+                && self.handle_track_ended(&ended_id)
+            {
+                track_ended_handled = true;
+                changed = true;
             }
 
             if artwork_changed
@@ -4202,6 +4209,7 @@ impl AppState {
     }
 
     pub fn play_track_with_options(&mut self, track: Track, populate_radio: bool) {
+        self.record_track_switch_or_replay(track.provider, &track.video_id, "track_switch", false);
         if let Some(ref url) = track.thumbnail_url {
             self.artwork.request_url(url);
         }
@@ -4335,6 +4343,9 @@ impl AppState {
             .collect();
         self.artwork.request_urls(urls);
         let idx = start_index.min(tracks.len() - 1);
+        let next_provider = tracks[idx].provider;
+        let next_video_id = tracks[idx].video_id.clone();
+        self.record_track_switch_or_replay(next_provider, &next_video_id, "track_switch", false);
         self.queue_seq = self.queue_seq.wrapping_add(1);
         self.queue = tracks;
         self.queue_index = Some(idx);
@@ -4343,19 +4354,52 @@ impl AppState {
     }
 
     pub fn play_queue_index(&mut self, index: usize) {
+        self.play_queue_index_with_reason(index, "track_switch", false);
+    }
+
+    fn play_queue_index_with_reason(&mut self, index: usize, reason: &str, explicit_skip: bool) {
         if index >= self.queue.len() {
             return;
         }
+        let next_provider = self.queue[index].provider;
+        let next_video_id = self.queue[index].video_id.clone();
+        self.record_track_switch_or_replay(next_provider, &next_video_id, reason, explicit_skip);
         self.queue_index = Some(index);
         self.start_playback_for_current();
         self.prefetch_next_track();
     }
 
     pub fn remove_from_queue(&mut self, index: usize) {
+        self.remove_from_queue_with_reason(index, "user_removed");
+    }
+
+    pub fn remove_from_queue_with_reason(&mut self, index: usize, reason: &str) {
         if index >= self.queue.len() {
             return;
         }
-        self.queue.remove(index);
+        let is_removing_current = self.queue_index == Some(index);
+        let played_secs = if is_removing_current {
+            Some(self.current_played_secs())
+        } else {
+            None
+        };
+        let duration_secs = if is_removing_current {
+            self.current_duration_opt()
+                .or(self.queue[index].duration_secs)
+        } else {
+            self.queue[index].duration_secs
+        };
+        let removed_track = self.queue.remove(index);
+        self.session_signals.record(
+            SessionSignalKind::QueueRemoved,
+            removed_track,
+            played_secs,
+            duration_secs,
+            Some(reason),
+        );
+        if is_removing_current {
+            self.last_departed_play_seq = self.current_play_seq;
+        }
         match self.queue_index {
             Some(cur) if index < cur => {
                 self.queue_index = Some(cur - 1);
@@ -4416,20 +4460,20 @@ impl AppState {
         if let Some(idx) = self.queue_index
             && idx + 1 < self.queue.len()
         {
-            self.play_queue_index(idx + 1);
+            self.play_queue_index_with_reason(idx + 1, "next", true);
         }
     }
 
     pub fn prev_track(&mut self) {
-        if self.playback.position_secs > 3.0 {
-            self.seek_to(0.0);
+        if self.current_played_secs() > 3.0 {
+            self.seek_to_with_reason(0.0, "restart");
             return;
         }
         if let Some(idx) = self.queue_index {
             if idx > 0 {
-                self.play_queue_index(idx - 1);
+                self.play_queue_index_with_reason(idx - 1, "previous", true);
             } else {
-                self.seek_to(0.0);
+                self.seek_to_with_reason(0.0, "restart");
             }
         }
     }
@@ -4448,17 +4492,32 @@ impl AppState {
             self.start_playback_for_current();
             return;
         }
-        if self.is_demo_scene {
-            self.playback.status = PlaybackStatus::Playing;
-            return;
-        }
         if self.playback.status == PlaybackStatus::Ended {
-            self.audio.play();
+            let dur = self.current_duration_opt();
+            let played = self.current_played_secs();
+            let played_for_signal = if played <= 0.0 {
+                dur.unwrap_or(0.0)
+            } else {
+                played
+            };
+            if let Some(track) = self.current_track().cloned() {
+                self.record_replay_signal(track, played_for_signal, dur, "restart");
+            }
+            self.advance_play_seq();
             self.scrub_preview_secs = None;
             self.playback.position_secs = 0.0;
             self.last_poll_position = 0.0;
-            self.playback.status = self.audio.snapshot().status;
-            self.sync_now_playing_forced();
+            if self.is_demo_scene {
+                self.playback.status = PlaybackStatus::Playing;
+            } else {
+                self.audio.play();
+                self.playback.status = self.audio.snapshot().status;
+                self.sync_now_playing_forced();
+            }
+            return;
+        }
+        if self.is_demo_scene {
+            self.playback.status = PlaybackStatus::Playing;
             return;
         }
         self.audio.play();
@@ -4536,17 +4595,45 @@ impl AppState {
     }
 
     pub fn seek_to(&mut self, secs: f64) {
+        self.seek_to_with_reason(secs, "seek_back");
+    }
+
+    fn seek_to_with_reason(&mut self, secs: f64, reason: &str) {
+        let was_ended = self.playback.status == PlaybackStatus::Ended;
+        let prev_pos = self.current_played_secs();
         let dur = self.effective_duration();
         let clamped = if dur > 0.0 {
             secs.clamp(0.0, dur)
         } else {
             secs.max(0.0)
         };
+        let effective_prev_pos = if was_ended && prev_pos <= 0.0 && dur > 0.0 {
+            dur
+        } else {
+            prev_pos
+        };
+        if (effective_prev_pos - clamped >= REPLAY_SEEK_BACK_THRESHOLD_SECS
+            || (was_ended && clamped < effective_prev_pos))
+            && let Some(track) = self.current_track().cloned()
+        {
+            let duration_secs = (dur.is_finite() && dur > 0.0).then_some(dur);
+            self.record_replay_signal(track, effective_prev_pos, duration_secs, reason);
+        }
+        if was_ended {
+            self.advance_play_seq();
+        }
         self.scrub_preview_secs = None;
         self.playback.position_secs = clamped;
         self.last_poll_position = clamped;
-        if !self.is_demo_scene {
+        if self.is_demo_scene {
+            if was_ended {
+                self.playback.status = PlaybackStatus::Paused;
+            }
+        } else {
             self.audio.seek(clamped);
+            if was_ended {
+                self.playback.status = self.audio.snapshot().status;
+            }
         }
         self.sync_now_playing_forced();
     }
@@ -4640,6 +4727,13 @@ impl AppState {
         let sample_track = self.find_known_track_for(provider, &video_id);
         let previous_track = sample_track.clone();
         self.apply_like_locally(provider, &video_id, next_liked, sample_track);
+        self.record_like_signal(
+            provider,
+            &video_id,
+            next_liked,
+            previous_track.clone(),
+            "ui",
+        );
 
         if !self.is_demo_scene {
             let epoch = self.provider_epoch(provider);
@@ -6055,7 +6149,9 @@ impl AppState {
             return;
         }
         let sample = self.find_known_track_for(provider, video_id);
+        let sample_for_signal = sample.clone();
         self.apply_like_locally(provider, video_id, liked, sample);
+        self.record_like_signal(provider, video_id, liked, sample_for_signal, "ipc");
     }
 
     pub fn apply_external_playlist_created(
@@ -6146,6 +6242,10 @@ impl AppState {
         self.history_sections.clear();
         self.is_loading_history = false;
         self.history_error = None;
+        self.session_signals.clear();
+        self.current_play_seq = 0;
+        self.last_departed_play_seq = 0;
+        self.last_replay_signal_at = None;
 
         for seed in 1..=20 {
             self.artwork
@@ -6839,6 +6939,10 @@ impl AppState {
         self.history_sections.clear();
         self.is_loading_history = false;
         self.history_error = None;
+        self.session_signals.clear();
+        self.current_play_seq = 0;
+        self.last_departed_play_seq = 0;
+        self.last_replay_signal_at = None;
 
         for seed in 1..=16 {
             self.artwork
@@ -7306,6 +7410,10 @@ impl AppState {
             auth_user: Some("0".to_string()),
         });
         self.local_history.clear();
+        self.session_signals.clear();
+        self.current_play_seq = 0;
+        self.last_departed_play_seq = 0;
+        self.last_replay_signal_at = None;
         self.ytm_cache.has_loaded_cloud_history = true;
         self.ytm_cache.is_loading_history = false;
         self.ytm_cache.history_error = None;
@@ -7457,10 +7565,203 @@ impl AppState {
         self.last_poll_position = 142.0;
     }
 
+    fn advance_play_seq(&mut self) {
+        self.current_play_seq = self.current_play_seq.wrapping_add(1);
+        if self.current_play_seq == 0 {
+            self.current_play_seq = 1;
+        }
+    }
+
+    fn current_played_secs(&self) -> f64 {
+        if !self.is_demo_scene {
+            let live = self.audio.snapshot();
+            if live.track_id == self.playback.track_id && live.position_secs > 0.0 {
+                return live.position_secs;
+            }
+        }
+        self.playback.position_secs
+    }
+
+    fn current_duration_opt(&self) -> Option<f64> {
+        let dur = self.effective_duration();
+        (dur.is_finite() && dur > 0.0).then_some(dur)
+    }
+
+    fn can_record_replay_signal(&self) -> bool {
+        self.last_replay_signal_at
+            .is_none_or(|t| t.elapsed() >= REPLAY_COOLDOWN)
+    }
+
+    fn record_replay_signal(
+        &mut self,
+        track: Track,
+        played_secs: f64,
+        duration_secs: Option<f64>,
+        reason: &str,
+    ) -> bool {
+        if !self.can_record_replay_signal() {
+            return false;
+        }
+        self.session_signals.record(
+            SessionSignalKind::Replayed,
+            track,
+            Some(played_secs),
+            duration_secs,
+            Some(reason),
+        );
+        self.last_replay_signal_at = Some(Instant::now());
+        true
+    }
+
+    fn record_current_track_departure(
+        &mut self,
+        ended_naturally: bool,
+        explicit_skip: bool,
+        reason: &str,
+    ) {
+        if self.current_play_seq == 0 || self.last_departed_play_seq == self.current_play_seq {
+            return;
+        }
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        if !ended_naturally && self.playback.status == PlaybackStatus::Error {
+            self.last_departed_play_seq = self.current_play_seq;
+            return;
+        }
+        let duration_secs = self.current_duration_opt();
+        let mut played_secs = self.current_played_secs();
+        if ended_naturally
+            && played_secs <= 0.0
+            && let Some(dur) = duration_secs
+        {
+            played_secs = dur;
+        }
+        if !ended_naturally && self.playback.status == PlaybackStatus::Stopped && played_secs < 1.5
+        {
+            return;
+        }
+        self.last_departed_play_seq = self.current_play_seq;
+        if let Some(kind) =
+            classify_track_departure(played_secs, duration_secs, ended_naturally, explicit_skip)
+        {
+            self.session_signals.record(
+                kind,
+                track,
+                Some(played_secs),
+                duration_secs,
+                Some(reason),
+            );
+        }
+    }
+
+    fn record_track_switch_or_replay(
+        &mut self,
+        next_provider: MusicProvider,
+        next_video_id: &str,
+        reason: &str,
+        explicit_skip: bool,
+    ) {
+        let Some(cur) = self.current_track().cloned() else {
+            return;
+        };
+        if cur.provider == next_provider && cur.video_id == next_video_id {
+            let was_ended = self.playback.status == PlaybackStatus::Ended;
+            if !was_ended
+                && self.current_play_seq != 0
+                && self.last_departed_play_seq == self.current_play_seq
+            {
+                return;
+            }
+            let dur = self.current_duration_opt();
+            let played = self.current_played_secs();
+            let played_for_signal = if was_ended && played <= 0.0 {
+                dur.unwrap_or(0.0)
+            } else {
+                played
+            };
+            if was_ended || played_for_signal >= REPLAY_RESTART_THRESHOLD_SECS {
+                self.record_replay_signal(cur, played_for_signal, dur, "same_track");
+            }
+            self.last_departed_play_seq = self.current_play_seq;
+        } else {
+            self.record_current_track_departure(false, explicit_skip, reason);
+        }
+    }
+
+    fn record_like_signal(
+        &mut self,
+        provider: MusicProvider,
+        video_id: &str,
+        liked: bool,
+        sample_track: Option<Track>,
+        reason: &str,
+    ) {
+        let mut track = sample_track
+            .or_else(|| self.find_known_track_for(provider, video_id))
+            .unwrap_or_else(|| Track {
+                provider,
+                video_id: video_id.to_string(),
+                title: video_id.to_string(),
+                artist: String::new(),
+                artist_browse_id: None,
+                album: None,
+                album_browse_id: None,
+                duration_text: None,
+                duration_secs: None,
+                thumbnail_url: None,
+                playlist_id: None,
+                set_video_id: None,
+                is_liked: liked,
+            });
+        track.is_liked = liked;
+        let (played_secs, duration_secs) = if self.is_track_current_for(provider, video_id) {
+            (
+                Some(self.current_played_secs()),
+                self.current_duration_opt().or(track.duration_secs),
+            )
+        } else {
+            (None, track.duration_secs)
+        };
+        let kind = if liked {
+            SessionSignalKind::Liked
+        } else {
+            SessionSignalKind::Unliked
+        };
+        self.session_signals
+            .record(kind, track, played_secs, duration_secs, Some(reason));
+    }
+
+    pub(crate) fn handle_track_ended(&mut self, ended_id: &str) -> bool {
+        let is_current = self
+            .current_track()
+            .is_some_and(|t| t.video_id == ended_id);
+        if !is_current {
+            return false;
+        }
+        self.record_current_track_departure(true, false, "ended");
+        if let Some(idx) = self.queue_index
+            && idx + 1 < self.queue.len()
+        {
+            self.queue_index = Some(idx + 1);
+            self.start_playback_for_current();
+            self.prefetch_next_track();
+        } else {
+            self.playback.status = PlaybackStatus::Ended;
+        }
+        true
+    }
+
     fn start_playback_for_current(&mut self) {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
+        let is_same_track = self.playback.provider == track.provider
+            && self.playback.track_id.as_deref() == Some(track.video_id.as_str());
+        self.advance_play_seq();
+        if !is_same_track {
+            self.last_replay_signal_at = None;
+        }
         self.scrub_preview_secs = None;
         self.playback.provider = track.provider;
         self.playback.track_id = Some(track.video_id.clone());
@@ -9564,6 +9865,10 @@ mod tests {
         state.library = LibraryData::default();
         state.local_history.clear();
         state.history_sections.clear();
+        state.session_signals.clear();
+        state.current_play_seq = 0;
+        state.last_departed_play_seq = 0;
+        state.last_replay_signal_at = None;
         state
     }
 
@@ -13479,5 +13784,280 @@ mod tests {
                 .and_then(|d| d.more_tracks_browse_id.as_deref()),
             Some("VLOLAK5uy_retry")
         );
+    }
+
+    fn make_track_with_duration(id: &str, title: &str, duration_secs: f64) -> Track {
+        let mut track = make_track(id, title);
+        track.duration_secs = Some(duration_secs);
+        track
+    }
+
+    #[test]
+    fn session_signals_natural_end_auto_advance_records_completed_once_without_double_skip() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("t1", "Track One", 200.0);
+        let t2 = make_track_with_duration("t2", "Track Two", 200.0);
+        let t3 = make_track_with_duration("t3", "Track Three", 200.0);
+
+        state.play_tracks_from(vec![t1, t2, t3], 0);
+        state.playback.position_secs = 199.0;
+        assert!(state.handle_track_ended("t1"));
+        assert_eq!(state.queue_index, Some(1));
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 1);
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::Completed);
+        assert_eq!(snap.signals[0].track.video_id, "t1");
+        assert_eq!(snap.signals[0].reason.as_deref(), Some("ended"));
+        assert_eq!(snap.summary.completed_count, 1);
+        assert_eq!(snap.summary.skipped_early_count, 0);
+        assert_eq!(snap.summary.skipped_mid_count, 0);
+
+        state.playback.position_secs = 10.0;
+        state.next_track();
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 2);
+        assert_eq!(snap.signals[1].kind, SessionSignalKind::SkippedEarly);
+        assert_eq!(snap.signals[1].track.video_id, "t2");
+        assert_eq!(snap.signals[1].reason.as_deref(), Some("next"));
+        assert_eq!(snap.signals[1].played_secs, Some(10.0));
+        assert_eq!(snap.signals[1].duration_secs, Some(200.0));
+        assert_eq!(snap.summary.completed_count, 1);
+        assert_eq!(snap.summary.skipped_early_count, 1);
+    }
+
+    #[test]
+    fn session_signals_next_track_classifies_early_and_mid_skips() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("t1", "Track One", 200.0);
+        let t2 = make_track_with_duration("t2", "Track Two", 200.0);
+        let t3 = make_track_with_duration("t3", "Track Three", 200.0);
+
+        state.play_tracks_from(vec![t1, t2, t3], 0);
+        state.playback.position_secs = 10.0;
+        state.next_track();
+
+        state.playback.position_secs = 100.0;
+        state.next_track();
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 2);
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::SkippedEarly);
+        assert_eq!(snap.signals[0].track.video_id, "t1");
+        assert_eq!(snap.signals[0].reason.as_deref(), Some("next"));
+        assert_eq!(snap.signals[0].played_secs, Some(10.0));
+        assert_eq!(snap.signals[0].duration_secs, Some(200.0));
+
+        assert_eq!(snap.signals[1].kind, SessionSignalKind::SkippedMid);
+        assert_eq!(snap.signals[1].track.video_id, "t2");
+        assert_eq!(snap.signals[1].reason.as_deref(), Some("next"));
+        assert_eq!(snap.signals[1].played_secs, Some(100.0));
+        assert_eq!(snap.signals[1].duration_secs, Some(200.0));
+
+        assert_eq!(snap.summary.skipped_early_count, 1);
+        assert_eq!(snap.summary.skipped_mid_count, 1);
+    }
+
+    #[test]
+    fn session_signals_prev_track_and_seek_back_record_replay_with_cooldown() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("t1", "Track One", 200.0);
+
+        state.play_tracks_from(vec![t1], 0);
+        state.playback.position_secs = 25.0;
+        state.prev_track();
+        assert!(state.playback.position_secs <= f64::EPSILON);
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 1);
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::Replayed);
+        assert_eq!(snap.signals[0].track.video_id, "t1");
+        assert_eq!(snap.signals[0].reason.as_deref(), Some("restart"));
+        assert_eq!(snap.signals[0].played_secs, Some(25.0));
+        assert_eq!(snap.signals[0].duration_secs, Some(200.0));
+
+        // Immediate backward seek within the 5-second cooldown must not emit a duplicate replay.
+        state.playback.position_secs = 40.0;
+        state.seek_to(10.0);
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 1);
+
+        // Clearing cooldown allows the next large backward seek to record a seek_back replay.
+        state.last_replay_signal_at = None;
+        state.playback.position_secs = 50.0;
+        state.seek_to(20.0);
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 2);
+        assert_eq!(snap.signals[1].kind, SessionSignalKind::Replayed);
+        assert_eq!(snap.signals[1].track.video_id, "t1");
+        assert_eq!(snap.signals[1].reason.as_deref(), Some("seek_back"));
+        assert_eq!(snap.signals[1].played_secs, Some(50.0));
+        assert_eq!(snap.signals[1].duration_secs, Some(200.0));
+        assert_eq!(snap.summary.replayed_count, 2);
+    }
+
+    #[test]
+    fn session_signals_like_and_unlike_record_ui_and_ipc_sources() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("t1", "Track One", 200.0);
+
+        state.play_tracks_from(vec![t1], 0);
+        state.playback.position_secs = 42.0;
+
+        state.toggle_like_track_for(MusicProvider::YouTubeMusic, "t1".to_string(), false);
+        state.toggle_like_track_for(MusicProvider::YouTubeMusic, "t1".to_string(), true);
+
+        state.auth = Some(AuthCredentials {
+            cookie: "test".to_string(),
+            account_label: None,
+            auth_user: None,
+        });
+        let epoch = state.provider_epoch(MusicProvider::YouTubeMusic);
+        state.apply_external_like_for(MusicProvider::YouTubeMusic, epoch, "unknown-track", true);
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 3);
+
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::Liked);
+        assert_eq!(snap.signals[0].reason.as_deref(), Some("ui"));
+        assert_eq!(snap.signals[0].track.video_id, "t1");
+        assert!(snap.signals[0].track.is_liked);
+        assert_eq!(snap.signals[0].played_secs, Some(42.0));
+        assert_eq!(snap.signals[0].duration_secs, Some(200.0));
+
+        assert_eq!(snap.signals[1].kind, SessionSignalKind::Unliked);
+        assert_eq!(snap.signals[1].reason.as_deref(), Some("ui"));
+        assert_eq!(snap.signals[1].track.video_id, "t1");
+        assert!(!snap.signals[1].track.is_liked);
+        assert_eq!(snap.signals[1].played_secs, Some(42.0));
+        assert_eq!(snap.signals[1].duration_secs, Some(200.0));
+
+        assert_eq!(snap.signals[2].kind, SessionSignalKind::Liked);
+        assert_eq!(snap.signals[2].reason.as_deref(), Some("ipc"));
+        assert_eq!(snap.signals[2].track.video_id, "unknown-track");
+        assert_eq!(snap.signals[2].track.title, "unknown-track");
+        assert!(snap.signals[2].track.artist.is_empty());
+        assert!(snap.signals[2].track.is_liked);
+        assert_eq!(snap.signals[2].played_secs, None);
+        assert_eq!(snap.signals[2].duration_secs, None);
+
+        assert_eq!(snap.summary.liked_count, 2);
+        assert_eq!(snap.summary.unliked_count, 1);
+    }
+
+    #[test]
+    fn session_signals_queue_removal_records_reason_without_duplicate_skip() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("t1", "Track One", 200.0);
+        let t2 = make_track_with_duration("t2", "Track Two", 200.0);
+        let t3 = make_track_with_duration("t3", "Track Three", 200.0);
+        let t4 = make_track_with_duration("t4", "Track Four", 200.0);
+
+        state.play_tracks_from(vec![t1, t2, t3], 0);
+        state.remove_from_queue(2);
+        state.remove_from_queue_with_reason(1, "ipc_removed");
+        state.enqueue_track(t4);
+
+        state.playback.position_secs = 15.0;
+        state.remove_from_queue(0);
+        assert_eq!(
+            state.current_track().map(|t| t.video_id.as_str()),
+            Some("t4")
+        );
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 3);
+
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::QueueRemoved);
+        assert_eq!(snap.signals[0].track.video_id, "t3");
+        assert_eq!(snap.signals[0].reason.as_deref(), Some("user_removed"));
+        assert_eq!(snap.signals[0].played_secs, None);
+        assert_eq!(snap.signals[0].duration_secs, Some(200.0));
+
+        assert_eq!(snap.signals[1].kind, SessionSignalKind::QueueRemoved);
+        assert_eq!(snap.signals[1].track.video_id, "t2");
+        assert_eq!(snap.signals[1].reason.as_deref(), Some("ipc_removed"));
+        assert_eq!(snap.signals[1].played_secs, None);
+        assert_eq!(snap.signals[1].duration_secs, Some(200.0));
+
+        assert_eq!(snap.signals[2].kind, SessionSignalKind::QueueRemoved);
+        assert_eq!(snap.signals[2].track.video_id, "t1");
+        assert_eq!(snap.signals[2].reason.as_deref(), Some("user_removed"));
+        assert_eq!(snap.signals[2].played_secs, Some(15.0));
+        assert_eq!(snap.signals[2].duration_secs, Some(200.0));
+
+        assert_eq!(snap.summary.queue_removed_count, 3);
+        assert_eq!(snap.summary.skipped_early_count, 0);
+        assert_eq!(snap.summary.skipped_mid_count, 0);
+    }
+
+    #[test]
+    fn session_signals_ended_replay_via_prev_track_tracks_subsequent_departure() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("t1", "Only Track", 200.0);
+
+        state.play_tracks_from(vec![t1], 0);
+        state.playback.position_secs = 200.0;
+        assert!(state.handle_track_ended("t1"));
+        assert_eq!(state.playback.status, PlaybackStatus::Ended);
+
+        // Restarting the ended track via prev_track records Replayed and advances play_seq.
+        state.prev_track();
+        assert_eq!(state.playback.position_secs, 0.0);
+        assert_eq!(state.playback.status, PlaybackStatus::Paused);
+
+        // Resuming and skipping or completing the replayed playthrough must still be recorded.
+        state.play();
+        assert_eq!(state.playback.status, PlaybackStatus::Playing);
+        state.playback.position_secs = 200.0;
+        assert!(state.handle_track_ended("t1"));
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 3);
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::Completed);
+        assert_eq!(snap.signals[1].kind, SessionSignalKind::Replayed);
+        assert_eq!(snap.signals[1].reason.as_deref(), Some("restart"));
+        assert_eq!(snap.signals[2].kind, SessionSignalKind::Completed);
+        assert_eq!(snap.signals[2].reason.as_deref(), Some("ended"));
+    }
+
+    #[test]
+    fn session_signals_ended_auto_advance_to_duplicate_track_does_not_emit_replay() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("dup1", "Duplicate Track", 200.0);
+        let t1_again = make_track_with_duration("dup1", "Duplicate Track", 200.0);
+
+        state.play_tracks_from(vec![t1, t1_again], 0);
+        state.playback.position_secs = 200.0;
+        state.playback.status = PlaybackStatus::Ended;
+        assert!(state.handle_track_ended("dup1"));
+        assert_eq!(state.queue_index, Some(1));
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 1);
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::Completed);
+        assert_eq!(snap.signals[0].reason.as_deref(), Some("ended"));
+        assert_eq!(snap.summary.replayed_count, 0);
+    }
+
+    #[test]
+    fn session_signals_same_track_restart_preserves_replay_cooldown() {
+        let mut state = test_state();
+        let t1 = make_track_with_duration("t1", "Track One", 200.0);
+
+        state.play_track_with_options(t1.clone(), false);
+        state.playback.position_secs = 40.0;
+        state.play_track_with_options(t1, false);
+        assert!(state.last_replay_signal_at.is_some());
+
+        // Immediate backward seek within REPLAY_COOLDOWN should be suppressed.
+        state.playback.position_secs = 60.0;
+        state.seek_to(10.0);
+
+        let snap = state.session_signals.query(None, None, None);
+        assert_eq!(snap.signals.len(), 1);
+        assert_eq!(snap.signals[0].kind, SessionSignalKind::Replayed);
+        assert_eq!(snap.signals[0].reason.as_deref(), Some("same_track"));
     }
 }

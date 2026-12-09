@@ -8,6 +8,7 @@ mod ipc;
 mod mcp;
 mod models;
 mod now_playing;
+mod session_signals;
 mod settings;
 mod state;
 mod theme;

@@ -26,6 +26,10 @@ use crate::models::{
     PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy, SYNC_OFFSET_MAX_MS, SYNC_OFFSET_MIN_MS,
     SearchFilter, SearchResults, ShareTarget, ShelfItem, ShelfLayout, Track,
 };
+use crate::session_signals::{
+    DEFAULT_SESSION_SIGNALS_LIMIT, MAX_SESSION_SIGNALS, SessionSignal, SessionSignalKind,
+    SessionSignalsSnapshot,
+};
 use crate::spotify::{SpotifyClient, parse_spotify_collection_id};
 use crate::state::AppState;
 use crate::theme::{self, ThemeMode};
@@ -518,6 +522,7 @@ fn dispatch_method(
         "add_to_playlist" => handle_add_to_playlist(handle, params),
         "remove_from_playlist" => handle_remove_from_playlist(handle, params),
         "get_history" => handle_get_history(handle, params),
+        "get_session_signals" => handle_get_session_signals(handle, params),
         "open_collection" => handle_open_collection(handle, params),
         "like_track" => handle_like_track(handle, params),
         "list_themes" => handle_list_themes(handle),
@@ -848,7 +853,7 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
                 }
                 let removed = track_json(&s.queue[index]);
                 tx.instant();
-                s.remove_from_queue(index);
+                s.remove_from_queue_with_reason(index, "ipc_removed");
                 Ok(json!({
                     "action": "remove",
                     "removed": removed,
@@ -1941,6 +1946,50 @@ fn handle_get_history(handle: &AppHandle<AppState>, params: &Value) -> Result<Va
         &sections,
         limit,
     ))
+}
+
+#[derive(Debug, PartialEq)]
+struct SessionSignalsQueryParams {
+    since_id: Option<u64>,
+    limit: usize,
+    kinds: Vec<SessionSignalKind>,
+}
+
+fn parse_session_signals_params(params: &Value) -> Result<SessionSignalsQueryParams, String> {
+    if !params.is_null() && !params.is_object() {
+        return Err(
+            "Parameter payload for 'get_session_signals' must be a JSON object.".to_string(),
+        );
+    }
+
+    let since_id = optional_u64(params, "since_id")?;
+    let raw_limit = optional_usize(params, "limit")?.unwrap_or(DEFAULT_SESSION_SIGNALS_LIMIT);
+    if raw_limit == 0 {
+        return Err("Parameter 'limit' must be >= 1.".to_string());
+    }
+    let limit = raw_limit.clamp(1, MAX_SESSION_SIGNALS);
+    let raw_kinds = optional_string_array(params, "kinds")?;
+    let mut kinds = Vec::with_capacity(raw_kinds.len());
+    for raw in raw_kinds {
+        kinds.push(SessionSignalKind::parse(&raw)?);
+    }
+
+    Ok(SessionSignalsQueryParams {
+        since_id,
+        limit,
+        kinds,
+    })
+}
+
+fn handle_get_session_signals(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
+    let query = parse_session_signals_params(params)?;
+    with_state(handle, false, move |s, _| {
+        let kinds_filter = (!query.kinds.is_empty()).then_some(query.kinds.as_slice());
+        let snapshot = s
+            .session_signals
+            .query(query.since_id, Some(query.limit), kinds_filter);
+        session_signals_snapshot_json(&snapshot)
+    })
 }
 
 fn handle_open_collection(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
@@ -3324,6 +3373,38 @@ fn history_response_json(
     })
 }
 
+fn session_signal_json(signal: &SessionSignal) -> Value {
+    json!({
+        "id": signal.id,
+        "timestamp_ms": signal.timestamp_ms,
+        "kind": signal.kind.as_str(),
+        "track": track_json(&signal.track),
+        "played_secs": signal.played_secs,
+        "duration_secs": signal.duration_secs,
+        "completion_ratio": signal.completion_ratio,
+        "reason": signal.reason,
+    })
+}
+
+fn session_signals_snapshot_json(snapshot: &SessionSignalsSnapshot) -> Value {
+    json!({
+        "cursor": snapshot.cursor,
+        "session_started_at_ms": snapshot.session_started_at_ms,
+        "returned_count": snapshot.returned_count,
+        "truncated": snapshot.truncated,
+        "summary": {
+            "liked_count": snapshot.summary.liked_count,
+            "unliked_count": snapshot.summary.unliked_count,
+            "completed_count": snapshot.summary.completed_count,
+            "skipped_early_count": snapshot.summary.skipped_early_count,
+            "skipped_mid_count": snapshot.summary.skipped_mid_count,
+            "replayed_count": snapshot.summary.replayed_count,
+            "queue_removed_count": snapshot.summary.queue_removed_count,
+        },
+        "signals": snapshot.signals.iter().map(session_signal_json).collect::<Vec<_>>(),
+    })
+}
+
 fn home_shelves_json(provider: &str, providers: &[&str], shelves: &[HomeShelf]) -> Value {
     let items: Vec<Value> = shelves
         .iter()
@@ -3633,6 +3714,16 @@ fn optional_usize(params: &Value, key: &str) -> Result<Option<usize>, String> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => parse_usize_value(value, key).map(Some),
+    }
+}
+
+fn optional_u64(params: &Value, key: &str) -> Result<Option<u64>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("Parameter '{key}' must be a non-negative integer.")),
     }
 }
 
@@ -4340,5 +4431,237 @@ mod tests {
         assert_eq!(limited["playlists"].as_array().unwrap().len(), 1);
         assert_eq!(limited["albums"].as_array().unwrap().len(), 1);
         assert_eq!(limited["artists"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_session_signals_params_validates_defaults_bounds_and_kinds() {
+        let defaults = SessionSignalsQueryParams {
+            since_id: None,
+            limit: DEFAULT_SESSION_SIGNALS_LIMIT,
+            kinds: Vec::new(),
+        };
+        assert_eq!(defaults.limit, 50);
+        assert_eq!(parse_session_signals_params(&json!({})), Ok(defaults));
+        assert_eq!(
+            parse_session_signals_params(&Value::Null),
+            Ok(SessionSignalsQueryParams {
+                since_id: None,
+                limit: DEFAULT_SESSION_SIGNALS_LIMIT,
+                kinds: Vec::new(),
+            })
+        );
+        assert_eq!(
+            parse_session_signals_params(&json!({
+                "since_id": null,
+                "limit": null,
+                "kinds": null,
+            })),
+            Ok(SessionSignalsQueryParams {
+                since_id: None,
+                limit: DEFAULT_SESSION_SIGNALS_LIMIT,
+                kinds: Vec::new(),
+            })
+        );
+        assert_eq!(
+            parse_session_signals_params(&json!({
+                "kinds": [],
+            })),
+            Ok(SessionSignalsQueryParams {
+                since_id: None,
+                limit: DEFAULT_SESSION_SIGNALS_LIMIT,
+                kinds: Vec::new(),
+            })
+        );
+
+        assert_eq!(
+            parse_session_signals_params(&json!({
+                "since_id": 0,
+                "limit": 15,
+                "kinds": ["liked", "SKIPPED_EARLY", " queue_removed "]
+            })),
+            Ok(SessionSignalsQueryParams {
+                since_id: Some(0),
+                limit: 15,
+                kinds: vec![
+                    SessionSignalKind::Liked,
+                    SessionSignalKind::SkippedEarly,
+                    SessionSignalKind::QueueRemoved,
+                ],
+            })
+        );
+
+        assert_eq!(
+            parse_session_signals_params(&json!({
+                "since_id": 42,
+                "limit": MAX_SESSION_SIGNALS + 500,
+                "kinds": ["completed", "skipped_mid", "replayed", "unliked"]
+            })),
+            Ok(SessionSignalsQueryParams {
+                since_id: Some(42),
+                limit: MAX_SESSION_SIGNALS,
+                kinds: vec![
+                    SessionSignalKind::Completed,
+                    SessionSignalKind::SkippedMid,
+                    SessionSignalKind::Replayed,
+                    SessionSignalKind::Unliked,
+                ],
+            })
+        );
+
+        assert_eq!(
+            parse_session_signals_params(&json!({ "limit": 0 })),
+            Err("Parameter 'limit' must be >= 1.".to_string())
+        );
+        assert!(parse_session_signals_params(&json!({ "limit": -5 })).is_err());
+        assert!(parse_session_signals_params(&json!({ "limit": "50" })).is_err());
+        assert!(parse_session_signals_params(&json!({ "limit": 10.5 })).is_err());
+
+        assert!(parse_session_signals_params(&json!({ "since_id": -1 })).is_err());
+        assert!(parse_session_signals_params(&json!({ "since_id": 1.5 })).is_err());
+        assert!(parse_session_signals_params(&json!({ "since_id": "10" })).is_err());
+
+        assert!(parse_session_signals_params(&json!({ "kinds": "liked" })).is_err());
+        assert!(parse_session_signals_params(&json!({ "kinds": [""] })).is_err());
+        assert!(parse_session_signals_params(&json!({ "kinds": [123] })).is_err());
+        assert!(parse_session_signals_params(&json!("invalid")).is_err());
+
+        let unknown_err = parse_session_signals_params(&json!({ "kinds": ["liked", "disliked"] }))
+            .expect_err("unknown signal kind should fail");
+        assert!(unknown_err.contains("liked"));
+        assert!(unknown_err.contains("unliked"));
+        assert!(unknown_err.contains("completed"));
+        assert!(unknown_err.contains("skipped_early"));
+        assert!(unknown_err.contains("skipped_mid"));
+        assert!(unknown_err.contains("replayed"));
+        assert!(unknown_err.contains("queue_removed"));
+    }
+
+    #[test]
+    fn session_signals_snapshot_json_serializes_expected_shape() {
+        let spotify_track = Track {
+            provider: MusicProvider::Spotify,
+            video_id: "4cOdK2wGLETKBW3PvgPWqT".to_string(),
+            title: "Song One".to_string(),
+            artist: "Artist One".to_string(),
+            artist_browse_id: None,
+            album: Some("Album One".to_string()),
+            album_browse_id: None,
+            duration_text: Some("3:33".to_string()),
+            duration_secs: Some(213.0),
+            thumbnail_url: None,
+            playlist_id: None,
+            set_video_id: None,
+            is_liked: true,
+        };
+        let ytm_track = Track {
+            provider: MusicProvider::YouTubeMusic,
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Song Two".to_string(),
+            artist: "Artist Two".to_string(),
+            artist_browse_id: None,
+            album: None,
+            album_browse_id: None,
+            duration_text: None,
+            duration_secs: Some(180.0),
+            thumbnail_url: None,
+            playlist_id: None,
+            set_video_id: None,
+            is_liked: false,
+        };
+
+        let snapshot = SessionSignalsSnapshot {
+            cursor: 12,
+            session_started_at_ms: 1_700_000_000_000,
+            returned_count: 2,
+            truncated: true,
+            summary: crate::session_signals::SessionSignalsSummary {
+                liked_count: 3,
+                unliked_count: 1,
+                completed_count: 4,
+                skipped_early_count: 2,
+                skipped_mid_count: 1,
+                replayed_count: 1,
+                queue_removed_count: 2,
+            },
+            signals: vec![
+                SessionSignal {
+                    id: 11,
+                    timestamp_ms: 1_700_000_010_000,
+                    kind: SessionSignalKind::SkippedEarly,
+                    track: spotify_track,
+                    played_secs: Some(18.5),
+                    duration_secs: Some(213.0),
+                    completion_ratio: Some(0.0869),
+                    reason: Some("next_track".to_string()),
+                },
+                SessionSignal {
+                    id: 12,
+                    timestamp_ms: 1_700_000_020_000,
+                    kind: SessionSignalKind::Liked,
+                    track: ytm_track,
+                    played_secs: None,
+                    duration_secs: None,
+                    completion_ratio: None,
+                    reason: None,
+                },
+            ],
+        };
+
+        let encoded = session_signals_snapshot_json(&snapshot);
+        let root = encoded.as_object().expect("snapshot root object");
+        assert_eq!(root.len(), 6);
+        assert_eq!(encoded["cursor"], json!(12));
+        assert_eq!(encoded["session_started_at_ms"], json!(1_700_000_000_000u64));
+        assert_eq!(encoded["returned_count"], json!(2));
+        assert_eq!(encoded["truncated"], json!(true));
+
+        let summary = encoded["summary"].as_object().expect("summary object");
+        assert_eq!(summary.len(), 7);
+        assert_eq!(encoded["summary"]["liked_count"], json!(3));
+        assert_eq!(encoded["summary"]["unliked_count"], json!(1));
+        assert_eq!(encoded["summary"]["completed_count"], json!(4));
+        assert_eq!(encoded["summary"]["skipped_early_count"], json!(2));
+        assert_eq!(encoded["summary"]["skipped_mid_count"], json!(1));
+        assert_eq!(encoded["summary"]["replayed_count"], json!(1));
+        assert_eq!(encoded["summary"]["queue_removed_count"], json!(2));
+
+        let signals = encoded["signals"].as_array().expect("signals array");
+        assert_eq!(signals.len(), 2);
+
+        let first = signals[0].as_object().expect("first signal object");
+        assert_eq!(first.len(), 8);
+        assert_eq!(signals[0]["id"], json!(11));
+        assert_eq!(signals[0]["timestamp_ms"], json!(1_700_000_010_000u64));
+        assert_eq!(signals[0]["kind"], json!("skipped_early"));
+        assert_eq!(signals[0]["played_secs"], json!(18.5));
+        assert_eq!(signals[0]["duration_secs"], json!(213.0));
+        assert_eq!(signals[0]["completion_ratio"], json!(0.0869));
+        assert_eq!(signals[0]["reason"], json!("next_track"));
+        assert_eq!(signals[0]["track"]["provider"], json!("spotify"));
+        assert_eq!(signals[0]["track"]["video_id"], json!("4cOdK2wGLETKBW3PvgPWqT"));
+        assert_eq!(signals[0]["track"]["title"], json!("Song One"));
+        assert_eq!(signals[0]["track"]["artist"], json!("Artist One"));
+        assert_eq!(signals[0]["track"]["album"], json!("Album One"));
+        assert_eq!(signals[0]["track"]["duration"], json!("3:33"));
+        assert_eq!(signals[0]["track"]["duration_secs"], json!(213.0));
+        assert_eq!(signals[0]["track"]["is_liked"], json!(true));
+
+        let second = signals[1].as_object().expect("second signal object");
+        assert_eq!(second.len(), 8);
+        assert_eq!(signals[1]["id"], json!(12));
+        assert_eq!(signals[1]["timestamp_ms"], json!(1_700_000_020_000u64));
+        assert_eq!(signals[1]["kind"], json!("liked"));
+        assert_eq!(signals[1]["played_secs"], Value::Null);
+        assert_eq!(signals[1]["duration_secs"], Value::Null);
+        assert_eq!(signals[1]["completion_ratio"], Value::Null);
+        assert_eq!(signals[1]["reason"], Value::Null);
+        assert_eq!(signals[1]["track"]["provider"], json!("youtube_music"));
+        assert_eq!(signals[1]["track"]["video_id"], json!("dQw4w9WgXcQ"));
+        assert_eq!(signals[1]["track"]["title"], json!("Song Two"));
+        assert_eq!(signals[1]["track"]["artist"], json!("Artist Two"));
+        assert_eq!(signals[1]["track"]["album"], Value::Null);
+        assert_eq!(signals[1]["track"]["duration"], json!("3:00"));
+        assert_eq!(signals[1]["track"]["duration_secs"], json!(180.0));
+        assert_eq!(signals[1]["track"]["is_liked"], json!(false));
     }
 }
