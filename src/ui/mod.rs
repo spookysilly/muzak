@@ -16,6 +16,8 @@ use rune_kit::{
 };
 
 use crate::models::{AudioQuality, PlaybackStatus};
+#[cfg(target_os = "macos")]
+use crate::settings::YouTubePlaybackBackend;
 use crate::state::AppState;
 use crate::theme::{self, icons, rad, sp};
 
@@ -604,6 +606,69 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    let youtube_backend_card = {
+        let backend_labels: [&str; 2] =
+            YouTubePlaybackBackend::ALL.map(YouTubePlaybackBackend::label);
+        let backend_control =
+            SegmentedControl::new(&backend_labels, Some(s.youtube_backend.index()))
+                .width(None)
+                .label("YouTube playback backend")
+                .on_pick(|s: &mut AppState, idx, tx| {
+                    if let Some(b) = YouTubePlaybackBackend::from_index(idx) {
+                        s.set_youtube_backend(b, tx);
+                    }
+                })
+                .build(k)
+                .key("accounts-youtube-backend");
+
+        let backend_header = row()
+            .key("accounts-youtube-backend-header")
+            .w_full()
+            .justify_between()
+            .center_y()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text("YouTube Playback")
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child(
+                        text(s.youtube_backend.detail_label())
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                Button::new("Sign in via WebKit")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState| s.open_webkit_login_window())
+                    .build(k)
+                    .key("accounts-ytm-webkit-signin")
+                    .press_scale(0.97),
+            );
+
+        col()
+            .key("accounts-youtube-backend-card")
+            .w_full()
+            .fill(k.c.bg_base)
+            .border(1.0, k.c.border_muted)
+            .radius(rad::LG)
+            .px(14.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(backend_header)
+            .child(backend_control)
+    };
+
     let quality_labels: [&str; 3] = AudioQuality::ALL.map(AudioQuality::label);
     let quality_control = SegmentedControl::new(&quality_labels, Some(s.audio_quality.index()))
         .fit()
@@ -659,8 +724,10 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         .pb(16.0)
         .gap(10.0)
         .child(ytm_card)
-        .child(spotify_card)
-        .child(quality_card);
+        .child(spotify_card);
+    #[cfg(target_os = "macos")]
+    let body = body.child(youtube_backend_card);
+    let body = body.child(quality_card);
 
     let footer_left = row()
         .key("accounts-footer-left")

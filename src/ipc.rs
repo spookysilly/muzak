@@ -33,6 +33,7 @@ use crate::session_signals::{
     SessionSignalsSnapshot, SessionSignalsSummary, TasteArtistScore, TasteCooldownTrack,
     TasteProfile, TasteTrackScore, TimeOfDayBucket,
 };
+use crate::settings::YouTubePlaybackBackend;
 use crate::spotify::{SpotifyClient, parse_spotify_collection_id};
 use crate::state::AppState;
 use crate::theme::{self, ThemeMode};
@@ -536,6 +537,7 @@ fn dispatch_method(
         "get_eq" => handle_get_eq(handle),
         "set_eq" => handle_set_eq(handle, params),
         "set_audio_quality" => handle_set_audio_quality(handle, params),
+        "set_youtube_backend" => handle_set_youtube_backend(handle, params),
         "list_outputs" => handle_list_outputs(handle, params),
         "set_outputs" => handle_set_outputs(handle, params),
         "set_output_volume" => handle_set_output_volume(handle, params),
@@ -544,45 +546,48 @@ fn dispatch_method(
     }
 }
 
-fn handle_get_status(handle: &AppHandle<AppState>) -> Result<Value, String> {
-    with_state(handle, false, |s, _| {
-        let snap = s.live_playback_snapshot();
-        let duration_secs = effective_snapshot_duration(s, &snap);
-        let connected_providers = provider_id_list(&s.connected_providers());
-        let outputs_snap = if s.is_demo_scene {
-            s.outputs.clone()
-        } else {
-            s.audio.outputs_snapshot()
-        };
-        let active_outputs: Vec<&str> = outputs_snap
-            .devices
-            .iter()
-            .filter(|d| d.is_active)
-            .map(|d| d.name.as_str())
-            .collect();
-        json!({
-            "is_authenticated": s.auth.is_some(),
-            "youtube_music_authenticated": s.auth.is_some(),
-            "active_provider": s.active_provider.id(),
-            "spotify_authenticated": s.spotify_authenticated,
-            "connected_providers": connected_providers,
-            "now_playing": s.current_track().map(track_json),
-            "playback": playback_json(&snap, duration_secs),
-            "queue_len": s.queue.len(),
-            "queue_index": s.queue_index,
-            "active_tab": nav_tab_str(s.active_tab),
-            "theme_id": s.theme_id,
-            "theme_name": theme::theme_name(&s.theme_id),
-            "theme_mode": theme_mode_str(s.theme_mode),
-            "audio_quality": s.audio_quality.id(),
-            "eq": {
-                "enabled": s.eq.enabled,
-                "preset": s.eq.preset.id(),
-            },
-            "active_outputs": active_outputs,
-            "sync_offset_ms": outputs_snap.sync_offset_ms,
-        })
+fn status_json(s: &AppState) -> Value {
+    let snap = s.live_playback_snapshot();
+    let duration_secs = effective_snapshot_duration(s, &snap);
+    let connected_providers = provider_id_list(&s.connected_providers());
+    let outputs_snap = if s.is_demo_scene {
+        s.outputs.clone()
+    } else {
+        s.audio.outputs_snapshot()
+    };
+    let active_outputs: Vec<&str> = outputs_snap
+        .devices
+        .iter()
+        .filter(|d| d.is_active)
+        .map(|d| d.name.as_str())
+        .collect();
+    json!({
+        "is_authenticated": s.auth.is_some(),
+        "youtube_music_authenticated": s.auth.is_some(),
+        "active_provider": s.active_provider.id(),
+        "spotify_authenticated": s.spotify_authenticated,
+        "connected_providers": connected_providers,
+        "now_playing": s.current_track().map(track_json),
+        "playback": playback_json(&snap, duration_secs),
+        "queue_len": s.queue.len(),
+        "queue_index": s.queue_index,
+        "active_tab": nav_tab_str(s.active_tab),
+        "theme_id": s.theme_id,
+        "theme_name": theme::theme_name(&s.theme_id),
+        "theme_mode": theme_mode_str(s.theme_mode),
+        "audio_quality": s.audio_quality.id(),
+        "youtube_backend": s.youtube_backend.id(),
+        "eq": {
+            "enabled": s.eq.enabled,
+            "preset": s.eq.preset.id(),
+        },
+        "active_outputs": active_outputs,
+        "sync_offset_ms": outputs_snap.sync_offset_ms,
     })
+}
+
+fn handle_get_status(handle: &AppHandle<AppState>) -> Result<Value, String> {
+    with_state(handle, false, |s, _| status_json(s))
 }
 
 fn handle_set_provider(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
@@ -2784,6 +2789,41 @@ fn handle_set_audio_quality(handle: &AppHandle<AppState>, params: &Value) -> Res
             "label": s.audio_quality.label(),
             "detail": s.audio_quality.detail_label(),
         })
+    })
+}
+
+fn parse_set_youtube_backend_params(params: &Value) -> Result<YouTubePlaybackBackend, String> {
+    let raw = required_str(params, "backend")?;
+    let backend = YouTubePlaybackBackend::parse(raw).ok_or_else(|| {
+        format!("Unknown YouTube backend '{raw}'. Expected one of: webkit, direct.")
+    })?;
+    #[cfg(not(target_os = "macos"))]
+    if backend == YouTubePlaybackBackend::WebKit {
+        return Err("WebKit playback backend is only supported on macOS.".to_string());
+    }
+    Ok(backend)
+}
+
+fn apply_set_youtube_backend(
+    s: &mut AppState,
+    backend: YouTubePlaybackBackend,
+    tx: &mut Tx,
+) -> Value {
+    s.set_youtube_backend(backend, tx);
+    json!({
+        "youtube_backend": s.youtube_backend.id(),
+        "label": s.youtube_backend.label(),
+        "detail": s.youtube_backend.detail_label(),
+    })
+}
+
+fn handle_set_youtube_backend(
+    handle: &AppHandle<AppState>,
+    params: &Value,
+) -> Result<Value, String> {
+    let backend = parse_set_youtube_backend_params(params)?;
+    with_state(handle, true, move |s, tx| {
+        apply_set_youtube_backend(s, backend, tx)
     })
 }
 
@@ -5723,5 +5763,57 @@ mod tests {
         })
         .expect_err("all-failed batch must return Err");
         assert!(err.contains("2 failed"));
+    }
+
+    #[test]
+    fn get_status_includes_youtube_backend_and_set_youtube_backend_switches() {
+        let mut state = AppState::new_with_theme_overrides(None, None);
+        state.is_demo_scene = true;
+        state.youtube_backend = YouTubePlaybackBackend::WebKit;
+
+        let initial_status = status_json(&state);
+        assert_eq!(initial_status["youtube_backend"], json!("webkit"));
+
+        let mut tx = Tx::default();
+        let direct = parse_set_youtube_backend_params(&json!({ "backend": "direct" }))
+            .expect("direct backend should parse");
+        let direct_resp = apply_set_youtube_backend(&mut state, direct, &mut tx);
+        assert_eq!(direct_resp["youtube_backend"], json!("direct"));
+        assert_eq!(direct_resp["label"], json!(YouTubePlaybackBackend::Direct.label()));
+        assert_eq!(
+            direct_resp["detail"],
+            json!(YouTubePlaybackBackend::Direct.detail_label())
+        );
+        assert_eq!(status_json(&state)["youtube_backend"], json!("direct"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let webkit = parse_set_youtube_backend_params(&json!({ "backend": "webkit" }))
+                .expect("webkit backend should parse");
+            let webkit_resp = apply_set_youtube_backend(&mut state, webkit, &mut tx);
+            assert_eq!(webkit_resp["youtube_backend"], json!("webkit"));
+            assert_eq!(webkit_resp["label"], json!(YouTubePlaybackBackend::WebKit.label()));
+            assert_eq!(
+                webkit_resp["detail"],
+                json!(YouTubePlaybackBackend::WebKit.detail_label())
+            );
+            assert_eq!(status_json(&state)["youtube_backend"], json!("webkit"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let webkit_err = parse_set_youtube_backend_params(&json!({ "backend": "webkit" }))
+                .expect_err("webkit backend should fail on non-macOS");
+            assert_eq!(
+                webkit_err,
+                "WebKit playback backend is only supported on macOS."
+            );
+        }
+
+        let err = parse_set_youtube_backend_params(&json!({ "backend": "invalid" }))
+            .expect_err("unknown backend should fail");
+        assert_eq!(
+            err,
+            "Unknown YouTube backend 'invalid'. Expected one of: webkit, direct."
+        );
     }
 }

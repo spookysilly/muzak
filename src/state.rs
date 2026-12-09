@@ -35,13 +35,14 @@ use crate::session_signals::{
     QueueSource, REPLAY_COOLDOWN, REPLAY_RESTART_THRESHOLD_SECS, REPLAY_SEEK_BACK_THRESHOLD_SECS,
     SessionSignalKind, SessionSignalsLog, classify_track_departure,
 };
-use crate::settings::{self, AppSettings};
+use crate::settings::{self, AppSettings, YouTubePlaybackBackend};
 use crate::spotify::{SpotifyAuthSummary, SpotifyClient};
 use crate::theme::{self, ThemeMode};
 use crate::ui;
 
 static CLI_THEME_OVERRIDES: OnceLock<(Option<String>, Option<ThemeMode>)> = OnceLock::new();
 static CLI_IN_MEMORY_SIGNALS: OnceLock<bool> = OnceLock::new();
+static CLI_ALLOW_WEBKIT: OnceLock<bool> = OnceLock::new();
 
 const COLLECTION_CACHE_CAPACITY: usize = 24;
 const NAV_HISTORY_CAPACITY: usize = 32;
@@ -86,6 +87,10 @@ pub fn set_cli_theme_overrides(theme_override: Option<String>, mode_override: Op
 
 pub fn set_cli_in_memory_signals(in_memory: bool) {
     let _ = CLI_IN_MEMORY_SIGNALS.set(in_memory);
+}
+
+pub fn set_cli_allow_webkit(allow: bool) {
+    let _ = CLI_ALLOW_WEBKIT.set(allow);
 }
 
 enum BgEvent {
@@ -273,6 +278,7 @@ pub struct AppState {
     pub scrub_preview_secs: Option<f64>,
     pub audio: AudioEngine,
     pub audio_quality: AudioQuality,
+    pub youtube_backend: YouTubePlaybackBackend,
     pub eq: EqSettings,
     pub eq_panel_open: bool,
     pub outputs: AudioOutputsSnapshot,
@@ -377,7 +383,11 @@ impl AppState {
         let saved = settings::load_settings();
         let eq = saved.eq.normalized();
         let audio_quality = saved.audio_quality;
+        let youtube_backend = saved.youtube_backend;
         let sync_offset_ms = clamp_sync_offset_ms(saved.sync_offset_ms);
+        let allow_webkit = !cfg!(test) && CLI_ALLOW_WEBKIT.get().copied().unwrap_or(false);
+        audio.set_allow_webkit(allow_webkit);
+        audio.set_youtube_backend(youtube_backend);
         audio.set_eq(eq.clone());
         audio.set_audio_quality(audio_quality);
         let outputs = audio.set_sync_offset_ms(sync_offset_ms);
@@ -388,6 +398,7 @@ impl AppState {
             active_provider: saved.active_provider,
             audio_quality,
             sync_offset_ms,
+            youtube_backend,
         };
         let mut theme_id = saved_settings.theme_id.clone();
         let mut theme_mode = saved_settings.mode;
@@ -462,6 +473,7 @@ impl AppState {
             scrub_preview_secs: None,
             audio,
             audio_quality,
+            youtube_backend,
             eq,
             eq_panel_open: false,
             outputs,
@@ -864,6 +876,7 @@ impl AppState {
         let eq = self.eq.normalized();
         self.saved_settings.eq = eq.clone();
         self.saved_settings.audio_quality = self.audio_quality;
+        self.saved_settings.youtube_backend = self.youtube_backend;
         let sync_offset_ms = clamp_sync_offset_ms(self.outputs.sync_offset_ms);
         self.saved_settings.sync_offset_ms = sync_offset_ms;
         let settings = AppSettings {
@@ -873,6 +886,7 @@ impl AppState {
             active_provider: self.saved_settings.active_provider,
             audio_quality: self.saved_settings.audio_quality,
             sync_offset_ms,
+            youtube_backend: self.saved_settings.youtube_backend,
         };
         let _ = settings::save_settings(&settings);
     }
@@ -908,6 +922,41 @@ impl AppState {
             self.saved_settings.audio_quality = quality;
             self.persist_settings();
         }
+    }
+
+    pub fn set_youtube_backend(&mut self, backend: YouTubePlaybackBackend, tx: &mut Tx) {
+        tx.instant();
+        if self.youtube_backend == backend {
+            return;
+        }
+        self.youtube_backend = backend;
+        self.audio.set_youtube_backend(backend);
+        if !self.is_demo_scene {
+            self.saved_settings.youtube_backend = backend;
+            self.persist_settings();
+            let live = self.audio.snapshot();
+            if live.provider == MusicProvider::YouTubeMusic
+                && matches!(
+                    live.status,
+                    PlaybackStatus::Playing
+                        | PlaybackStatus::Buffering
+                        | PlaybackStatus::Paused
+                        | PlaybackStatus::Ended
+                )
+            {
+                self.audio.stop();
+                self.playback = self.audio.snapshot();
+                self.sync_now_playing();
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn open_webkit_login_window(&mut self) {
+        if self.is_demo_scene {
+            return;
+        }
+        self.audio.open_webkit_login_window();
     }
 
     pub fn toggle_eq_panel(&mut self, tx: &mut Tx) {
@@ -6988,6 +7037,7 @@ impl AppState {
         self.accounts_modal_open = true;
         self.ytm_cookie_editor_open = false;
         self.audio_quality = AudioQuality::Best;
+        self.youtube_backend = YouTubePlaybackBackend::default();
         self.auth = Some(AuthCredentials {
             cookie: "demo".to_string(),
             account_label: Some("YouTube Music".to_string()),
@@ -10063,6 +10113,7 @@ mod tests {
         state.is_demo_scene = true;
         state.active_provider = MusicProvider::YouTubeMusic;
         state.audio_quality = AudioQuality::Best;
+        state.youtube_backend = YouTubePlaybackBackend::default();
         state.auth = None;
         state.spotify_authenticated = false;
         state.spotify_account_label = None;

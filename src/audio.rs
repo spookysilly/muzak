@@ -8,6 +8,7 @@ mod router;
 pub mod spatial_macos;
 mod spotify_sink;
 mod stream_source;
+pub mod webkit_player;
 mod ytdlp_worker;
 
 pub use muzak_core::eq;
@@ -45,6 +46,7 @@ use crate::models::{
     AudioOutputsSnapshot, AudioQuality, AuthCredentials, MusicProvider, PlaybackSnapshot,
     PlaybackStatus, format_codec_label,
 };
+use crate::settings::YouTubePlaybackBackend;
 
 use airplay_worker::AirPlayWorker;
 use multi_coreaudio::MultiCoreAudioOutput;
@@ -60,6 +62,9 @@ use ios_player::{
     STREAM_START_MIN_BYTES, ios_http_client, resolve_ios_fast_stream,
 };
 use stream_source::StreamBuffer;
+use webkit_player::{
+    WebKitEventType, WebKitPlaybackStatus, WebKitPlayerEvent, WebKitYtmPlayer,
+};
 use ytdlp_worker::{ResolvePriority, YtdlpAuthConfig, YtdlpWorker, resolve_stream_via_cli};
 
 const DEFAULT_VOLUME: f32 = 0.85;
@@ -597,7 +602,42 @@ impl AudioEngine {
                 output_discovery: Mutex::new(None),
                 airplay_worker: Arc::new(AirPlayWorker::new()),
                 sync_delay: Mutex::new(SyncDelayState::new()),
+                youtube_backend: Mutex::new(YouTubePlaybackBackend::default()),
+                allow_webkit: AtomicBool::new(false),
+                youtube_cookie: Mutex::new(None),
+                last_seeded_webkit_cookie: Mutex::new(None),
+                webkit_player: Mutex::new(None),
             }),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_allow_webkit(&self, allow: bool) {
+        self.shared.allow_webkit.store(allow, Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_youtube_backend(&self, backend: YouTubePlaybackBackend) {
+        let mut guard = lock_unpoison(&self.shared.youtube_backend);
+        *guard = backend;
+    }
+
+    #[allow(dead_code)]
+    pub fn youtube_backend(&self) -> YouTubePlaybackBackend {
+        *lock_unpoison(&self.shared.youtube_backend)
+    }
+
+    #[allow(dead_code)]
+    pub fn open_webkit_login_window(&self) {
+        if !cfg!(target_os = "macos")
+            || !self.shared.allow_webkit.load(Ordering::Acquire)
+            || self.shared.is_shutdown.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if let Ok(player) = self.shared.ensure_webkit_player() {
+            self.shared.seed_webkit_cookies_if_needed(&player);
+            player.open_login_window();
         }
     }
 
@@ -614,6 +654,16 @@ impl AudioEngine {
 
     #[allow(dead_code)]
     pub fn set_youtube_auth(&self, creds: Option<&AuthCredentials>) {
+        let cookie = creds.map(|c| c.cookie.clone());
+        {
+            let mut guard = lock_unpoison(&self.shared.youtube_cookie);
+            *guard = cookie.clone();
+        }
+        if cookie.is_none() {
+            *lock_unpoison(&self.shared.last_seeded_webkit_cookie) = None;
+        } else if let Some(player) = self.shared.webkit_player_handle() {
+            self.shared.seed_webkit_cookies_if_needed(&player);
+        }
         let auth = creds.and_then(ytdlp_auth_from_credentials);
         self.shared.ytdlp_worker.set_auth(auth);
     }
@@ -884,7 +934,7 @@ impl AudioEngine {
 
     #[allow(dead_code)]
     pub fn prewarm(&self) {
-        if self.shared.is_shutdown.load(Ordering::Acquire) {
+        if self.shared.is_shutdown.load(Ordering::Acquire) || self.shared.is_webkit_preferred() {
             return;
         }
         self.shared.ytdlp_worker.prewarm();
@@ -892,7 +942,7 @@ impl AudioEngine {
 
     #[allow(dead_code)]
     pub fn prewarm_head(&self, video_id: String, high_priority: bool) {
-        if self.shared.is_shutdown.load(Ordering::Acquire) {
+        if self.shared.is_shutdown.load(Ordering::Acquire) || self.shared.is_webkit_preferred() {
             return;
         }
         let trimmed = video_id.trim();
@@ -920,6 +970,8 @@ impl AudioEngine {
             let old_warm = state.warm_output.take();
             state.track_id = None;
             state.provider = MusicProvider::default();
+            state.is_webkit_active = false;
+            state.webkit_seek_settle_until = None;
             state.status = PlaybackStatus::Stopped;
             state.desired_playing = false;
             state.base_secs = 0.0;
@@ -937,6 +989,10 @@ impl AudioEngine {
             (old_output, old_warm)
         };
 
+        let old_webkit = lock_unpoison(&self.shared.webkit_player).take();
+        if let Some(player) = old_webkit {
+            player.shutdown();
+        }
         let old_monitor = lock_unpoison(&self.shared.route_monitor).take();
         drop(old_monitor);
         let old_discovery = lock_unpoison(&self.shared.output_discovery).take();
@@ -984,7 +1040,10 @@ impl AudioEngine {
             return;
         }
 
-        let (generation, old_output, waker) = {
+        let use_webkit =
+            provider == MusicProvider::YouTubeMusic && self.shared.should_use_webkit_for_youtube();
+
+        let (generation, old_output, old_warm, volume, is_muted, waker) = {
             let mut state = lock_unpoison(&self.shared.state);
             if state.is_shutdown {
                 return;
@@ -997,8 +1056,15 @@ impl AudioEngine {
             }
             let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
             let old_output = state.detach_output();
+            let old_warm = if use_webkit {
+                state.warm_output.take()
+            } else {
+                None
+            };
             state.track_id = Some(trimmed.clone());
             state.provider = provider;
+            state.is_webkit_active = use_webkit;
+            state.webkit_seek_settle_until = None;
             state.status = PlaybackStatus::Buffering;
             state.desired_playing = true;
             state.base_secs = 0.0;
@@ -1009,13 +1075,24 @@ impl AudioEngine {
             state.duration_secs = known_duration
                 .filter(|d| d.is_finite() && *d > 0.0)
                 .unwrap_or(0.0);
-            state.codec = None;
+            state.codec = if use_webkit {
+                Some("WebKit".to_string())
+            } else {
+                None
+            };
             state.bitrate_kbps = None;
             state.error = None;
             state.pending_seek = None;
             state.ended_track_id = None;
             state.pending_route_pause_notice = None;
-            (generation, old_output, state.waker.clone())
+            (
+                generation,
+                old_output,
+                old_warm,
+                state.volume,
+                state.is_muted,
+                state.waker.clone(),
+            )
         };
 
         self.shared.routing_arbiter.cancel_pending_leave();
@@ -1024,9 +1101,44 @@ impl AudioEngine {
         self.shared.control_cv.notify_all();
 
         release_audio_output(old_output);
+        release_warm_output(old_warm);
 
         if let Some(w) = waker {
             w();
+        }
+
+        if use_webkit {
+            match self.shared.ensure_webkit_player() {
+                Ok(player) => {
+                    self.shared.seed_webkit_cookies_if_needed(&player);
+                    let eq = self.shared.eq.get().normalized();
+                    if self.shared.is_current(generation) {
+                        player.load_and_play(generation, &trimmed, volume, is_muted, &eq);
+                    }
+                }
+                Err(err) => {
+                    let waker = {
+                        let mut state = lock_unpoison(&self.shared.state);
+                        if self.shared.is_current(generation) {
+                            state.is_webkit_active = false;
+                            state.status = PlaybackStatus::Error;
+                            state.desired_playing = false;
+                            state.error = Some(err);
+                            state.waker.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(w) = waker {
+                        w();
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(player) = self.shared.webkit_player_handle() {
+            player.stop();
         }
 
         let shared = Arc::clone(&self.shared);
@@ -1067,7 +1179,7 @@ impl AudioEngine {
     }
 
     pub fn prefetch(&self, video_id: String) {
-        if self.shared.is_shutdown.load(Ordering::Acquire) {
+        if self.shared.is_shutdown.load(Ordering::Acquire) || self.shared.is_webkit_preferred() {
             return;
         }
         let trimmed = video_id.trim().to_string();
@@ -1136,7 +1248,7 @@ impl AudioEngine {
     }
 
     pub fn play(&self) {
-        let waker = {
+        let (webkit_action, waker) = {
             let mut state = lock_unpoison(&self.shared.state);
             if state.track_id.is_none()
                 || matches!(state.status, PlaybackStatus::Stopped | PlaybackStatus::Error)
@@ -1145,8 +1257,34 @@ impl AudioEngine {
             }
 
             state.pending_route_pause_notice = None;
+            let is_webkit = state.is_webkit_active;
+            let was_ended = state.status == PlaybackStatus::Ended;
+            let mut webkit_action = WebKitPlayAction::None;
 
-            if state.status == PlaybackStatus::Ended {
+            if is_webkit {
+                state.desired_playing = true;
+                if was_ended {
+                    let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    state.pending_seek = None;
+                    state.base_secs = 0.0;
+                    state.fallback_position_secs = 0.0;
+                    state.heard_offset_frames = 0;
+                    state.ended_track_id = None;
+                    state.webkit_seek_settle_until = None;
+                    state.status = PlaybackStatus::Buffering;
+                    if let Some(track_id) = state.track_id.clone() {
+                        webkit_action = WebKitPlayAction::Reload {
+                            generation,
+                            track_id,
+                            volume: state.volume,
+                            is_muted: state.is_muted,
+                        };
+                    }
+                } else {
+                    state.status = PlaybackStatus::Playing;
+                    webkit_action = WebKitPlayAction::Resume;
+                }
+            } else if was_ended {
                 state.desired_playing = true;
                 state.seek_seq = state.seek_seq.wrapping_add(1);
                 let seq = state.seek_seq;
@@ -1167,8 +1305,30 @@ impl AudioEngine {
                     state.status = PlaybackStatus::Buffering;
                 }
             }
-            state.waker.clone()
+            (webkit_action, state.waker.clone())
         };
+
+        match webkit_action {
+            WebKitPlayAction::None => {}
+            WebKitPlayAction::Resume => {
+                if let Some(player) = self.shared.webkit_player_handle() {
+                    player.play();
+                }
+            }
+            WebKitPlayAction::Reload {
+                generation,
+                track_id,
+                volume,
+                is_muted,
+            } => {
+                if let Some(player) = self.shared.webkit_player_handle()
+                    && self.shared.is_current(generation)
+                {
+                    let eq = self.shared.eq.get().normalized();
+                    player.load_and_play(generation, &track_id, volume, is_muted, &eq);
+                }
+            }
+        }
 
         self.shared.routing_arbiter.cancel_pending_leave();
         self.shared.clear_speaker_fallback();
@@ -1196,6 +1356,8 @@ impl AudioEngine {
             let old_warm = state.warm_output.take();
             state.track_id = None;
             state.provider = MusicProvider::default();
+            state.is_webkit_active = false;
+            state.webkit_seek_settle_until = None;
             state.status = PlaybackStatus::Stopped;
             state.desired_playing = false;
             state.base_secs = 0.0;
@@ -1213,6 +1375,9 @@ impl AudioEngine {
             (old_output, old_warm, state.waker.clone())
         };
 
+        if let Some(player) = self.shared.webkit_player_handle() {
+            player.stop();
+        }
         self.shared.pause_airplay_and_delay();
         self.shared.control_cv.notify_all();
 
@@ -1230,7 +1395,7 @@ impl AudioEngine {
             return;
         }
 
-        let waker = {
+        let (is_webkit, target, waker) = {
             let mut state = lock_unpoison(&self.shared.state);
             if state.track_id.is_none()
                 || matches!(state.status, PlaybackStatus::Stopped | PlaybackStatus::Error)
@@ -1244,10 +1409,20 @@ impl AudioEngine {
                 seconds.max(0.0)
             };
 
-            state.seek_seq = state.seek_seq.wrapping_add(1);
-            let seq = state.seek_seq;
-            state.pending_seek = Some((target, seq));
-            state.fallback_position_secs = target;
+            let is_webkit = state.is_webkit_active;
+
+            if is_webkit {
+                state.pending_seek = None;
+                state.base_secs = target;
+                state.fallback_position_secs = target;
+                state.webkit_seek_settle_until =
+                    Some((target, Instant::now() + Duration::from_millis(450)));
+            } else {
+                state.seek_seq = state.seek_seq.wrapping_add(1);
+                let seq = state.seek_seq;
+                state.pending_seek = Some((target, seq));
+                state.fallback_position_secs = target;
+            }
             if state.status == PlaybackStatus::Ended {
                 state.ended_track_id = None;
                 state.status = if state.desired_playing {
@@ -1256,8 +1431,14 @@ impl AudioEngine {
                     PlaybackStatus::Paused
                 };
             }
-            state.waker.clone()
+            (is_webkit, target, state.waker.clone())
         };
+
+        if is_webkit
+            && let Some(player) = self.shared.webkit_player_handle()
+        {
+            player.seek(target);
+        }
 
         self.shared.flush_airplay_and_delay();
         self.shared.control_cv.notify_all();
@@ -1279,6 +1460,9 @@ impl AudioEngine {
             }
             (state.is_muted, state.waker.clone())
         };
+        if let Some(player) = self.shared.webkit_player_handle() {
+            player.set_volume(clamped);
+        }
         self.shared
             .airplay_worker
             .set_master_volume_and_mute(clamped, is_muted);
@@ -1296,6 +1480,9 @@ impl AudioEngine {
             }
             (state.volume, state.waker.clone())
         };
+        if let Some(player) = self.shared.webkit_player_handle() {
+            player.set_muted(muted);
+        }
         self.shared
             .airplay_worker
             .set_master_volume_and_mute(volume, muted);
@@ -1327,7 +1514,11 @@ impl AudioEngine {
 
     #[allow(dead_code)]
     pub fn set_eq(&self, settings: eq::EqSettings) {
+        let normalized = settings.normalized();
         self.shared.eq.set(settings);
+        if let Some(player) = self.shared.webkit_player_handle() {
+            player.set_eq(&normalized);
+        }
     }
 
     #[allow(dead_code)]
@@ -1340,6 +1531,17 @@ enum ToggleAction {
     Play,
     Pause,
     None,
+}
+
+enum WebKitPlayAction {
+    None,
+    Resume,
+    Reload {
+        generation: u64,
+        track_id: String,
+        volume: f32,
+        is_muted: bool,
+    },
 }
 
 struct WarmAudioOutput {
@@ -1366,11 +1568,237 @@ struct EngineShared {
     output_discovery: Mutex<Option<Arc<OutputDiscoveryService>>>,
     airplay_worker: Arc<AirPlayWorker>,
     sync_delay: Mutex<SyncDelayState>,
+    youtube_backend: Mutex<YouTubePlaybackBackend>,
+    allow_webkit: AtomicBool,
+    youtube_cookie: Mutex<Option<String>>,
+    last_seeded_webkit_cookie: Mutex<Option<String>>,
+    webkit_player: Mutex<Option<Arc<WebKitYtmPlayer>>>,
 }
 
 impl EngineShared {
     pub(super) fn audio_quality(&self) -> AudioQuality {
         *lock_unpoison(&self.audio_quality)
+    }
+
+    fn has_active_airplay_targets(&self) -> bool {
+        !self.current_routing_plan().airplay_targets.is_empty()
+            || self.airplay_worker.has_active_targets()
+    }
+
+    fn webkit_player_handle(&self) -> Option<Arc<WebKitYtmPlayer>> {
+        lock_unpoison(&self.webkit_player).clone()
+    }
+
+    fn is_webkit_preferred(&self) -> bool {
+        cfg!(target_os = "macos")
+            && *lock_unpoison(&self.youtube_backend) == YouTubePlaybackBackend::WebKit
+            && !self.has_active_airplay_targets()
+            && matches!(
+                self.current_routing_plan().local_mode,
+                LocalOutputMode::FollowSystemDefault { .. }
+            )
+    }
+
+    fn should_use_webkit_for_youtube(&self) -> bool {
+        self.is_webkit_preferred()
+            && self.allow_webkit.load(Ordering::Acquire)
+            && !self.is_shutdown.load(Ordering::Acquire)
+    }
+
+    fn ensure_webkit_player(self: &Arc<Self>) -> Result<Arc<WebKitYtmPlayer>, String> {
+        if self.is_shutdown.load(Ordering::Acquire) {
+            return Err("Audio engine is shut down".to_string());
+        }
+        if let Some(existing) = self.webkit_player_handle() {
+            return Ok(existing);
+        }
+        let weak_shared = Arc::downgrade(self);
+        let new_player = WebKitYtmPlayer::new(move |ev| {
+            if let Some(shared) = weak_shared.upgrade() {
+                shared.handle_webkit_event(ev);
+            }
+        })?;
+        let mut slot = lock_unpoison(&self.webkit_player);
+        if self.is_shutdown.load(Ordering::Acquire) {
+            drop(slot);
+            new_player.shutdown();
+            return Err("Audio engine is shut down".to_string());
+        }
+        if let Some(existing) = slot.as_ref() {
+            let winner = Arc::clone(existing);
+            drop(slot);
+            new_player.shutdown();
+            return Ok(winner);
+        }
+        let player = Arc::new(new_player);
+        *slot = Some(Arc::clone(&player));
+        Ok(player)
+    }
+
+    fn seed_webkit_cookies_if_needed(&self, player: &WebKitYtmPlayer) {
+        let cookie = lock_unpoison(&self.youtube_cookie).clone();
+        let Some(cookie) = cookie else {
+            return;
+        };
+        let needs_seed = {
+            let last = lock_unpoison(&self.last_seeded_webkit_cookie);
+            last.as_deref() != Some(cookie.as_str())
+        };
+        if !needs_seed {
+            return;
+        }
+        player.seed_cookies(&cookie);
+        let mut last = lock_unpoison(&self.last_seeded_webkit_cookie);
+        *last = Some(cookie);
+    }
+
+    fn handle_webkit_event(&self, event: WebKitPlayerEvent) {
+        if self.is_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        if matches!(event.event_type, WebKitEventType::Ended)
+            || matches!(event.status, WebKitPlaybackStatus::Ended)
+        {
+            let (needs_fallback_leave, waker) = {
+                let mut state = lock_unpoison(&self.state);
+                if !self.is_current(event.generation) || !state.is_webkit_active {
+                    return;
+                }
+                if matches!(
+                    state.status,
+                    PlaybackStatus::Stopped | PlaybackStatus::Ended | PlaybackStatus::Error
+                ) {
+                    return;
+                }
+                if event.duration_secs.is_finite() && event.duration_secs > 0.0 {
+                    state.duration_secs = event.duration_secs;
+                }
+                let ended_track_id = state
+                    .track_id
+                    .clone()
+                    .unwrap_or_else(|| event.video_id.clone());
+                state.status = PlaybackStatus::Ended;
+                state.desired_playing = false;
+                state.pending_seek = None;
+                state.webkit_seek_settle_until = None;
+                state.fallback_position_secs = if state.duration_secs > 0.0 {
+                    state.duration_secs
+                } else if event.position_secs.is_finite() && event.position_secs >= 0.0 {
+                    event.position_secs
+                } else {
+                    state.fallback_position_secs
+                };
+                state.base_secs = state.fallback_position_secs;
+                state.ended_track_id = Some(ended_track_id);
+                let needs_fallback_leave = self
+                    .routing_arbiter
+                    .arm_delayed_leave_without_blocking(false);
+                (needs_fallback_leave, state.waker.clone())
+            };
+            if needs_fallback_leave && self.is_current(event.generation) {
+                self.routing_arbiter.leave_now();
+            }
+            if let Some(w) = waker {
+                w();
+            }
+            return;
+        }
+
+        if matches!(event.event_type, WebKitEventType::Error)
+            || matches!(event.status, WebKitPlaybackStatus::Error)
+        {
+            let waker = {
+                let mut state = lock_unpoison(&self.state);
+                if !self.is_current(event.generation) || !state.is_webkit_active {
+                    return;
+                }
+                state.status = PlaybackStatus::Error;
+                state.desired_playing = false;
+                state.pending_seek = None;
+                state.webkit_seek_settle_until = None;
+                state.error = event
+                    .error
+                    .filter(|msg| !msg.trim().is_empty())
+                    .or_else(|| Some("WebKit playback error".to_string()));
+                state.waker.clone()
+            };
+            if self.is_current(event.generation) {
+                self.routing_arbiter.leave_now();
+            }
+            if let Some(w) = waker {
+                w();
+            }
+            return;
+        }
+
+        let waker = {
+            let mut state = lock_unpoison(&self.state);
+            if !self.is_current(event.generation) || !state.is_webkit_active {
+                return;
+            }
+            if matches!(
+                state.status,
+                PlaybackStatus::Stopped | PlaybackStatus::Ended | PlaybackStatus::Error
+            ) {
+                return;
+            }
+            if event.duration_secs.is_finite() && event.duration_secs > 0.0 {
+                state.duration_secs = event.duration_secs;
+            }
+            if event.position_secs.is_finite() && event.position_secs >= 0.0 {
+                let pos = if state.duration_secs > 0.0 {
+                    event.position_secs.min(state.duration_secs)
+                } else {
+                    event.position_secs
+                };
+                let skip_stale_seek_pos = if let Some((seek_target, deadline)) =
+                    state.webkit_seek_settle_until
+                {
+                    if Instant::now() < deadline && (pos - seek_target).abs() > 2.0 {
+                        true
+                    } else {
+                        state.webkit_seek_settle_until = None;
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !skip_stale_seek_pos {
+                    state.fallback_position_secs = pos;
+                    state.base_secs = pos;
+                }
+            }
+            if let Some(codec) = event.codec {
+                let trimmed = codec.trim();
+                if !trimmed.is_empty() {
+                    state.codec = Some(trimmed.to_string());
+                }
+            }
+            if let Some(kbps) = event.bitrate_kbps {
+                state.bitrate_kbps = Some(kbps);
+            }
+            if !state.desired_playing {
+                state.status = PlaybackStatus::Paused;
+            } else {
+                match event.status {
+                    WebKitPlaybackStatus::Playing => {
+                        state.status = PlaybackStatus::Playing;
+                        state.error = None;
+                    }
+                    WebKitPlaybackStatus::Buffering => {
+                        state.status = PlaybackStatus::Buffering;
+                    }
+                    WebKitPlaybackStatus::Paused
+                    | WebKitPlaybackStatus::Ended
+                    | WebKitPlaybackStatus::Error => {}
+                }
+            }
+            state.waker.clone()
+        };
+        if let Some(w) = waker {
+            w();
+        }
     }
 
     fn flush_airplay_and_delay(&self) {
@@ -1420,7 +1848,7 @@ impl EngineShared {
         release_warm_output(old_warm);
     }
 
-    fn apply_routing_plan(&self, prev: &RoutingPlan, next: &RoutingPlan) {
+    fn apply_routing_plan(self: &Arc<Self>, prev: &RoutingPlan, next: &RoutingPlan) {
         if prev.airplay_targets != next.airplay_targets {
             let (vol, muted) = {
                 let state = lock_unpoison(&self.state);
@@ -1450,6 +1878,82 @@ impl EngineShared {
             let mut state = lock_unpoison(&self.state);
             if let Some(out) = state.output.as_mut() {
                 out.update_follow_default_device(default_uid, default_volume);
+            }
+        }
+
+        let needs_direct_handoff = !next.airplay_targets.is_empty()
+            || !matches!(next.local_mode, LocalOutputMode::FollowSystemDefault { .. });
+        if needs_direct_handoff && !self.is_shutdown.load(Ordering::Acquire) {
+            let handoff = {
+                let mut state = lock_unpoison(&self.state);
+                if !state.is_shutdown
+                    && state.is_webkit_active
+                    && state.provider == MusicProvider::YouTubeMusic
+                    && matches!(
+                        state.status,
+                        PlaybackStatus::Playing | PlaybackStatus::Buffering | PlaybackStatus::Paused
+                    )
+                    && let Some(track_id) = state.track_id.clone()
+                {
+                    let current_pos = state.compute_position_secs();
+                    let desired_playing = state.desired_playing;
+                    let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    state.is_webkit_active = false;
+                    state.webkit_seek_settle_until = None;
+                    state.base_secs = current_pos;
+                    state.fallback_position_secs = current_pos;
+                    state.heard_offset_frames = 0;
+                    state.sample_rate = 0;
+                    state.output_channels = 0;
+                    state.codec = None;
+                    state.bitrate_kbps = None;
+                    state.error = None;
+                    state.ended_track_id = None;
+                    state.status = if desired_playing {
+                        PlaybackStatus::Buffering
+                    } else {
+                        PlaybackStatus::Paused
+                    };
+                    if current_pos > 0.5 {
+                        state.seek_seq = state.seek_seq.wrapping_add(1);
+                        let seq = state.seek_seq;
+                        state.pending_seek = Some((current_pos, seq));
+                    } else {
+                        state.pending_seek = None;
+                    }
+                    Some((generation, track_id))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((generation, track_id)) = handoff {
+                if let Some(player) = self.webkit_player_handle() {
+                    player.stop();
+                }
+                self.control_cv.notify_all();
+                let shared = Arc::clone(self);
+                let spawn_res = thread::Builder::new()
+                    .name(format!("audio-play-{generation}"))
+                    .spawn(move || {
+                        playback_worker(shared, generation, track_id, MusicProvider::YouTubeMusic)
+                    });
+                if let Err(err) = spawn_res {
+                    let waker = {
+                        let mut state = lock_unpoison(&self.state);
+                        if self.is_current(generation) {
+                            state.status = PlaybackStatus::Error;
+                            state.desired_playing = false;
+                            state.error = Some(format!("failed to spawn playback thread: {err}"));
+                            state.waker.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(w) = waker {
+                        w();
+                    }
+                }
             }
         }
     }
@@ -1496,7 +2000,7 @@ impl EngineShared {
     }
 
     fn pause_with_notice_inner(&self, notice: Option<String>, leave_immediately: bool) {
-        let (old_output, old_warm, waker) = {
+        let (is_webkit, old_output, old_warm, waker) = {
             let mut state = lock_unpoison(&self.state);
             if matches!(
                 state.status,
@@ -1521,11 +2025,17 @@ impl EngineShared {
             {
                 state.pending_route_pause_notice = Some(msg);
             }
+            let is_webkit = state.is_webkit_active;
             let old_output = state.detach_output();
             let old_warm = state.warm_output.take();
-            (old_output, old_warm, state.waker.clone())
+            (is_webkit, old_output, old_warm, state.waker.clone())
         };
 
+        if is_webkit
+            && let Some(player) = self.webkit_player_handle()
+        {
+            player.pause();
+        }
         self.pause_airplay_and_delay();
         self.control_cv.notify_all();
         release_audio_output(old_output);
@@ -1617,6 +2127,8 @@ struct EngineState {
     waker: Option<Waker>,
     track_id: Option<String>,
     provider: MusicProvider,
+    is_webkit_active: bool,
+    webkit_seek_settle_until: Option<(f64, Instant)>,
     status: PlaybackStatus,
     desired_playing: bool,
     base_secs: f64,
@@ -1648,6 +2160,8 @@ impl EngineState {
             waker: None,
             track_id: None,
             provider: MusicProvider::default(),
+            is_webkit_active: false,
+            webkit_seek_settle_until: None,
             status: PlaybackStatus::Stopped,
             desired_playing: false,
             base_secs: 0.0,
@@ -6186,5 +6700,381 @@ fn codec_type_label(codec: CodecType) -> &'static str {
         CODEC_TYPE_VORBIS => "vorbis",
         CODEC_TYPE_ALAC => "alac",
         _ => "pcm",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_active_webkit_track(engine: &AudioEngine, video_id: &str) -> u64 {
+        let generation = engine.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut state = lock_unpoison(&engine.shared.state);
+        state.track_id = Some(video_id.to_string());
+        state.provider = MusicProvider::YouTubeMusic;
+        state.is_webkit_active = true;
+        state.webkit_seek_settle_until = None;
+        state.status = PlaybackStatus::Buffering;
+        state.desired_playing = true;
+        state.base_secs = 0.0;
+        state.fallback_position_secs = 0.0;
+        state.duration_secs = 0.0;
+        state.codec = Some("WebKit".to_string());
+        state.bitrate_kbps = None;
+        state.error = None;
+        state.pending_seek = None;
+        state.ended_track_id = None;
+        generation
+    }
+
+    #[test]
+    fn webkit_event_ignores_stale_generation() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "abc123");
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation: generation + 1,
+            video_id: "abc123".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 42.0,
+            duration_secs: 200.0,
+            codec: Some("Opus".to_string()),
+            bitrate_kbps: Some(160),
+            error: None,
+        });
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::Ended,
+            generation: generation.saturating_sub(1),
+            video_id: "abc123".to_string(),
+            status: WebKitPlaybackStatus::Ended,
+            position_secs: 200.0,
+            duration_secs: 200.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::Error,
+            generation: generation + 2,
+            video_id: "abc123".to_string(),
+            status: WebKitPlaybackStatus::Error,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: Some("stale error".to_string()),
+        });
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Buffering);
+        assert_eq!(snap.position_secs, 0.0);
+        assert_eq!(snap.duration_secs, 0.0);
+        assert_eq!(snap.codec.as_deref(), Some("WebKit"));
+        assert_eq!(snap.bitrate_kbps, None);
+        assert_eq!(snap.error, None);
+        assert_eq!(engine.take_track_ended(), None);
+    }
+
+    #[test]
+    fn webkit_state_event_updates_playback_fields() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "vid_state");
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_state".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 37.5,
+            duration_secs: 240.0,
+            codec: Some("Opus".to_string()),
+            bitrate_kbps: Some(160),
+            error: None,
+        });
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Playing);
+        assert!((snap.position_secs - 37.5).abs() < 1e-6);
+        assert!((snap.duration_secs - 240.0).abs() < 1e-6);
+        assert_eq!(snap.codec.as_deref(), Some("Opus"));
+        assert_eq!(snap.bitrate_kbps, Some(160));
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_state".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 300.0,
+            duration_secs: 240.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+
+        let clamped = engine.snapshot();
+        assert!((clamped.position_secs - 240.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn webkit_paused_state_not_overridden_by_late_playing_event() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "vid_pause");
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_pause".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 15.0,
+            duration_secs: 180.0,
+            codec: Some("AAC".to_string()),
+            bitrate_kbps: Some(128),
+            error: None,
+        });
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Playing);
+
+        engine.pause();
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Paused);
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_pause".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 15.25,
+            duration_secs: 180.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Paused);
+        assert!(!lock_unpoison(&engine.shared.state).desired_playing);
+    }
+
+    #[test]
+    fn webkit_ended_event_transitions_and_deduplicates() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "vid_end");
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::Ended,
+            generation,
+            video_id: "vid_end".to_string(),
+            status: WebKitPlaybackStatus::Ended,
+            position_secs: 180.0,
+            duration_secs: 180.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Ended);
+        assert!((snap.position_secs - 180.0).abs() < 1e-6);
+        assert_eq!(engine.take_track_ended().as_deref(), Some("vid_end"));
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::Ended,
+            generation,
+            video_id: "vid_end".to_string(),
+            status: WebKitPlaybackStatus::Ended,
+            position_secs: 180.0,
+            duration_secs: 180.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Ended);
+        assert_eq!(engine.take_track_ended(), None);
+    }
+
+    #[test]
+    fn webkit_error_event_sets_error_status_and_message() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "vid_err");
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::Error,
+            generation,
+            video_id: "vid_err".to_string(),
+            status: WebKitPlaybackStatus::Error,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: Some("WebKit media failed".to_string()),
+        });
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Error);
+        assert_eq!(snap.error.as_deref(), Some("WebKit media failed"));
+    }
+
+    #[test]
+    fn webkit_backend_preference_respects_setting_and_platform() {
+        let engine = AudioEngine::new();
+
+        engine.set_youtube_backend(YouTubePlaybackBackend::Direct);
+        assert!(!engine.shared.is_webkit_preferred());
+        assert!(!engine.shared.should_use_webkit_for_youtube());
+
+        engine.set_youtube_backend(YouTubePlaybackBackend::WebKit);
+        assert_eq!(engine.shared.is_webkit_preferred(), cfg!(target_os = "macos"));
+        assert!(!engine.shared.should_use_webkit_for_youtube());
+
+        engine.set_allow_webkit(true);
+        assert_eq!(
+            engine.shared.should_use_webkit_for_youtube(),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn webkit_late_paused_tick_does_not_clobber_desired_playing() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "vid_resume");
+
+        // Late Paused tick while Buffering with desired_playing == true is a no-op.
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_resume".to_string(),
+            status: WebKitPlaybackStatus::Paused,
+            position_secs: 0.0,
+            duration_secs: 180.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Buffering);
+        assert!(lock_unpoison(&engine.shared.state).desired_playing);
+
+        // Transition to Playing, pause, resume, then receive an in-flight Paused telemetry tick.
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_resume".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 25.0,
+            duration_secs: 180.0,
+            codec: Some("Opus".to_string()),
+            bitrate_kbps: Some(160),
+            error: None,
+        });
+        engine.pause();
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Paused);
+
+        engine.play();
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Playing);
+        assert!(lock_unpoison(&engine.shared.state).desired_playing);
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_resume".to_string(),
+            status: WebKitPlaybackStatus::Paused,
+            position_secs: 25.0,
+            duration_secs: 180.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Playing);
+        assert!(lock_unpoison(&engine.shared.state).desired_playing);
+    }
+
+    #[test]
+    fn webkit_ended_event_ignored_after_error_on_same_generation() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "vid_err_end");
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::Error,
+            generation,
+            video_id: "vid_err_end".to_string(),
+            status: WebKitPlaybackStatus::Error,
+            position_secs: 10.0,
+            duration_secs: 180.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: Some("decode failed".to_string()),
+        });
+        assert_eq!(engine.snapshot().status, PlaybackStatus::Error);
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::Ended,
+            generation,
+            video_id: "vid_err_end".to_string(),
+            status: WebKitPlaybackStatus::Ended,
+            position_secs: 180.0,
+            duration_secs: 180.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Error);
+        assert_eq!(snap.error.as_deref(), Some("decode failed"));
+        assert_eq!(engine.take_track_ended(), None);
+    }
+
+    #[test]
+    fn webkit_seek_settle_ignores_stale_pre_seek_tick_and_accepts_post_seek_tick() {
+        let engine = AudioEngine::new();
+        let generation = setup_active_webkit_track(&engine, "vid_seek");
+
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_seek".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 15.0,
+            duration_secs: 200.0,
+            codec: Some("Opus".to_string()),
+            bitrate_kbps: Some(160),
+            error: None,
+        });
+        assert!((engine.snapshot().position_secs - 15.0).abs() < 1e-6);
+
+        engine.seek(90.0);
+        assert!((engine.snapshot().position_secs - 90.0).abs() < 1e-6);
+        assert!(lock_unpoison(&engine.shared.state).webkit_seek_settle_until.is_some());
+
+        // Stale pre-seek telemetry tick within settle window must not snap scrubber back.
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_seek".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 15.2,
+            duration_secs: 200.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+        assert!((engine.snapshot().position_secs - 90.0).abs() < 1e-6);
+        assert!(lock_unpoison(&engine.shared.state).webkit_seek_settle_until.is_some());
+
+        // Post-seek telemetry tick near target clears settle window and applies position.
+        engine.shared.handle_webkit_event(WebKitPlayerEvent {
+            event_type: WebKitEventType::State,
+            generation,
+            video_id: "vid_seek".to_string(),
+            status: WebKitPlaybackStatus::Playing,
+            position_secs: 90.4,
+            duration_secs: 200.0,
+            codec: None,
+            bitrate_kbps: None,
+            error: None,
+        });
+        assert!((engine.snapshot().position_secs - 90.4).abs() < 1e-6);
+        assert!(lock_unpoison(&engine.shared.state).webkit_seek_settle_until.is_none());
     }
 }
