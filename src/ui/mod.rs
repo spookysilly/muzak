@@ -25,6 +25,7 @@ pub const SEARCH_INPUT_KEY: &str = "search-input";
 pub const COOKIE_INPUT_KEY: &str = "cookie-input";
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    s.artwork.begin_render();
     let dark = s.effective_dark(cx.system_dark());
     let k = theme::kit_for(&s.theme_id, dark);
     let viewport = cx.window_size();

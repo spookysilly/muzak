@@ -14,9 +14,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const POOL_MAX_IDLE_PER_HOST: usize = 12;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const COVER_TARGET_PT: f32 = 320.0;
+const COVER_TARGET_PT: f32 = 256.0;
 const COVER_TARGET_SCALE: f32 = 2.0;
-const MAX_IN_MEMORY_IMAGES: usize = 600;
+const MAX_IN_MEMORY_IMAGES: usize = 1200;
 const MAX_FAILURE_ENTRIES: usize = 1024;
 const PROCEDURAL_SIZE: u32 = 256;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -191,6 +191,7 @@ struct FetchResult {
 struct ImageEntry {
     image: rune::Image,
     last_access: AtomicU64,
+    last_render_gen: AtomicU64,
 }
 
 struct WakerSlot {
@@ -208,6 +209,7 @@ pub struct ArtworkManager {
     decoding: HashSet<String>,
     procedural: HashMap<String, rune::Pixels>,
     access_counter: AtomicU64,
+    render_gen: AtomicU64,
     max_in_memory_images: usize,
     backoff: BackoffPolicy,
     queue: Arc<FetchQueue>,
@@ -325,6 +327,7 @@ impl ArtworkManager {
             decoding: HashSet::new(),
             procedural: HashMap::new(),
             access_counter: AtomicU64::new(0),
+            render_gen: AtomicU64::new(0),
             max_in_memory_images: config.max_in_memory_images,
             backoff: config.backoff,
             queue,
@@ -370,6 +373,10 @@ impl ArtworkManager {
     pub fn begin_visible_batch(&mut self) {
         let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.begin_high_batch();
+    }
+
+    pub fn begin_render(&self) {
+        self.render_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn request_visible(&self, url: &str) {
@@ -450,6 +457,7 @@ impl ArtworkManager {
                 }
             }
 
+            let active_gen = self.render_gen.load(Ordering::Relaxed);
             for (url, bytes) in ready_payloads {
                 let image = self
                     .cache
@@ -460,6 +468,7 @@ impl ArtworkManager {
                     ImageEntry {
                         image,
                         last_access: AtomicU64::new(seq),
+                        last_render_gen: AtomicU64::new(active_gen),
                     },
                 );
                 self.decoding.insert(url);
@@ -530,6 +539,9 @@ impl ArtworkManager {
             entry
                 .last_access
                 .store(self.next_access_seq(), Ordering::Relaxed);
+            entry
+                .last_render_gen
+                .store(self.render_gen.load(Ordering::Relaxed), Ordering::Relaxed);
             return entry.image.size().is_some().then(|| entry.image.pixels());
         }
         self.request_visible(url);
@@ -669,24 +681,34 @@ impl ArtworkManager {
     }
 
     fn evict_lru_if_needed(&mut self) {
-        while self.images.len() > self.max_in_memory_images {
-            let candidate = self
-                .images
-                .iter()
-                .filter(|(url, _)| !self.decoding.contains(*url))
-                .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
-                .or_else(|| {
-                    self.images
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
-                })
-                .map(|(url, _)| url.clone());
+        let excess = self.images.len().saturating_sub(self.max_in_memory_images);
+        if excess == 0 {
+            return;
+        }
 
-            let Some(evict_url) = candidate else {
-                break;
-            };
-            self.images.remove(&evict_url);
-            self.decoding.remove(&evict_url);
+        let active_gen = self.render_gen.load(Ordering::Relaxed);
+        let mut evictable: Vec<(u64, String)> = self
+            .images
+            .iter()
+            .filter(|(url, entry)| {
+                !self.decoding.contains(*url)
+                    && (active_gen == 0
+                        || entry.last_render_gen.load(Ordering::Relaxed) < active_gen)
+            })
+            .map(|(url, entry)| (entry.last_access.load(Ordering::Relaxed), url.clone()))
+            .collect();
+
+        if evictable.is_empty() {
+            return;
+        }
+
+        if evictable.len() > excess {
+            evictable.select_nth_unstable_by_key(excess, |(seq, _)| *seq);
+            evictable.truncate(excess);
+        }
+
+        for (_, url) in evictable {
+            self.images.remove(&url);
         }
     }
 
@@ -2373,6 +2395,135 @@ mod tests {
             map.get(url_b).copied(),
             Some(1),
             "evicted cover should reload from disk without re-fetching over HTTP"
+        );
+    }
+
+    #[test]
+    fn frame_pinned_working_set_prevents_thrashing_and_evicts_after_view_switch() {
+        let dir = TempDir::new("frame-pinned-working-set");
+        let http_counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+
+        let fetcher: FetchFn = {
+            let http_counts = Arc::clone(&http_counts);
+            Arc::new(move |url| {
+                {
+                    let mut map = http_counts.lock().unwrap_or_else(|e| e.into_inner());
+                    *map.entry(url.to_string()).or_insert(0) += 1;
+                }
+                let seed = url
+                    .bytes()
+                    .fold(0u8, |acc, b| acc.wrapping_mul(31).wrapping_add(b));
+                Ok(make_test_png(
+                    seed,
+                    seed.wrapping_add(73),
+                    seed.wrapping_add(149),
+                ))
+            })
+        };
+
+        let signal = WakeSignal::new();
+        let mut manager = ArtworkManager::with_test_config(
+            Some(dir.path.clone()),
+            1,
+            2,
+            4,
+            BackoffPolicy::default(),
+            fetcher,
+        );
+        manager.attach_waker(signal.waker());
+        manager.settle_brand_icon_for_test();
+
+        let view1_urls: Vec<String> = (0..8)
+            .map(|i| format!("https://example.test/view1-cover-{i}.png"))
+            .collect();
+
+        // Simulate a large active view referencing 8 distinct URLs (> max_in_memory_images = 4).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = signal.snapshot();
+            manager.begin_render();
+            let ready_count = view1_urls
+                .iter()
+                .filter(|u| manager.pixels(u).is_some())
+                .count();
+            manager.poll();
+            if ready_count == view1_urls.len() && manager.decoding.is_empty() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for all 8 active-view covers to decode"
+            );
+            signal.wait_since(seen, remaining.min(Duration::from_millis(25)));
+        }
+
+        // Additional render/poll cycles must keep all 8 pinned without thrashing or reloading.
+        for cycle in 0..5 {
+            manager.begin_render();
+            for url in &view1_urls {
+                assert!(
+                    manager.pixels(url).is_some(),
+                    "pinned cover {url} missing on steady-state cycle {cycle}"
+                );
+            }
+            assert!(
+                !manager.poll(),
+                "poll() must return false once working set is settled (cycle {cycle})"
+            );
+            assert_eq!(manager.images.len(), view1_urls.len());
+        }
+
+        {
+            let map = http_counts.lock().unwrap_or_else(|e| e.into_inner());
+            for url in &view1_urls {
+                assert_eq!(
+                    map.get(url).copied(),
+                    Some(1),
+                    "pinned cover {url} should be fetched exactly once"
+                );
+            }
+        }
+
+        // Switch to a new view referencing only 2 new URLs; old unreferenced covers must evict down to cap (4).
+        let new_a = "https://example.test/view2-a.png";
+        let new_b = "https://example.test/view2-b.png";
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = signal.snapshot();
+            manager.begin_render();
+            let a_ready = manager.pixels(new_a).is_some();
+            let b_ready = manager.pixels(new_b).is_some();
+            manager.poll();
+            if a_ready && b_ready && manager.decoding.is_empty() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for new-view covers to decode"
+            );
+            signal.wait_since(seen, remaining.min(Duration::from_millis(25)));
+        }
+
+        assert_eq!(
+            manager.images.len(),
+            4,
+            "cache should evict back down to max_in_memory_images after view switch"
+        );
+        assert!(manager.images.contains_key(new_a));
+        assert!(manager.images.contains_key(new_b));
+        assert!(manager.pixels(new_a).is_some());
+        assert!(manager.pixels(new_b).is_some());
+
+        let evicted_old = view1_urls
+            .iter()
+            .filter(|url| !manager.images.contains_key(*url))
+            .count();
+        assert_eq!(
+            evicted_old, 6,
+            "6 of the 8 old unreferenced covers should be evicted cleanly"
         );
     }
 }
