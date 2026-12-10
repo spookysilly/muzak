@@ -314,7 +314,7 @@ pub fn floating_player(
         .child(left_now_playing(s, k, dock_w, true))
         .child(center_transport(s, k, dock_w, true))
         .child(right_controls(s, k, viewport, dock_w, true, overlays));
-    k.elevate(bar, &k.elevation.floating)
+    theme::elevate(k, bar, &k.elevation.floating)
 }
 
 /// Below this capsule width the floating player tightens its group gaps.

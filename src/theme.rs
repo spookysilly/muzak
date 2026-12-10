@@ -525,6 +525,22 @@ fn max_srgb_channel_delta(a: Color, b: Color) -> f32 {
     dr.max(dg).max(db)
 }
 
+/// Paint an elevation the way the OpenCode (Rune) app's surfaces resolve: the kit's layers with
+/// the drop shadows painted over the ring and catchlight rather than under them.
+///
+/// At our pinned Rune revision `Kit::elevate` stacks the layers the other way round, so the
+/// 0.5pt white ring stays at full strength along the bottom edge (a visible light line, +20 over
+/// the stage, where OpenCode's is +6) and over busy content reads as a bright outline. With the
+/// drops on top, the bottom ring sinks into its own shadow and the side rim settles, while the
+/// top keeps its catchlight, matching OpenCode's measured edges.
+pub fn elevate(k: &Kit, mut e: El, layers: &[rune::Shadow]) -> El {
+    let resolved: Vec<rune::Shadow> = k.shadow_layers(layers).collect();
+    for s in resolved.into_iter().rev() {
+        e = e.box_shadow(s);
+    }
+    e
+}
+
 /// Surface fill for the borderless inset rounded workspace stage ("shelf").
 ///
 /// Uses `k.c.bg_base` normally, and lifts subtly toward `k.c.layer_01` on pure-black dark themes

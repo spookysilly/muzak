@@ -9,7 +9,9 @@ pub mod theme_picker;
 pub mod toast;
 pub mod views;
 
-use rune::{Anim, Cursor, Curve, Cx, Edge, El, ScrollSpec, Transition, col, el, icon, row, text};
+use rune::{
+    Anim, Cursor, Curve, Cx, Edge, El, ScrollFade, ScrollSpec, Transition, col, el, icon, row, text,
+};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton,
     IconButtonVariant, Keybind, KeybindVariant, Kit, SegmentedControl, Spinner, TextArea,
@@ -49,8 +51,14 @@ pub const DOCK_INSET: f32 = 12.0;
 /// Below this window width the capsule grows to the stage width minus its insets so the title
 /// isn't squeezed.
 pub const DOCK_GROW_BELOW_VW: f32 = 900.0;
-/// Scrim that fades page content out behind the capsule: the capsule, its inset and a 64pt ramp.
-const DOCK_FADE_H: f32 = DOCK_H + DOCK_INSET + 64.0;
+/// The capsule's zone below the page viewport: the capsule plus one inset above and below it.
+pub const DOCK_ZONE_H: f32 = DOCK_H + DOCK_INSET * 2.0;
+/// Height of the page viewport's bottom fade above the capsule zone. OpenCode's composer fades
+/// chat over ~80pt; ours starts a little higher because album art is far busier than text.
+pub const DOCK_FADE_H: f32 = 96.0;
+/// `(position from the edge, alpha)` stops for that fade: eased in toward the edge so the last
+/// ~20pt are nearly clear, and bright artwork never ends on a visible cut line.
+const DOCK_FADE_STOPS: [(f32, f32); 3] = [(0.2, 0.03), (0.45, 0.22), (0.75, 0.64)];
 
 /// Titlebar search field, centered on the stage.
 pub const SEARCH_W: f32 = 300.0;
@@ -65,11 +73,14 @@ const CHROME_TOGGLE_MIN_X: f32 = 90.0;
 /// Capsule width for a window `vw` wide whose stage is `stage_w` wide.
 pub fn dock_width(vw: f32, stage_w: f32) -> f32 {
     let fill = (stage_w - DOCK_INSET * 2.0).max(0.0);
-    if vw < DOCK_GROW_BELOW_VW {
+    let w = if vw < DOCK_GROW_BELOW_VW {
         fill
     } else {
         DOCK_W.min(fill)
-    }
+    };
+    // Keep the centred capsule on whole points: an odd slack would put both edges on half points.
+    let slack = (stage_w - w).max(0.0);
+    (stage_w - (slack * 0.5).floor() * 2.0).max(0.0).min(w + 1.0)
 }
 
 /// Horizontal lanes shared by the titlebar and the stage below it.
@@ -130,14 +141,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             stage_w,
         };
 
-        // The last row scrolls ~16pt clear of the capsule top; the view container already pads
-        // its bottom by `views::VIEW_PAD_B`.
-        let scroll_pad_b = if is_compact {
-            0.0
+        // Desktop: the page scrolls in a viewport that ends one inset above the capsule, so a
+        // solid stage-coloured band surrounds the capsule's whole perimeter, and the viewport's
+        // own bottom mask fades rows out over `DOCK_FADE_H` (OpenCode's composer zone: content
+        // reaches the stage colour by the time it meets the box's edge). At the scroll end the
+        // fade lifts, so the last row is fully readable.
+        let scroll_fade = if is_compact {
+            ScrollFade::strength(24.0)
         } else {
-            (DOCK_H + DOCK_INSET + 16.0 - views::VIEW_PAD_B).max(0.0)
+            ScrollFade::strength(24.0)
+                .with_end(ScrollFade::strength(DOCK_FADE_H).stops(&DOCK_FADE_STOPS))
         };
-
         let main_scroll = col()
             .key("main-scroll")
             .grow(1.0)
@@ -145,12 +159,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_w(0.0)
             .w_full()
             .scroll(ScrollSpec { stick_bottom: false })
-            .scroll_edge_fade(24.0)
+            .scroll_fade(scroll_fade)
             .child(
                 col()
                     .key("main-scroll-content")
                     .w_full()
-                    .pb(scroll_pad_b)
                     .child(views::active_view(s, k, is_compact, content_w)),
             );
 
@@ -163,48 +176,38 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .fill(theme::stage_fill(k))
                 .child(k.scroll_bar(main_scroll))
         } else {
-            let stage_fill = theme::stage_fill(k);
             let dock_w = dock_width(vw, stage_w);
             let dock = row()
                 .key("player-dock")
                 .pin(Some(0.0), None, Some(0.0), Some(DOCK_INSET))
                 .justify_center()
                 .child(player_bar::floating_player(s, k, viewport, dock_w, &mut overlays));
-            // Page content dissolves into the stage behind the capsule. Paint only: no handlers,
-            // so presses and wheel events pass through to the page.
-            let dock_fade = el()
-                .key("player-dock-fade")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(DOCK_FADE_H)
-                .linear_gradient(
-                    std::f32::consts::PI,
-                    [
-                        (0.0, stage_fill.alpha(0.0)),
-                        (0.25, stage_fill.alpha(0.3)),
-                        (0.45, stage_fill.alpha(0.66)),
-                        (0.62, stage_fill.alpha(0.92)),
-                        (1.0, stage_fill.alpha(1.0)),
-                    ],
-                )
-                .a11y_hidden();
-            let clipped = el()
+            let clipped = col()
                 .key("main-scroll-clip")
                 .w_full()
                 .h_full()
                 .radius(k.radius.lg)
                 .clip_rounded(k.radius.lg)
-                .child(k.scroll_bar(main_scroll))
-                .child(dock_fade);
+                .child(
+                    el().key("main-scroll-viewport")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(k.scroll_bar(main_scroll)),
+                )
+                // The capsule's zone: plain stage, never content.
+                .child(el().key("player-dock-zone").w_full().h(DOCK_ZONE_H).a11y_hidden());
             // The capsule is a sibling of the rounded clip (not inside it), so its floating
             // shadows are never cut by the stage's clip.
-            k.elevate(
+            theme::elevate(
+                k,
                 el().key("main-scroll-frame")
                     .grow(1.0)
                     .min_h(0.0)
                     .min_w(0.0)
                     .h_full()
                     .radius(k.radius.lg)
-                    .fill(stage_fill)
+                    .fill(theme::stage_fill(k))
                     .child(clipped)
                     .child(dock),
                 &k.elevation.raised,
@@ -1533,12 +1536,18 @@ mod tests {
         assert!((capsule.radius - DOCK_R).abs() < 0.5, "capsule radius {}", capsule.radius);
         assert!((art.radius - DOCK_ART_R).abs() < 0.5, "art radius {}", art.radius);
 
-        // Material: exactly the kit's floating elevation, and the stage keeps `raised`.
+        // Material: exactly the kit's floating elevation, and the stage keeps `raised`, both
+        // painted in OpenCode's order (drops over the ring and catchlight; see `theme::elevate`).
         let k = theme::kit_for(&rt.state.theme_id, rt.state.effective_dark(true));
-        let floating: Vec<rune::Shadow> = k.shadow_layers(&k.elevation.floating).collect();
+        let oc_order = |layers: &[rune::Shadow]| -> Vec<rune::Shadow> {
+            let mut v: Vec<rune::Shadow> = k.shadow_layers(layers).collect();
+            v.reverse();
+            v
+        };
+        let floating = oc_order(&k.elevation.floating);
         let cap_pose = rt.presented_pose("player-bar").expect("capsule pose");
         assert_eq!(cap_pose.shadows(), &floating[..], "capsule shadows must be k.elevation.floating");
-        let raised: Vec<rune::Shadow> = k.shadow_layers(&k.elevation.raised).collect();
+        let raised = oc_order(&k.elevation.raised);
         let stage_pose = rt.presented_pose("main-scroll-frame").expect("stage pose");
         assert_eq!(stage_pose.shadows(), &raised[..], "stage shadows must be k.elevation.raised");
         assert!((find(&rt, "main-scroll-frame").radius - k.radius.lg).abs() < 0.5, "stage radius");
@@ -1567,15 +1576,48 @@ mod tests {
             }
             assert!((content_y(&rt) - before).abs() < 0.5, "vw={vw}: wheel over capsule scrolled the page");
 
-            // Beside the capsule, inside the fade band, the page still scrolls.
+            // The page viewport ends one inset above the capsule: a solid stage band surrounds the
+            // capsule, and the viewport's own bottom mask (not a painted scrim) fades rows out.
             let stage = find(&rt, "main-scroll-frame");
-            let fade = find(&rt, "player-dock-fade");
-            assert!(inside(fade.rect, stage.rect), "vw={vw}: dock fade {:?} outside stage", fade.rect);
-            rt.wheel(stage.rect[0] + 4.0, capsule.rect[1] - 8.0, -200.0);
+            let viewport_el = find(&rt, "main-scroll-viewport");
+            let zone = find(&rt, "player-dock-zone");
+            assert!(!has(&rt, "player-dock-fade"), "vw={vw}: no painted scrim over content");
+            assert!(((viewport_el.rect[1] + viewport_el.rect[3]) - (capsule.rect[1] - DOCK_INSET)).abs() < 0.5, "vw={vw}: viewport should end one inset above the capsule: {:?} vs {:?}", viewport_el.rect, capsule.rect);
+            assert!(inside(capsule.rect, zone.rect), "vw={vw}: capsule {:?} outside its zone {:?}", capsule.rect, zone.rect);
+            assert!(inside(zone.rect, stage.rect), "vw={vw}: zone outside stage");
+
+            // In the fade above the capsule the page still scrolls (the mask takes no input).
+            rt.wheel(stage.rect[0] + 40.0, capsule.rect[1] - DOCK_INSET - 30.0, -200.0);
             for _ in 0..30 {
                 rt.frame(1.0 / 60.0);
             }
-            assert!(content_y(&rt) < before - 1.0, "vw={vw}: wheel over the dock fade should scroll the page");
+            assert!(content_y(&rt) < before - 1.0, "vw={vw}: wheel over the faded rows should scroll the page");
+
+            // The last row is reachable: at the scroll end the content's bottom sits inside the
+            // viewport.
+            for _ in 0..40 {
+                rt.wheel(stage.rect[0] + 40.0, stage.rect[1] + 100.0, -2000.0);
+                rt.frame(1.0 / 60.0);
+            }
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            let content = find(&rt, "main-scroll-content");
+            let vp = find(&rt, "main-scroll-viewport");
+            assert!(content.rect[1] + content.rect[3] <= vp.rect[1] + vp.rect[3] + 0.5, "vw={vw}: last row can't scroll into view: content {:?} viewport {:?}", content.rect, vp.rect);
+        }
+    }
+
+    #[test]
+    fn capsule_lands_on_whole_points() {
+        for vw in [1281.0, 1280.0, 901.0, 899.0, 721.0] {
+            for hidden in [false, true] {
+                let rt = render_with((vw, 800.0), hidden, true);
+                let c = find(&rt, "player-bar").rect;
+                for v in [c[0], c[1], c[2], c[3]] {
+                    assert!((v - v.round()).abs() < 0.01, "vw={vw} hidden={hidden}: capsule rect {c:?} not on whole points");
+                }
+            }
         }
     }
 

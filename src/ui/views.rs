@@ -2873,7 +2873,6 @@ fn track_table_header(k: &Kit, key: impl Into<String>, layout: TrackRowLayout) -
         .mb(2.0)
         .gap(12.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.alpha(k.c.border_muted, 0.55))
         .child(
             text("#")
                 .w(36.0)
