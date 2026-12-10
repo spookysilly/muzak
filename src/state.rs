@@ -323,6 +323,11 @@ pub struct AppState {
 
     // Responsive navigation
     pub compact_sidebar_open: bool,
+    /// Desktop (≥ 720pt) sidebar collapsed via the titlebar toggle or ⌘\.
+    pub sidebar_hidden: bool,
+    /// Whether the last rendered frame used the compact (< 720pt) layout, so keyboard shortcuts
+    /// can route the sidebar toggle to the drawer there. Written by `ui::view`.
+    pub compact_layout: std::cell::Cell<bool>,
 
     // Clipboard link offer
     pub clipboard_offer: Option<ClipboardOfferState>,
@@ -529,6 +534,8 @@ impl AppState {
             queue_end_rearm_done_for_track: None,
 
             compact_sidebar_open: false,
+            sidebar_hidden: false,
+            compact_layout: std::cell::Cell::new(false),
 
             clipboard_offer: None,
             clipboard_offer_seq: 0,
@@ -1334,6 +1341,15 @@ impl AppState {
         self.context_menu = None;
         self.clear_inline_nav_hover();
         self.compact_sidebar_open = !self.compact_sidebar_open;
+    }
+
+    /// Toggle the sidebar: the drawer in the compact layout, the docked sidebar otherwise.
+    pub fn toggle_sidebar(&mut self) {
+        if self.compact_layout.get() {
+            self.toggle_compact_sidebar();
+        } else {
+            self.sidebar_hidden = !self.sidebar_hidden;
+        }
     }
 
     pub fn close_compact_sidebar(&mut self) {

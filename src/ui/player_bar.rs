@@ -268,21 +268,59 @@ pub fn player_bar(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Ve
         return compact_player_bar(s, k, viewport, overlays);
     }
 
-    let is_narrow = viewport_w < 720.0;
-
+    // Docked bar: only used by the compact (< 720pt) shell; wider windows float the capsule.
     row()
         .key("player-bar")
         .w_full()
         .h(84.0)
-        .px(if is_narrow { 14.0 } else { 20.0 })
-        .gap(if is_narrow { 10.0 } else { sp::LG })
+        .px(14.0)
+        .gap(10.0)
         .center_y()
-        .fill(k.c.layer_01)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-        .child(left_now_playing(s, k, viewport_w))
-        .child(center_transport(s, k, viewport_w))
-        .child(right_controls(s, k, viewport, overlays))
+        .fill(k.c.bg_deep)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .child(left_now_playing(s, k, viewport_w, false))
+        .child(center_transport(s, k, viewport_w, false))
+        .child(right_controls(s, k, viewport, viewport_w, false, overlays))
 }
+
+/// Layer 2 floating player capsule, centered at the bottom of the desktop stage.
+///
+/// `dock_w` is the capsule's laid-out width; the left/center/right zones pick their
+/// breakpoints from it (not the window), while the anchored EQ and Audio Outputs popovers
+/// still size themselves from the window `viewport`.
+pub fn floating_player(
+    s: &AppState,
+    k: &Kit,
+    viewport: (f32, f32),
+    dock_w: f32,
+    overlays: &mut Vec<El>,
+) -> El {
+    let tight = dock_w < FLOATING_TIGHT_W;
+    // Material: exactly OpenCode's floating elevation (top catchlight, hairline ring, soft
+    // 4/8 + 8/16 drops) over one surface step; no extra border or ring.
+    let bar = row()
+        .key("player-bar")
+        .w(dock_w)
+        .h(crate::ui::DOCK_H)
+        // Take pointer and wheel input over the whole capsule so presses and scrolls in its
+        // gaps don't fall through to the rows scrolling underneath.
+        .hit()
+        .px(crate::ui::DOCK_PAD)
+        .py(crate::ui::DOCK_PAD)
+        .gap(if tight { 12.0 } else { 16.0 })
+        .center_y()
+        .radius(crate::ui::DOCK_R)
+        .fill(theme::floating_fill(k))
+        .child(left_now_playing(s, k, dock_w, true))
+        .child(center_transport(s, k, dock_w, true))
+        .child(right_controls(s, k, viewport, dock_w, true, overlays));
+    k.elevate(bar, &k.elevation.floating)
+}
+
+/// Below this capsule width the floating player tightens its group gaps.
+const FLOATING_TIGHT_W: f32 = 560.0;
+/// The capsule shows its small volume slider from this width up.
+const FLOATING_VOLUME_SLIDER_W: f32 = 600.0;
 
 fn compact_player_bar(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Vec<El>) -> El {
     let is_playing = s.playback.status == PlaybackStatus::Playing;
@@ -598,8 +636,8 @@ fn compact_player_bar(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mu
         .px(12.0)
         .py(10.0)
         .justify_between()
-        .fill(k.c.layer_01)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .fill(k.c.bg_deep)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .child(top_row)
         .child(timeline)
 }
@@ -617,7 +655,7 @@ pub fn mini_player(
     let top_h = if is_ultra_short {
         32.0
     } else {
-        insets.height.clamp(36.0, 40.0)
+        insets.height.clamp(36.0, 44.0)
     };
     let tl_left = cx.titlebar_inset().max(insets.leading).max(76.0);
     let side_pad = if vw < 330.0 { 10.0 } else { 14.0 };
@@ -1010,53 +1048,72 @@ pub fn mini_player(
         .key("mini-player")
         .w_full()
         .h_full()
-        .fill(k.c.layer_01)
+        .fill(k.c.bg_deep)
         .child(top_bar)
         .child(middle_row)
         .child(timeline)
 }
 
-fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
+fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32, floating: bool) -> El {
     let is_narrow = viewport_w < 720.0;
     let is_very_narrow = viewport_w < 600.0;
-    let art_size = if is_narrow { 44.0 } else { 52.0 };
-    let min_w = if !is_narrow {
-        176.0
-    } else if is_very_narrow {
-        120.0
+    let art_size = if floating {
+        crate::ui::DOCK_ART
+    } else if is_narrow {
+        44.0
     } else {
-        150.0
+        52.0
     };
-    let max_w = if !is_narrow {
-        320.0
-    } else if is_very_narrow {
-        185.0
+    let art_radius = if floating {
+        crate::ui::DOCK_ART_R
     } else {
-        232.0
+        k.radius.lg
     };
-    let inner_gap = if is_narrow { sp::SM } else { sp::MD };
-    let show_like = viewport_w >= 460.0;
+    let (min_w, max_w) = if floating {
+        (140.0, 210.0)
+    } else if !is_narrow {
+        (176.0, 320.0)
+    } else if is_very_narrow {
+        (120.0, 185.0)
+    } else {
+        (150.0, 232.0)
+    };
+    let inner_gap = if floating {
+        10.0
+    } else if is_narrow {
+        sp::SM
+    } else {
+        sp::MD
+    };
+    let show_like = floating || viewport_w >= 460.0;
 
-    let mut left = row()
-        .key("player-left")
-        .grow(1.0)
-        .min_w(min_w)
-        .max_w(max_w)
+    let mut left = row().key("player-left");
+    left = if floating {
+        // On the capsule the left group takes a fixed share of the capsule (the title truncates
+        // inside it) and the center column takes the rest.
+        left.w((viewport_w * 0.3).clamp(min_w, max_w))
+    } else {
+        left.grow(1.0).min_w(min_w).max_w(max_w)
+    };
+    left = left
         .center_y()
         .justify_start();
 
     if let Some(track) = s.current_track() {
-        let art = k.elevate(
-            cover_art(
-                s,
-                k,
-                track.thumbnail_url.as_deref(),
-                art_size,
-                k.radius.lg,
-                "player-art",
-            ),
-            &k.elevation.raised,
+        let art = cover_art(
+            s,
+            k,
+            track.thumbnail_url.as_deref(),
+            art_size,
+            art_radius,
+            "player-art",
         );
+        // On the capsule the art sits flat on the lifted surface (no second lift inside it).
+        let art = if floating {
+            art
+        } else {
+            k.elevate(art, &k.elevation.raised)
+        };
         let meta = now_playing_meta(
             k,
             track,
@@ -1081,7 +1138,7 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
             .shrink()
             .min_w(0.0)
             .center_y()
-            .gap(8.0)
+            .gap(if floating { 4.0 } else { 8.0 })
             .child(meta);
 
         if show_like && (s.is_provider_authenticated(track.provider) || s.is_demo_scene) {
@@ -1090,8 +1147,12 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
                 k,
                 track,
                 "player-like",
-                ControlSize::Large,
-                16.0,
+                if floating {
+                    ControlSize::Regular
+                } else {
+                    ControlSize::Large
+                },
+                if floating { 14.0 } else { 16.0 },
                 false,
             ));
         }
@@ -1116,7 +1177,7 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
 
         left = left.child(track_row);
     } else {
-        let placeholder_art = cover_art(s, k, None, art_size, k.radius.lg, "player-art-empty");
+        let placeholder_art = cover_art(s, k, None, art_size, art_radius, "player-art-empty");
         let meta = col()
             .key("player-meta-empty")
             .grow(1.0)
@@ -1147,10 +1208,10 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
     left
 }
 
-fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
+fn center_transport(s: &AppState, k: &Kit, viewport_w: f32, floating: bool) -> El {
     let is_narrow = viewport_w < 720.0;
     let is_very_narrow = viewport_w < 600.0;
-    let show_modes = viewport_w >= 560.0;
+    let show_modes = floating || viewport_w >= 560.0;
     let is_playing = s.playback.status == PlaybackStatus::Playing;
     let is_buffering = s.playback.status == PlaybackStatus::Buffering;
     let has_track = s.current_track().is_some();
@@ -1169,6 +1230,7 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
 
     let play_bg = k.c.bg_icon_button_contrast;
     let play_ink = k.c.submit_icon;
+    let play_d = if floating { 30.0 } else { 36.0 };
 
     let play_glyph = if is_buffering {
         Spinner::new().size(15.0).color(play_ink).build(k)
@@ -1195,8 +1257,8 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         .focusable(has_track)
         .press_on_return()
         .disabled(!has_track)
-        .size(36.0, 36.0)
-        .radius(18.0)
+        .size(play_d, play_d)
+        .radius(play_d * 0.5)
         .center()
         .fill(play_bg)
         .child(play_glyph);
@@ -1233,7 +1295,13 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
     let mut buttons = row()
         .key("transport-buttons")
         .center_y()
-        .gap(if is_very_narrow { sp::SM } else { sp::MD });
+        .gap(if floating {
+            2.0
+        } else if is_very_narrow {
+            sp::SM
+        } else {
+            sp::MD
+        });
 
     if show_modes {
         let shuffle_btn = mode_toggle_button(
@@ -1327,7 +1395,7 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         "player-scrub-wrap",
         scrub_slider,
         scrub_frac,
-        20.0,
+        if floating { 12.0 } else { 20.0 },
         10.0,
         s.scrub_preview_secs.is_some(),
         duration <= 0.0,
@@ -1335,13 +1403,25 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
     );
 
     let time_font = ty::mono_time(k);
-    let time_w = if is_narrow { 38.0 } else { 44.0 };
+    let time_w = if floating {
+        30.0
+    } else if is_narrow {
+        38.0
+    } else {
+        44.0
+    };
     let timeline = row()
         .key("transport-timeline")
         .w_full()
         .max_w(580.0)
         .center_y()
-        .gap(if is_narrow { 6.0 } else { 10.0 })
+        .gap(if floating {
+            8.0
+        } else if is_narrow {
+            6.0
+        } else {
+            10.0
+        })
         .child(
             text(elapsed_label)
                 .key("time-elapsed")
@@ -1354,7 +1434,7 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         .child(
             el().key("scrub-slot")
                 .grow(1.0)
-                .min_w(if is_narrow { 60.0 } else { 100.0 })
+                .min_w(if floating || is_narrow { 60.0 } else { 100.0 })
                 .child(scrub_bar),
         )
         .child(
@@ -1367,7 +1447,9 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
                 .single_line(),
         );
 
-    let center_min_w = if viewport_w >= 790.0 {
+    let center_min_w = if floating {
+        150.0
+    } else if viewport_w >= 790.0 {
         260.0
     } else if !is_narrow {
         220.0
@@ -1377,13 +1459,16 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         210.0
     };
 
-    col()
-        .key("player-center")
-        .grow(1.0)
+    let mut center = col().key("player-center").grow(1.0);
+    if floating {
+        // The center column gives up space before the title does (down to its minimum).
+        center = center.shrink_by(20.0);
+    }
+    center
         .min_w(center_min_w)
         .items_center()
         .justify_center()
-        .gap(6.0)
+        .gap(if floating { 0.0 } else { 6.0 })
         .child(buttons)
         .child(timeline)
 }
@@ -1392,13 +1477,20 @@ fn right_controls(
     s: &AppState,
     k: &Kit,
     viewport: (f32, f32),
+    viewport_w: f32,
+    floating: bool,
     overlays: &mut Vec<El>,
 ) -> El {
-    let viewport_w = viewport.0;
     let is_narrow = viewport_w < 720.0;
     let is_very_narrow = viewport_w < 600.0;
-    let show_volume = viewport_w >= 720.0;
-    let show_queue = viewport_w >= 500.0;
+    let show_volume = if floating {
+        viewport_w >= FLOATING_VOLUME_SLIDER_W
+    } else {
+        viewport_w >= 720.0
+    };
+    let show_queue = floating || viewport_w >= 500.0;
+    let ctl_size = ControlSize::Large;
+    let ctl_icon = if floating { 15.0 } else { 16.0 };
 
     let eq_active = s.eq.enabled || s.eq_panel_open;
     let eq_color = if eq_active {
@@ -1406,9 +1498,9 @@ fn right_controls(
     } else {
         k.c.icon_muted
     };
-    let eq_trigger = IconButton::from_el(icon(&icons::EQUALIZER, 16.0).color(eq_color))
+    let eq_trigger = IconButton::from_el(icon(&icons::EQUALIZER, ctl_icon).color(eq_color))
         .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Large)
+        .control_size(ctl_size)
         .label("Equalizer")
         .help("Equalizer")
         .shortcut("cmd+e")
@@ -1421,7 +1513,7 @@ fn right_controls(
         .press_scale(theme::PRESS_SCALE_CONTROL);
     let eq_btn = crate::ui::eq_panel::popover(s, k, viewport, eq_trigger, overlays);
 
-    let speakers_trigger = speakers_toggle_button(s, k, false);
+    let speakers_trigger = speakers_toggle_button(s, k, floating);
     let speakers_btn =
         crate::ui::speaker_picker::popover(s, k, viewport, speakers_trigger, overlays);
 
@@ -1438,7 +1530,7 @@ fn right_controls(
         &icons::VOLUME
     })
     .variant(IconButtonVariant::GhostMuted)
-    .control_size(ControlSize::Large)
+    .control_size(ctl_size)
     .label(if is_silent { "Unmute" } else { "Mute" })
     .help(if is_silent { "Unmute" } else { "Mute" })
     .shortcut("M")
@@ -1448,7 +1540,10 @@ fn right_controls(
     .key("player-mute")
     .press_scale(theme::PRESS_SCALE_CONTROL);
 
-    let max_w = if !is_narrow {
+    let max_w = if floating {
+        // Hugs its controls; the capsule's own width bounds it.
+        10_000.0
+    } else if !is_narrow {
         320.0
     } else if is_very_narrow {
         185.0
@@ -1458,12 +1553,25 @@ fn right_controls(
 
     let mut controls = row()
         .key("player-right")
-        .grow(1.0)
-        .min_w(if is_narrow { 0.0 } else { 180.0 })
+        .grow(if floating { 0.0 } else { 1.0 })
+        // On the capsule the group never yields below its own controls.
+        .min_w(if floating {
+            28.0 * 4.0 + if show_volume { 56.0 } else { 0.0 }
+        } else if is_narrow {
+            0.0
+        } else {
+            180.0
+        })
         .max_w(max_w)
         .center_y()
         .justify_end()
-        .gap(if is_narrow { 6.0 } else { sp::SM })
+        .gap(if floating {
+            0.0
+        } else if is_narrow {
+            6.0
+        } else {
+            sp::SM
+        })
         .child(eq_btn);
 
     if show_queue {
@@ -1473,9 +1581,9 @@ fn right_controls(
         } else {
             k.c.icon_muted
         };
-        let queue_btn = IconButton::from_el(icon(&icons::QUEUE, 16.0).color(queue_color))
+        let queue_btn = IconButton::from_el(icon(&icons::QUEUE, ctl_icon).color(queue_color))
             .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Large)
+            .control_size(ctl_size)
             .label("Toggle queue")
             .help("Queue")
             .pressed(queue_active)
@@ -1494,7 +1602,13 @@ fn right_controls(
     if show_volume {
         let vol_kit = theme::neutral_slider_kit(k);
         let vol_pct = (effective_vol * 100.0).round() as u32;
-        let vol_w = if viewport_w < 790.0 { 74.0 } else { 96.0 };
+        let vol_w = if floating {
+            56.0
+        } else if viewport_w < 790.0 {
+            74.0
+        } else {
+            96.0
+        };
         let vol_slider = Slider::new("player-volume", effective_vol)
             .range(0.0..=1.0)
             .knobless()

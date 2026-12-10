@@ -68,6 +68,15 @@ fn main() -> ExitCode {
                 s.load_demo_home();
                 s.select_tab(NavTab::LikedSongs);
             }),
+            ("library-sidebar-hidden", |s| {
+                s.load_demo_home();
+                s.select_tab(NavTab::LikedSongs);
+                s.sidebar_hidden = true;
+            }),
+            ("home-sidebar-hidden", |s| {
+                s.load_demo_home();
+                s.sidebar_hidden = true;
+            }),
             ("history", |s| s.load_demo_history()),
             ("artist", |s| s.load_demo_artist()),
             ("theme-picker", |s| {
@@ -113,7 +122,7 @@ fn main() -> ExitCode {
 
     app = app
         .color_scheme(initial_scheme)
-        .titlebar(Titlebar::new(40.0).traffic_lights(16.0, 14.0))
+        .titlebar(Titlebar::new(44.0).traffic_lights(16.0, 16.0))
         .window_options(WindowOptions {
             min_size: Some((300.0, 124.0)),
             ..Default::default()
@@ -392,6 +401,21 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_compact_sidebar();
         }
         s.toggle_theme_picker(tx);
+        return true;
+    }
+
+    // ⌘\ toggles the sidebar (the drawer in the compact layout).
+    if !tx.key_repeat()
+        && ev.is_command('\\')
+        && !ev.mods.shift
+        && !ev.mods.alt
+        && !any_auth_modal
+        && !any_playlist_modal
+        && !s.theme_picker_open
+    {
+        tx.instant();
+        s.close_context_menu();
+        s.toggle_sidebar();
         return true;
     }
 

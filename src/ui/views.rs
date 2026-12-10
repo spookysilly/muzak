@@ -25,6 +25,9 @@ const SEARCH_SUGGESTIONS: &[&str] = &[
     "Radiohead",
 ];
 
+/// Bottom padding of every page's view container.
+pub const VIEW_PAD_B: f32 = 36.0;
+
 pub fn active_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
     let content = match s.active_tab {
         NavTab::Home => home_view(s, k, is_compact, content_w),
@@ -43,7 +46,7 @@ pub fn active_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
         .w_full()
         .px(if is_compact { 16.0 } else { sp::PAGE_X })
         .pt(if is_compact { sp::LG } else { sp::XL })
-        .pb(36.0)
+        .pb(VIEW_PAD_B)
         .gap(if is_compact { sp::LG } else { sp::XL })
         .child(content)
 }

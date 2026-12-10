@@ -489,6 +489,21 @@ fn build_kit(canonical_id: &'static str, dark: bool) -> Kit {
         k.blend_over = Some(bg_base);
     }
 
+    // In Light mode, ensure the outer L-frame (`bg_deep`) sits visibly below the borderless
+    // rounded workspace stage (`bg_base`). For example, `oc-2` Light defaults to `#fafafa`
+    // against `#ffffff` (only 5/255 delta), which is too faint without a stroke.
+    if !dark && max_srgb_channel_delta(k.c.bg_base, k.c.bg_deep) < 10.0 / 255.0 {
+        let mut deep = if k.c.layer_02.a >= 0.99 {
+            k.c.bg_deep.mix(k.c.layer_02, 0.75)
+        } else {
+            k.c.bg_base.mix(Color::BLACK, 0.085)
+        };
+        if max_srgb_channel_delta(k.c.bg_base, deep) < 10.0 / 255.0 {
+            deep = k.c.bg_base.mix(Color::BLACK, 0.095);
+        }
+        k.c.bg_deep = Color { a: 1.0, ..deep };
+    }
+
     k.motion.control = motion::SNAPPY;
     k.motion = k
         .motion
@@ -500,6 +515,46 @@ fn build_kit(canonical_id: &'static str, dark: bool) -> Kit {
         title: Some(ty::SECTION),
     });
     k
+}
+
+fn max_srgb_channel_delta(a: Color, b: Color) -> f32 {
+    let enc = rune::color::srgb_encode;
+    let dr = (enc(a.r) - enc(b.r)).abs();
+    let dg = (enc(a.g) - enc(b.g)).abs();
+    let db = (enc(a.b) - enc(b.b)).abs();
+    dr.max(dg).max(db)
+}
+
+/// Surface fill for the borderless inset rounded workspace stage ("shelf").
+///
+/// Uses `k.c.bg_base` normally, and lifts subtly toward `k.c.layer_01` on pure-black dark themes
+/// (`amoled`, `modus`, `vercel`) where `bg_base == bg_deep` so the shelf still reads cleanly
+/// without any border stroke.
+pub fn stage_fill(k: &Kit) -> Color {
+    if k.dark && max_srgb_channel_delta(k.c.bg_base, k.c.bg_deep) < 4.0 / 255.0 {
+        let lifted = k.c.bg_deep.mix(k.c.layer_01, 0.75);
+        Color { a: 1.0, ..lifted }
+    } else {
+        k.c.bg_base
+    }
+}
+
+/// Surface fill for Layer 2 instruments floating inside the stage (the player capsule).
+///
+/// Dark: one visible step above [`stage_fill`] (toward `layer_02`). Light: stays near-white
+/// like the stage and relies on `k.elevation.floating` (OpenCode's floating recipe) for lift.
+pub fn floating_fill(k: &Kit) -> Color {
+    let stage = stage_fill(k);
+    if k.dark {
+        let mut lifted = stage.mix(k.c.layer_02, 0.6);
+        if max_srgb_channel_delta(stage, lifted) < 10.0 / 255.0 {
+            lifted = stage.mix(Color::WHITE, 0.07);
+        }
+        Color { a: 1.0, ..lifted }
+    } else {
+        let lifted = stage.mix(Color::WHITE, 0.6);
+        Color { a: 1.0, ..lifted }
+    }
 }
 
 type KitCacheKey = (&'static str, bool, bool);
@@ -885,4 +940,49 @@ pub mod icons {
         view: 20.0,
         body: r#"<rect x="4.75" y="2.75" width="10.5" height="14.5" rx="2.25" fill="none" stroke="currentColor" stroke-width="1.55"/><circle cx="10" cy="6.5" r="1.2" fill="currentColor"/><circle cx="10" cy="12.25" r="2.6" fill="none" stroke="currentColor" stroke-width="1.5"/>"#,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_fill_has_visible_separation_from_bg_deep_across_themes() {
+        let cases = [
+            ("oc-2", true),
+            ("oc-2", false),
+            ("tokyonight", true),
+            ("tokyonight", false),
+            ("catppuccin", true),
+            ("catppuccin", false),
+            ("aura", true),
+            ("amoled", true),
+        ];
+
+        for (id, dark) in cases {
+            let k = kit_for(id, dark);
+            let deep = k.c.bg_deep;
+            let stage = stage_fill(k);
+            let srgb_delta = max_srgb_channel_delta(stage, deep);
+            let lum_delta = stage.luminance() - deep.luminance();
+
+            assert!(
+                deep.a >= 0.99 && stage.a >= 0.99,
+                "theme={id} dark={dark}: bg_deep ({deep:?}) and stage_fill ({stage:?}) must be opaque"
+            );
+            assert!(
+                srgb_delta >= 8.0 / 255.0,
+                "theme={id} dark={dark}: expected >= 8/255 sRGB separation between bg_deep ({}) and stage_fill ({}), got {:.1}/255",
+                deep.hex(),
+                stage.hex(),
+                srgb_delta * 255.0
+            );
+            assert!(
+                lum_delta > 0.0,
+                "theme={id} dark={dark}: expected stage_fill ({}) to be lighter than bg_deep ({}), got lum_delta={lum_delta}",
+                stage.hex(),
+                deep.hex()
+            );
+        }
+    }
 }

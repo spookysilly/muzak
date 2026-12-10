@@ -9,11 +9,11 @@ pub mod theme_picker;
 pub mod toast;
 pub mod views;
 
-use rune::{Anim, Cursor, Curve, Cx, Edge, El, ScrollSpec, TextStyle, Transition, col, el, icon, row, text};
+use rune::{Anim, Cursor, Curve, Cx, Edge, El, ScrollSpec, Transition, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, SegmentedControl, Spinner, TextArea, TextInput,
-    TooltipAppearance, TooltipStyle,
+    IconButtonVariant, Keybind, KeybindVariant, Kit, SegmentedControl, Spinner, TextArea,
+    TextInput, TooltipAppearance, TooltipStyle,
 };
 
 use crate::models::{AudioQuality, MusicProvider, PlaybackStatus};
@@ -24,6 +24,61 @@ use crate::theme::{self, icons, rad, sp};
 
 pub const SEARCH_INPUT_KEY: &str = "search-input";
 pub const COOKIE_INPUT_KEY: &str = "cookie-input";
+
+/// Desktop shell geometry (V5 "narrow centered capsule").
+///
+/// Layer 0 (`bg_deep`) is the titlebar and the sidebar; Layer 1 is the stage, inset
+/// [`STAGE_INSET`] from the window's right and bottom edges (and from its left edge while the
+/// sidebar is hidden); Layer 2 is the floating player capsule inside the bottom of the stage.
+pub const CHROME_H: f32 = 44.0;
+pub const SIDEBAR_W: f32 = 224.0;
+/// Sidebar rows inset their right edge this far from the sidebar's edge.
+pub const SIDEBAR_ROW_INSET: f32 = 8.0;
+pub const STAGE_INSET: f32 = 8.0;
+
+/// Floating player capsule. Concentric radii: the art's 4pt corners sit [`DOCK_PAD`] in from the
+/// capsule edge, so the capsule radius is 4 + 8 = 12.
+pub const DOCK_W: f32 = 660.0;
+pub const DOCK_PAD: f32 = 8.0;
+pub const DOCK_ART: f32 = 40.0;
+pub const DOCK_ART_R: f32 = 4.0;
+pub const DOCK_R: f32 = DOCK_ART_R + DOCK_PAD;
+pub const DOCK_H: f32 = DOCK_ART + DOCK_PAD * 2.0;
+/// Gap between the capsule and the stage's bottom (and, when it grows, its sides).
+pub const DOCK_INSET: f32 = 12.0;
+/// Below this window width the capsule grows to the stage width minus its insets so the title
+/// isn't squeezed.
+pub const DOCK_GROW_BELOW_VW: f32 = 900.0;
+/// Scrim that fades page content out behind the capsule: the capsule, its inset and a 64pt ramp.
+const DOCK_FADE_H: f32 = DOCK_H + DOCK_INSET + 64.0;
+
+/// Titlebar search field, centered on the stage.
+pub const SEARCH_W: f32 = 300.0;
+pub const SEARCH_H: f32 = 28.0;
+/// Ghost icon buttons in the titlebar (`ControlSize::Regular`).
+const CHROME_BTN: f32 = 24.0;
+const CHROME_NAV_GAP: f32 = 2.0;
+const CHROME_NAV_W: f32 = CHROME_BTN * 2.0 + CHROME_NAV_GAP;
+/// Leftmost x of the sidebar toggle; the same in both sidebar states.
+const CHROME_TOGGLE_MIN_X: f32 = 90.0;
+
+/// Capsule width for a window `vw` wide whose stage is `stage_w` wide.
+pub fn dock_width(vw: f32, stage_w: f32) -> f32 {
+    let fill = (stage_w - DOCK_INSET * 2.0).max(0.0);
+    if vw < DOCK_GROW_BELOW_VW {
+        fill
+    } else {
+        DOCK_W.min(fill)
+    }
+}
+
+/// Horizontal lanes shared by the titlebar and the stage below it.
+#[derive(Clone, Copy)]
+struct Lanes {
+    sidebar_open: bool,
+    stage_x: f32,
+    stage_w: f32,
+}
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.artwork.begin_render();
@@ -36,6 +91,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (vw, vh) = viewport;
     let is_mini = vh < 250.0 || (vw < 460.0 && vh < 360.0);
     let is_compact = !is_mini && vw < 720.0;
+    s.compact_layout.set(is_compact);
 
     let mut overlays = Vec::new();
 
@@ -43,7 +99,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("app-root")
         .w_full()
         .h_full()
-        .fill(k.c.bg_base)
+        .fill(k.c.bg_deep)
         .hover_motion_within(Anim::INSTANT, theme::HOVER_EXIT)
         .on_hover_change(|s: &mut AppState, inside, tx| {
             tx.live_only();
@@ -56,8 +112,31 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         app_shell = app_shell.child(player_bar::mini_player(s, cx, k, viewport, &mut overlays));
     } else {
         let page_x = if is_compact { 16.0 } else { sp::PAGE_X };
-        let sidebar_w = if is_compact { 0.0 } else { 224.0 };
-        let content_w = (vw - sidebar_w - page_x * 2.0).max(0.0);
+        let sidebar_open = !is_compact && !s.sidebar_hidden;
+        let sidebar_w = if sidebar_open { SIDEBAR_W } else { 0.0 };
+        let (inset_l, inset_r) = if is_compact {
+            (0.0, 0.0)
+        } else if sidebar_open {
+            (0.0, STAGE_INSET)
+        } else {
+            (STAGE_INSET, STAGE_INSET)
+        };
+        let stage_x = sidebar_w + inset_l;
+        let stage_w = (vw - stage_x - inset_r).max(0.0);
+        let content_w = (stage_w - page_x * 2.0).max(0.0);
+        let lanes = Lanes {
+            sidebar_open,
+            stage_x,
+            stage_w,
+        };
+
+        // The last row scrolls ~16pt clear of the capsule top; the view container already pads
+        // its bottom by `views::VIEW_PAD_B`.
+        let scroll_pad_b = if is_compact {
+            0.0
+        } else {
+            (DOCK_H + DOCK_INSET + 16.0 - views::VIEW_PAD_B).max(0.0)
+        };
 
         let main_scroll = col()
             .key("main-scroll")
@@ -66,31 +145,92 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_w(0.0)
             .w_full()
             .scroll(ScrollSpec { stick_bottom: false })
-            .scroll_edge_fade(12.0)
-            .child(views::active_view(s, k, is_compact, content_w));
+            .scroll_edge_fade(24.0)
+            .child(
+                col()
+                    .key("main-scroll-content")
+                    .w_full()
+                    .pb(scroll_pad_b)
+                    .child(views::active_view(s, k, is_compact, content_w)),
+            );
 
-        let workspace = el()
-            .key("main-scroll-frame")
-            .grow(1.0)
-            .min_h(0.0)
-            .min_w(0.0)
-            .h_full()
-            .child(k.scroll_bar(main_scroll));
+        let workspace = if is_compact {
+            el().key("main-scroll-frame")
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .h_full()
+                .fill(theme::stage_fill(k))
+                .child(k.scroll_bar(main_scroll))
+        } else {
+            let stage_fill = theme::stage_fill(k);
+            let dock_w = dock_width(vw, stage_w);
+            let dock = row()
+                .key("player-dock")
+                .pin(Some(0.0), None, Some(0.0), Some(DOCK_INSET))
+                .justify_center()
+                .child(player_bar::floating_player(s, k, viewport, dock_w, &mut overlays));
+            // Page content dissolves into the stage behind the capsule. Paint only: no handlers,
+            // so presses and wheel events pass through to the page.
+            let dock_fade = el()
+                .key("player-dock-fade")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(DOCK_FADE_H)
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, stage_fill.alpha(0.0)),
+                        (0.25, stage_fill.alpha(0.3)),
+                        (0.45, stage_fill.alpha(0.66)),
+                        (0.62, stage_fill.alpha(0.92)),
+                        (1.0, stage_fill.alpha(1.0)),
+                    ],
+                )
+                .a11y_hidden();
+            let clipped = el()
+                .key("main-scroll-clip")
+                .w_full()
+                .h_full()
+                .radius(k.radius.lg)
+                .clip_rounded(k.radius.lg)
+                .child(k.scroll_bar(main_scroll))
+                .child(dock_fade);
+            // The capsule is a sibling of the rounded clip (not inside it), so its floating
+            // shadows are never cut by the stage's clip.
+            k.elevate(
+                el().key("main-scroll-frame")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .radius(k.radius.lg)
+                    .fill(stage_fill)
+                    .child(clipped)
+                    .child(dock),
+                &k.elevation.raised,
+            )
+        };
 
         let mut body = row()
             .key("app-body")
             .grow(1.0)
             .min_h(0.0)
-            .w_full();
-        if !is_compact {
+            .w_full()
+            .pl(inset_l)
+            .pr(inset_r)
+            .pb(inset_r);
+        if sidebar_open {
             body = body.child(sidebar::sidebar(s, cx, k, false));
         }
         body = body.child(workspace);
 
         app_shell = app_shell
-            .child(top_chrome(s, cx, k, is_compact, vw, dark, system_dark))
-            .child(body)
-            .child(player_bar::player_bar(s, k, viewport, &mut overlays));
+            .child(top_chrome(s, cx, k, is_compact, vw, lanes, dark, system_dark))
+            .child(body);
+        if is_compact {
+            // Compact keeps a docked, full-width player below the stage.
+            app_shell = app_shell.child(player_bar::player_bar(s, k, viewport, &mut overlays));
+        }
     }
 
     if is_compact && s.compact_sidebar_open {
@@ -147,156 +287,17 @@ fn compact_sidebar_drawer(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, overlays
     );
 }
 
-fn top_chrome(
-    s: &AppState,
-    cx: &mut Cx<AppState>,
-    k: &Kit,
-    is_compact: bool,
-    viewport_w: f32,
-    dark: bool,
-    system_dark: bool,
-) -> El {
-    let tl_left = (cx.titlebar_inset().max(cx.chrome_insets().leading) + 12.0).max(80.0);
+/// Titlebar search: a filled field the stage's lanes place (centered on the stage on desktop).
+/// ⌘K and `/` focus it (see `main.rs`).
+fn titlebar_search(s: &AppState, k: &Kit, width: Option<f32>) -> El {
     let has_query = !s.search_input.text.is_empty();
-    let show_keybind = viewport_w >= 520.0;
-
-    // Left zone: optional compact drawer toggle, Back/Forward, desktop Muzak mark
-    let zone_gap = if is_compact { 4.0 } else { 6.0 };
-    let mut left_zone = row()
-        .key("chrome-left")
-        .pl(tl_left)
-        .center_y()
-        .gap(zone_gap)
-        .window_drag();
-    if !is_compact {
-        left_zone = left_zone.grow(1.0).min_w(0.0);
-    }
-
-    if is_compact {
-        let sidebar_toggle = IconButton::new(&icons::SIDEBAR)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .label("Toggle sidebar")
-            .help("Toggle Sidebar")
-            .pressed(s.compact_sidebar_open)
-            .on_press(|s: &mut AppState| s.toggle_compact_sidebar())
-            .build(k)
-            .key("compact-sidebar-toggle")
-            .press_scale(theme::PRESS_SCALE_CONTROL)
-            .no_window_drag();
-        left_zone = left_zone.child(sidebar_toggle);
-    }
-
-    let back_btn = IconButton::new(&icons::CHEVRON_LEFT)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .label("Back")
-        .help("Back")
-        .shortcut("cmd+[")
-        .disabled(!s.can_navigate_back())
-        .on_press_tx(|s: &mut AppState, tx| {
-            tx.instant();
-            s.navigate_back();
-        })
-        .build(k)
-        .key("chrome-nav-back")
-        .press_scale(theme::PRESS_SCALE_CONTROL)
-        .no_window_drag();
-
-    let forward_btn = IconButton::new(&icons::CHEVRON_RIGHT)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .label("Forward")
-        .help("Forward")
-        .shortcut("cmd+]")
-        .disabled(!s.can_navigate_forward())
-        .on_press_tx(|s: &mut AppState, tx| {
-            tx.instant();
-            s.navigate_forward();
-        })
-        .build(k)
-        .key("chrome-nav-forward")
-        .press_scale(theme::PRESS_SCALE_CONTROL)
-        .no_window_drag();
-
-    left_zone = left_zone
-        .child(
-            row()
-                .key("chrome-nav-group")
-                .center_y()
-                .gap(2.0)
-                .child(back_btn)
-                .child(forward_btn),
-        );
-
-    if !is_compact {
-        let brand_mark = {
-            let base = el()
-                .key("brand-badge")
-                .size(18.0, 18.0)
-                .radius(4.5)
-                .clip_rounded(4.5);
-            if let Some(px) = s.artwork.brand_icon_pixels() {
-                base.pixels_fit(px, rune::SurfaceFit::Fill)
-            } else {
-                base.center()
-                    .fill(k.c.layer_02)
-                    .child(icon(&icons::MUSIC, 11.0).color(k.c.icon_base))
-            }
-        };
-
-        let mut brand_row = row()
-            .key("chrome-brand")
-            .pl(2.0)
-            .center_y()
-            .gap(6.0)
-            .window_drag()
-            .child(brand_mark)
-            .child(
-                text("Muzak")
-                    .key("brand-title")
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .single_line(),
-            );
-
-        if crate::app_env::is_dev_mode() && viewport_w >= 840.0 {
-            let dev_style = TextStyle {
-                family: k.ty.mono.family,
-                ..TextStyle::new(9.5, 500.0).lh(12.0).tracking(0.4)
-            };
-            brand_row = brand_row.child(
-                row()
-                    .key("brand-dev-badge")
-                    .center_y()
-                    .gap(4.0)
-                    .pl(2.0)
-                    .child(
-                        el().size(5.0, 5.0)
-                            .radius(2.5)
-                            .fill(theme::accent(k))
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text("DEV")
-                            .font(dev_style)
-                            .color(k.c.text_faint)
-                            .single_line(),
-                    ),
-            );
-        }
-
-        left_zone = left_zone.child(brand_row);
-    }
-
-    // Center zone: borderless filled search bar
     let mut search_input = TextInput::new(&s.search_input)
         .plain()
         .label("Search")
-        .placeholder("Search songs, albums, artists...")
+        .placeholder("Search")
         .leading_icon(&icons::SEARCH)
         .leading_icon_size(13.5)
-        .height(28.0)
+        .height(SEARCH_H)
         .width(None)
         .caret_color(theme::accent_text(k))
         .selection_color(theme::accent_soft(k))
@@ -314,21 +315,16 @@ fn top_chrome(
                 tx.instant();
                 s.clear_search();
             });
-    } else if show_keybind {
-        search_input = search_input.trailing(Keybind::new(&["⌘", "K"]).build(k));
+    } else {
+        search_input = search_input
+            .trailing(Keybind::new(&["⌘K"]).variant(KeybindVariant::Ghost).build(k));
     }
 
-    let search_bar = search_input
-        .build(k)
-        .key(SEARCH_INPUT_KEY)
-        .no_window_drag();
+    let field = search_input.build(k).key(SEARCH_INPUT_KEY).no_window_drag();
 
-    let search_slot = el()
-        .key("search-bar-slot")
-        .grow(1.0)
-        .min_w(if is_compact { 60.0 } else { 160.0 })
-        .max_w(if is_compact { 400.0 } else { 420.0 })
-        .h(28.0)
+    let mut slot = el()
+        .key("chrome-search")
+        .h(SEARCH_H)
         .radius(k.radius.md)
         .fill(if s.search_input.focused {
             k.c.layer_02
@@ -336,40 +332,277 @@ fn top_chrome(
             k.c.layer_01
         })
         .no_window_drag()
-        .child(search_bar);
+        .child(field);
+    slot = match width {
+        Some(w) => slot.w(w),
+        None => slot.grow(1.0).min_w(60.0).max_w(SEARCH_W),
+    };
+    slot
+}
 
-    let mut center_zone = row()
-        .key("search-bar-drag-slot")
-        .min_w(0.0)
-        .h_full()
-        .center()
-        .window_drag();
-    center_zone = if is_compact {
-        center_zone.grow(1.0).clip_rounded(0.0).child(search_slot)
-    } else {
-        center_zone.grow(1.2).max_w(420.0).child(search_slot)
+fn nav_buttons(s: &AppState, k: &Kit) -> El {
+    let back_btn = IconButton::new(&icons::CHEVRON_LEFT)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label("Back")
+        .help("Back")
+        .shortcut("cmd+[")
+        .disabled(!s.can_navigate_back())
+        .on_press_tx(|s: &mut AppState, tx| {
+            tx.instant();
+            s.navigate_back();
+        })
+        .build(k)
+        .key("chrome-nav-back")
+        .press_scale(theme::PRESS_SCALE_CONTROL)
+        .no_window_drag();
+
+    let forward_btn = IconButton::new(&icons::CHEVRON_RIGHT)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label("Forward")
+        .help("Forward")
+        .shortcut("cmd+]")
+        .disabled(!s.can_navigate_forward())
+        .on_press_tx(|s: &mut AppState, tx| {
+            tx.instant();
+            s.navigate_forward();
+        })
+        .build(k)
+        .key("chrome-nav-forward")
+        .press_scale(theme::PRESS_SCALE_CONTROL)
+        .no_window_drag();
+
+    row()
+        .key("chrome-nav-group")
+        .center_y()
+        .gap(CHROME_NAV_GAP)
+        .child(back_btn)
+        .child(forward_btn)
+}
+
+fn brand_row(s: &AppState, k: &Kit) -> El {
+    let brand_mark = {
+        let base = el()
+            .key("brand-badge")
+            .size(18.0, 18.0)
+            .radius(5.0)
+            .clip_rounded(5.0);
+        if let Some(px) = s.artwork.brand_icon_pixels() {
+            base.pixels_fit(px, rune::SurfaceFit::Fill)
+        } else {
+            base.center()
+                .fill(k.c.layer_02)
+                .child(icon(&icons::MUSIC, 11.0).color(k.c.icon_base))
+        }
     };
 
+    let mut brand = row()
+        .key("chrome-brand")
+        .center_y()
+        .gap(6.0)
+        .window_drag()
+        .child(brand_mark)
+        .child(
+            text("Muzak")
+                .key("brand-title")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .single_line(),
+        );
+
+    if crate::app_env::is_dev_mode() {
+        brand = brand.child(
+            el().key("brand-dev-badge")
+                .size(5.0, 5.0)
+                .radius(2.5)
+                .fill(theme::accent(k))
+                .help("Dev Build"),
+        );
+    }
+    brand
+}
+
+#[allow(clippy::too_many_arguments)]
+fn top_chrome(
+    s: &AppState,
+    cx: &mut Cx<AppState>,
+    k: &Kit,
+    is_compact: bool,
+    viewport_w: f32,
+    lanes: Lanes,
+    dark: bool,
+    system_dark: bool,
+) -> El {
+    let tl_inset = cx.titlebar_inset().max(cx.chrome_insets().leading);
+    let right_zone = right_cluster(s, k, is_compact, viewport_w, dark, system_dark);
+
+    if is_compact {
+        let tl_left = (tl_inset + 10.0).max(78.0);
+        let sidebar_toggle = IconButton::new(&icons::SIDEBAR)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label("Toggle sidebar")
+            .help("Toggle Sidebar")
+            .shortcut("cmd+\\")
+            .pressed(s.compact_sidebar_open)
+            .on_press(|s: &mut AppState| s.toggle_compact_sidebar())
+            .build(k)
+            .key("compact-sidebar-toggle")
+            .press_scale(theme::PRESS_SCALE_CONTROL)
+            .no_window_drag();
+
+        let left_zone = row()
+            .key("chrome-left")
+            .h_full()
+            .pl(tl_left)
+            .center_y()
+            .gap(4.0)
+            .window_drag()
+            .child(sidebar_toggle)
+            .child(nav_buttons(s, k));
+
+        return row()
+            .key("top-header")
+            .w_full()
+            .h(CHROME_H)
+            .gap(sp::SM)
+            .pr(12.0)
+            .center_y()
+            .fill(k.c.bg_deep)
+            .window_drag()
+            .child(left_zone)
+            .child(
+                row()
+                    .key("chrome-search-lane")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .center()
+                    .window_drag()
+                    .child(titlebar_search(s, k, None)),
+            )
+            .child(right_zone);
+    }
+
+    // Titlebar B. The traffic lights and the sidebar toggle stay together as window controls at
+    // the same x in both sidebar states.
+    let toggle_x = (tl_inset + 14.0).max(CHROME_TOGGLE_MIN_X);
+    let (nav_x, brand_x) = if lanes.sidebar_open {
+        // ‹ › end on the sidebar rows' right edge; the mark starts on the stage content line.
+        (
+            SIDEBAR_W - SIDEBAR_ROW_INSET - CHROME_NAV_W,
+            lanes.stage_x + sp::PAGE_X,
+        )
+    } else {
+        // Sidebar hidden: ‹ › and the mark follow the toggle.
+        let nav_x = toggle_x + CHROME_BTN + 8.0;
+        (nav_x, nav_x + CHROME_NAV_W + 12.0)
+    };
+
+    let sidebar_toggle = IconButton::new(&icons::SIDEBAR)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(if lanes.sidebar_open {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        })
+        .help(if lanes.sidebar_open {
+            "Hide Sidebar"
+        } else {
+            "Show Sidebar"
+        })
+        .shortcut("cmd+\\")
+        .on_press_tx(|s: &mut AppState, tx| {
+            tx.instant();
+            s.sidebar_hidden = !s.sidebar_hidden;
+        })
+        .build(k)
+        .key("chrome-sidebar-toggle")
+        .press_scale(theme::PRESS_SCALE_CONTROL)
+        .no_window_drag();
+
+    let centered = |e: El, x: f32| {
+        row()
+            .pin(Some(x), Some(0.0), None, Some(0.0))
+            .center_y()
+            .child(e)
+    };
+
+    // Search: centered on the stage, as wide as `SEARCH_W` when that clears the mark and the
+    // right cluster.
+    let stage_center = lanes.stage_x + lanes.stage_w * 0.5;
+    let brand_end_est = brand_x + 92.0;
+    let right_start_est = viewport_w - STAGE_INSET - right_cluster_width_est(s, viewport_w);
+    let half_room = (stage_center - brand_end_est - 16.0)
+        .min(right_start_est - 16.0 - stage_center)
+        .max(0.0);
+    let search_w = SEARCH_W.min(half_room * 2.0).max(120.0);
+
+    el().key("top-header")
+        .w_full()
+        .h(CHROME_H)
+        .fill(k.c.bg_deep)
+        .window_drag()
+        .child(centered(sidebar_toggle, toggle_x).key("chrome-toggle-slot"))
+        .child(centered(nav_buttons(s, k), nav_x).key("chrome-nav-slot"))
+        .child(centered(brand_row(s, k), brand_x).key("chrome-left"))
+        .child(
+            centered(
+                titlebar_search(s, k, Some(search_w)),
+                stage_center - search_w * 0.5,
+            )
+            .key("chrome-search-lane"),
+        )
+        .child(
+            right_zone.pin(None, Some(0.0), Some(STAGE_INSET), Some(0.0)),
+        )
+}
+
+/// Rough width of [`right_cluster`], used to keep the centered search field clear of it.
+fn right_cluster_width_est(s: &AppState, viewport_w: f32) -> f32 {
+    let mut w = 24.0 + 8.0 + 24.0; // theme toggle + gap + avatar
+    if s.has_any_connected_provider() || s.is_demo_scene {
+        w += 8.0 + if viewport_w >= 840.0 { 84.0 } else { 18.0 };
+    }
+    if s.playback.error.is_some() && viewport_w >= 1040.0 {
+        w += 8.0 + 180.0;
+    } else if s.playback.status == PlaybackStatus::Buffering {
+        w += 8.0 + 21.0;
+    }
+    w
+}
+
+/// Provider, theme toggle and avatar (plus playback status), ending on the stage's right edge.
+fn right_cluster(
+    s: &AppState,
+    k: &Kit,
+    is_compact: bool,
+    viewport_w: f32,
+    dark: bool,
+    system_dark: bool,
+) -> El {
     // Right zone: minimal ghost controls
     let mut right_zone = row()
         .key("chrome-right")
-        .pr(12.0)
+        .h_full()
         .center_y()
         .justify_end()
-        .gap(zone_gap)
+        .gap(if is_compact { 4.0 } else { 8.0 })
         .window_drag();
-    if !is_compact {
-        right_zone = right_zone.grow(1.0).min_w(0.0);
-    }
 
+    let show_playback_err = if is_compact {
+        viewport_w >= 580.0
+    } else {
+        viewport_w >= 1040.0
+    };
     if let Some(ref err) = s.playback.error {
-        if viewport_w >= 580.0 {
-            let err_max_w = if viewport_w < 860.0 {
+        if show_playback_err {
+            let err_max_w = if is_compact || viewport_w < 1200.0 {
                 120.0
-            } else if viewport_w < 1040.0 {
-                180.0
             } else {
-                240.0
+                180.0
             };
             right_zone = right_zone.child(
                 el().key("header-playback-err")
@@ -447,7 +680,12 @@ fn top_chrome(
                 s.open_accounts_modal();
             });
 
-        if viewport_w >= 640.0 {
+        let show_provider_label = if is_compact {
+            viewport_w >= 640.0
+        } else {
+            viewport_w >= 840.0
+        };
+        if show_provider_label {
             provider_inner = provider_inner.child(
                 text(provider_label)
                     .font(k.ty.small_medium)
@@ -502,6 +740,7 @@ fn top_chrome(
                 .radius(12.0)
                 .center()
                 .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
                 .cursor(Cursor::Pointer)
                 .press_scale(theme::PRESS_SCALE_CONTROL)
                 .no_window_drag()
@@ -517,18 +756,7 @@ fn top_chrome(
 
     right_zone = right_zone.child(theme_toggle).child(avatar_btn);
 
-    row()
-        .key("top-header")
-        .w_full()
-        .h(40.0)
-        .gap(if is_compact { 4.0 } else { sp::SM })
-        .center_y()
-        .fill(k.c.bg_base)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.alpha(k.c.border_muted, 0.5))
-        .window_drag()
-        .child(left_zone)
-        .child(center_zone)
-        .child(right_zone)
+    right_zone
 }
 
 fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
@@ -1024,4 +1252,343 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         .footer(footer)
         .footer_fill(k.c.layer_02)
         .build(k, overlays);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{ElementInfo, Env, Runtime};
+
+    fn test_state() -> AppState {
+        let mut s = AppState::new_with_theme_overrides(None, None);
+        s.artwork.settle_brand_icon_for_test();
+        s.is_demo_scene = true;
+        s
+    }
+
+    fn render_shell(viewport: (f32, f32)) -> Runtime<AppState> {
+        let mut rt = Runtime::new(test_state(), view, viewport, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Demo home: a track is playing (so the now-playing zone and like button render) and the
+    /// page is taller than the window.
+    fn render_demo(viewport: (f32, f32)) -> Runtime<AppState> {
+        let mut st = test_state();
+        st.load_demo_home();
+        let mut rt = Runtime::new(st, view, viewport, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    }
+
+    fn has(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some(key))
+    }
+
+    #[test]
+    fn top_header_height_is_44_across_desktop_and_compact() {
+        for viewport in [(1240.0, 800.0), (640.0, 740.0)] {
+            let rt = render_shell(viewport);
+            let header = find(&rt, "top-header");
+            assert!(
+                (header.rect[3] - 44.0).abs() < 0.5,
+                "viewport={viewport:?}: expected top-header height 44.0, got {:?}",
+                header.rect
+            );
+        }
+    }
+
+    fn render_with(viewport: (f32, f32), sidebar_hidden: bool, demo: bool) -> Runtime<AppState> {
+        let mut st = test_state();
+        if demo {
+            st.load_demo_home();
+        }
+        st.sidebar_hidden = sidebar_hidden;
+        let mut rt = Runtime::new(st, view, viewport, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn right(r: [f32; 4]) -> f32 {
+        r[0] + r[2]
+    }
+
+    fn inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
+        inner[0] >= outer[0] - 0.5
+            && inner[1] >= outer[1] - 0.5
+            && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+            && inner[1] + inner[3] <= outer[1] + outer[3] + 0.5
+    }
+
+    #[test]
+    fn stage_geometry_in_both_sidebar_states() {
+        for vw in [720.0, 900.0, 1280.0] {
+            let vh = 800.0;
+            for hidden in [false, true] {
+                let rt = render_with((vw, vh), hidden, false);
+                let stage = find(&rt, "main-scroll-frame");
+                let expected_x = if hidden { STAGE_INSET } else { SIDEBAR_W };
+                assert!((stage.rect[0] - expected_x).abs() < 0.5, "vw={vw} hidden={hidden}: stage {:?}", stage.rect);
+                assert!((right(stage.rect) - (vw - STAGE_INSET)).abs() < 0.5, "vw={vw} hidden={hidden}: stage right {:?}", stage.rect);
+                assert!(((stage.rect[1] + stage.rect[3]) - (vh - STAGE_INSET)).abs() < 0.5, "vw={vw} hidden={hidden}: stage bottom {:?}", stage.rect);
+                assert!((stage.rect[1] - CHROME_H).abs() < 0.5, "vw={vw} hidden={hidden}: stage top {:?}", stage.rect);
+                assert_eq!(has(&rt, "sidebar-shell"), !hidden, "vw={vw}: sidebar visibility");
+                if !hidden {
+                    let sidebar = find(&rt, "sidebar-shell");
+                    assert!((sidebar.rect[2] - SIDEBAR_W).abs() < 0.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn titlebar_lanes_follow_the_stage_in_both_sidebar_states() {
+        for vw in [900.0, 1280.0] {
+            let open = render_with((vw, 800.0), false, false);
+            let hidden = render_with((vw, 800.0), true, false);
+
+            // The toggle sits at the same x in both states.
+            let t_open = find(&open, "chrome-sidebar-toggle");
+            let t_hidden = find(&hidden, "chrome-sidebar-toggle");
+            assert!((t_open.rect[0] - t_hidden.rect[0]).abs() < 0.5, "vw={vw}: toggle moved {:?} -> {:?}", t_open.rect, t_hidden.rect);
+
+            // Sidebar open: ‹ › end on the sidebar rows' right edge.
+            let nav = find(&open, "chrome-nav-group");
+            let home = find(&open, "nav-home");
+            assert!((right(nav.rect) - right(home.rect)).abs() < 0.5, "vw={vw}: nav right {} vs sidebar row right {}", right(nav.rect), right(home.rect));
+            assert!((right(home.rect) - (SIDEBAR_W - SIDEBAR_ROW_INSET)).abs() < 0.5, "vw={vw}: sidebar row right {:?}", home.rect);
+
+            // The mark starts on the stage content line.
+            for (rt, label) in [(&open, "open"), (&hidden, "hidden")] {
+                let stage = find(rt, "main-scroll-frame");
+                let brand = find(rt, "chrome-brand");
+                let chrome_right = find(rt, "chrome-right");
+                if label == "open" {
+                    assert!((brand.rect[0] - (stage.rect[0] + sp::PAGE_X)).abs() < 0.5, "vw={vw} {label}: brand {:?} stage {:?}", brand.rect, stage.rect);
+                }
+                // The right cluster ends exactly on the stage's right edge.
+                assert!((right(chrome_right.rect) - right(stage.rect)).abs() < 0.5, "vw={vw} {label}: right cluster {:?} vs stage {:?}", chrome_right.rect, stage.rect);
+                // Search is centered on the stage, not the window, and clears its neighbours.
+                let search = find(rt, "chrome-search");
+                let sc = search.rect[0] + search.rect[2] * 0.5;
+                let stc = stage.rect[0] + stage.rect[2] * 0.5;
+                assert!((sc - stc).abs() < 0.5, "vw={vw} {label}: search center {sc} vs stage center {stc}");
+                assert!(search.rect[0] > right(brand.rect), "vw={vw} {label}: search overlaps brand");
+                assert!(right(search.rect) < chrome_right.rect[0].min(find(rt, "chrome-provider-btn").rect[0]), "vw={vw} {label}: search overlaps right cluster");
+                assert!(inside(find(rt, SEARCH_INPUT_KEY).rect, search.rect), "vw={vw} {label}: input outside field");
+            }
+            let search = find(&open, "chrome-search");
+            if vw >= 1280.0 {
+                assert!((search.rect[2] - SEARCH_W).abs() < 0.5, "vw={vw}: search width {:?}", search.rect);
+            }
+
+            // Sidebar hidden: ‹ › and the mark follow the toggle with even steps.
+            let nav_h = find(&hidden, "chrome-nav-group");
+            let brand_h = find(&hidden, "chrome-brand");
+            assert!(nav_h.rect[0] > right(t_hidden.rect), "vw={vw}: hidden nav should follow the toggle");
+            assert!(brand_h.rect[0] > right(nav_h.rect), "vw={vw}: hidden brand should follow ‹ ›");
+            assert!((nav_h.rect[0] - right(t_hidden.rect) - 8.0).abs() < 0.5, "vw={vw}: toggle→nav gap");
+        }
+        // No floating search pill anywhere.
+        assert!(!has(&render_with((1280.0, 800.0), false, true), "search-pill"));
+    }
+
+    #[test]
+    fn compact_viewport_shows_toggle_hides_sidebar_and_full_bleeds_stage() {
+        let rt = render_shell((600.0, 740.0));
+        assert!(has(&rt, "compact-sidebar-toggle"));
+        assert!(!has(&rt, "sidebar-shell"));
+        assert!(has(&rt, "chrome-search"), "compact keeps the titlebar search");
+
+        let stage = find(&rt, "main-scroll-frame");
+        assert!(
+            stage.rect[0].abs() < 0.5 && (stage.rect[2] - 600.0).abs() < 0.5,
+            "expected compact stage full width [0, .., 600], got {:?}",
+            stage.rect
+        );
+        let bar = find(&rt, "player-bar");
+        assert!(bar.rect[1] >= stage.rect[1] + stage.rect[3] - 0.5, "compact player should dock below stage");
+        assert!((bar.rect[2] - 600.0).abs() < 0.5, "compact player should be full width: {:?}", bar.rect);
+    }
+
+    #[test]
+    fn desktop_right_chrome_does_not_overlap_nav_or_search_when_buffering_or_errored() {
+        let mut cases: Vec<(AppState, (f32, f32), &str)> = Vec::new();
+        for viewport in [(800.0, 740.0), (840.0, 740.0)] {
+            let mut st = test_state();
+            st.playback.status = PlaybackStatus::Buffering;
+            cases.push((st, viewport, "header-buffering-pill"));
+        }
+        let mut st = test_state();
+        st.playback.error = Some("Audio stream interrupted".into());
+        cases.push((st, (1040.0, 800.0), "header-playback-err"));
+
+        for (state, viewport, status_key) in cases {
+            let mut rt = Runtime::new(state, view, viewport, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let nav_group = find(&rt, "chrome-nav-group");
+            let search = find(&rt, "chrome-search");
+            let status = find(&rt, status_key);
+            let provider_btn = find(&rt, "chrome-provider-btn");
+            let right_min_x = status.rect[0].min(provider_btn.rect[0]);
+            assert!(right(nav_group.rect) <= right_min_x + 0.5, "{viewport:?} {status_key}: nav overlaps status");
+            assert!(right(search.rect) <= right_min_x + 0.5, "{viewport:?} {status_key}: search ({:?}) overlaps status ({:?})", search.rect, status.rect);
+        }
+    }
+
+    const CAPSULE_CONTROLS: [&str; 15] = [
+        "player-meta",
+        "player-title",
+        "player-like",
+        "transport-shuffle",
+        "transport-prev",
+        "transport-play-pause",
+        "transport-next",
+        "transport-repeat",
+        "player-scrub-wrap",
+        "time-elapsed",
+        "time-duration",
+        "player-eq-toggle",
+        "player-queue-toggle",
+        "player-speakers-toggle",
+        "player-mute",
+    ];
+
+    #[test]
+    fn capsule_width_centering_and_controls() {
+        for vw in [720.0, 900.0, 1280.0] {
+            for hidden in [false, true] {
+                let rt = render_with((vw, 800.0), hidden, true);
+                let stage = find(&rt, "main-scroll-frame");
+                let capsule = find(&rt, "player-bar");
+                let ctx = format!("vw={vw} hidden={hidden}");
+
+                // Width: ~660 at ≥ 900 (bounded by the stage), stage − 24 below 900.
+                let expected_w = if vw < DOCK_GROW_BELOW_VW {
+                    stage.rect[2] - DOCK_INSET * 2.0
+                } else {
+                    DOCK_W.min(stage.rect[2] - DOCK_INSET * 2.0)
+                };
+                assert!((capsule.rect[2] - expected_w).abs() < 0.5, "{ctx}: capsule width {} expected {expected_w}", capsule.rect[2]);
+                if vw >= 1280.0 {
+                    assert!((capsule.rect[2] - DOCK_W).abs() < 0.5, "{ctx}: capsule should be 660 wide");
+                }
+                // Centered in the stage, 12pt above its bottom, 56pt tall.
+                let cap_c = capsule.rect[0] + capsule.rect[2] * 0.5;
+                let stage_c = stage.rect[0] + stage.rect[2] * 0.5;
+                assert!((cap_c - stage_c).abs() < 0.5, "{ctx}: capsule not centered: {cap_c} vs {stage_c}");
+                let gap_b = (stage.rect[1] + stage.rect[3]) - (capsule.rect[1] + capsule.rect[3]);
+                assert!((gap_b - DOCK_INSET).abs() < 0.5, "{ctx}: capsule bottom gap {gap_b}");
+                assert!((capsule.rect[3] - DOCK_H).abs() < 0.5, "{ctx}: capsule height {:?}", capsule.rect);
+                assert!(inside(capsule.rect, stage.rect), "{ctx}: capsule outside stage");
+
+                // Every control is present, visible and inside the capsule.
+                let mut keys: Vec<&str> = CAPSULE_CONTROLS.to_vec();
+                if capsule.rect[2] >= 600.0 {
+                    keys.push("player-volume-wrap");
+                }
+                for key in keys {
+                    let e = find(&rt, key);
+                    assert!(e.rect[2] > 0.5 && e.rect[3] > 0.5, "{ctx}: {key} collapsed: {:?}", e.rect);
+                    assert!(inside(e.rect, capsule.rect), "{ctx}: {key} {:?} outside capsule {:?}", e.rect, capsule.rect);
+                }
+
+                // The three groups never overlap; the title keeps readable room.
+                let left = find(&rt, "player-left");
+                let center = find(&rt, "player-center");
+                let rgt = find(&rt, "player-right");
+                assert!(right(left.rect) <= center.rect[0] + 0.5, "{ctx}: left {:?} overlaps center {:?}", left.rect, center.rect);
+                assert!(right(center.rect) <= rgt.rect[0] + 0.5, "{ctx}: center {:?} overlaps right {:?}", center.rect, rgt.rect);
+                assert!(right(find(&rt, "transport-timeline").rect) <= rgt.rect[0] + 0.5, "{ctx}: timeline overlaps right controls");
+                for key in ["player-eq-toggle", "player-queue-toggle", "player-speakers-toggle", "player-mute"] {
+                    let e = find(&rt, key);
+                    assert!(inside(e.rect, rgt.rect), "{ctx}: {key} {:?} spills out of the right group {:?}", e.rect, rgt.rect);
+                }
+                assert!(inside(find(&rt, "transport-buttons").rect, center.rect), "{ctx}: transport buttons spill out of the center");
+                assert!(find(&rt, "player-title").rect[2] >= 60.0, "{ctx}: title squeezed");
+            }
+        }
+    }
+
+    #[test]
+    fn capsule_radius_and_art_are_concentric() {
+        assert!((DOCK_R - 12.0).abs() < f32::EPSILON);
+        assert!((DOCK_R - (DOCK_ART_R + DOCK_PAD)).abs() < f32::EPSILON);
+        let rt = render_with((1280.0, 800.0), false, true);
+        let capsule = find(&rt, "player-bar");
+        let art = find(&rt, "player-art");
+        assert!((art.rect[0] - capsule.rect[0] - DOCK_PAD).abs() < 0.5, "art x inset {:?} in {:?}", art.rect, capsule.rect);
+        assert!((art.rect[1] - capsule.rect[1] - DOCK_PAD).abs() < 0.5, "art y inset {:?} in {:?}", art.rect, capsule.rect);
+        assert!((art.rect[2] - DOCK_ART).abs() < 0.5 && (art.rect[3] - DOCK_ART).abs() < 0.5, "art size {:?}", art.rect);
+        assert!((capsule.radius - DOCK_R).abs() < 0.5, "capsule radius {}", capsule.radius);
+        assert!((art.radius - DOCK_ART_R).abs() < 0.5, "art radius {}", art.radius);
+
+        // Material: exactly the kit's floating elevation, and the stage keeps `raised`.
+        let k = theme::kit_for(&rt.state.theme_id, rt.state.effective_dark(true));
+        let floating: Vec<rune::Shadow> = k.shadow_layers(&k.elevation.floating).collect();
+        let cap_pose = rt.presented_pose("player-bar").expect("capsule pose");
+        assert_eq!(cap_pose.shadows(), &floating[..], "capsule shadows must be k.elevation.floating");
+        let raised: Vec<rune::Shadow> = k.shadow_layers(&k.elevation.raised).collect();
+        let stage_pose = rt.presented_pose("main-scroll-frame").expect("stage pose");
+        assert_eq!(stage_pose.shadows(), &raised[..], "stage shadows must be k.elevation.raised");
+        assert!((find(&rt, "main-scroll-frame").radius - k.radius.lg).abs() < 0.5, "stage radius");
+    }
+
+    #[test]
+    fn floating_capsule_takes_pointer_and_wheel_input_and_fade_passes_through() {
+        use rune::Pick;
+        for viewport in [(1280.0, 800.0), (720.0, 740.0)] {
+            let (vw, _) = viewport;
+            let mut rt = render_demo(viewport);
+            let capsule = find(&rt, "player-bar");
+
+            // A point in the capsule's own padding (no control under it).
+            let (x, y) = (capsule.rect[0] + 3.0, capsule.rect[1] + capsule.rect[3] - 3.0);
+            let picked = rt
+                .element_at_with(x, y, Pick::new().interactive(true))
+                .unwrap_or_else(|| panic!("vw={vw}: nothing interactive under the capsule"));
+            assert!(picked.path().contains("player-bar"), "vw={vw}: press on capsule padding lands on {:?}", picked.key());
+
+            let content_y = |rt: &Runtime<AppState>| find(rt, "main-scroll-content").rect[1];
+            let before = content_y(&rt);
+            rt.wheel(x, y, -200.0);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!((content_y(&rt) - before).abs() < 0.5, "vw={vw}: wheel over capsule scrolled the page");
+
+            // Beside the capsule, inside the fade band, the page still scrolls.
+            let stage = find(&rt, "main-scroll-frame");
+            let fade = find(&rt, "player-dock-fade");
+            assert!(inside(fade.rect, stage.rect), "vw={vw}: dock fade {:?} outside stage", fade.rect);
+            rt.wheel(stage.rect[0] + 4.0, capsule.rect[1] - 8.0, -200.0);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(content_y(&rt) < before - 1.0, "vw={vw}: wheel over the dock fade should scroll the page");
+        }
+    }
+
+    #[test]
+    fn sidebar_toggle_and_shortcut_state() {
+        let mut st = test_state();
+        st.compact_layout.set(false);
+        st.toggle_sidebar();
+        assert!(st.sidebar_hidden);
+        st.toggle_sidebar();
+        assert!(!st.sidebar_hidden);
+        st.compact_layout.set(true);
+        st.toggle_sidebar();
+        assert!(st.compact_sidebar_open && !st.sidebar_hidden, "compact routes to the drawer");
+    }
 }
