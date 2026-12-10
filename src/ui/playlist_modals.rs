@@ -279,7 +279,7 @@ pub fn create_playlist_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         })
         .build(k)
         .key("create-playlist-cancel")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let submit_btn = Button::new(if is_submitting {
         "Creating..."
@@ -295,7 +295,7 @@ pub fn create_playlist_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     })
     .build(k)
     .key("create-playlist-submit")
-    .press_scale(0.97);
+    .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let footer_actions = row()
         .key("create-playlist-footer-actions")
@@ -442,7 +442,7 @@ pub fn add_to_playlist_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     if !is_any_submitting {
         new_row = k
             .focus_ring(k.interactive(new_row), 2.0, 1.0)
-            .press_scale(0.985)
+            .press_scale(theme::PRESS_SCALE_ROW)
             .cursor(Cursor::Pointer)
             .on_press_tx(|s: &mut AppState, tx| {
                 tx.instant();
@@ -572,7 +572,7 @@ pub fn add_to_playlist_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                 let track_clone = track_for_add.clone();
                 item_row = k
                     .focus_ring(k.interactive(item_row), 2.0, 1.0)
-                    .press_scale(0.985)
+                    .press_scale(theme::PRESS_SCALE_ROW)
                     .cursor(Cursor::Pointer)
                     .on_press_tx(move |s: &mut AppState, tx| {
                         s.add_track_to_playlist(pl_clone.clone(), track_clone.clone(), tx);
@@ -616,7 +616,7 @@ pub fn add_to_playlist_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         })
         .build(k)
         .key("add-to-playlist-cancel")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let footer = row()
         .key("add-to-playlist-footer")

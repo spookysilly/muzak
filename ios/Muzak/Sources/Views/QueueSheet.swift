@@ -3,6 +3,7 @@ import SwiftUI
 struct QueueSheet: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .body) private var artworkSize: CGFloat = 40
 
     var body: some View {
         NavigationStack {
@@ -12,7 +13,7 @@ struct QueueSheet: View {
                         queueRow(track: current, isCurrent: true)
                     } header: {
                         Text("Now Playing")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                     }
                     .listRowBackground(MuzakTheme.activeRowFill)
@@ -43,10 +44,10 @@ struct QueueSheet: View {
                         }
                     } header: {
                         Text("Up Next")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                     }
-                    .listRowBackground(MuzakTheme.surface)
+                    .listRowBackground(MuzakTheme.surfaceElevated)
                 }
             }
             .listStyle(.insetGrouped)
@@ -70,7 +71,7 @@ struct QueueSheet: View {
                         Button("Done") {
                             dismiss()
                         }
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(MuzakTheme.accent)
                     }
                 }
@@ -79,30 +80,42 @@ struct QueueSheet: View {
     }
 
     private func queueRow(track: Track, isCurrent: Bool) -> some View {
-        HStack(spacing: 12) {
+        let clampedArt = min(artworkSize, 56)
+        return HStack(spacing: 12) {
             ArtworkView(
                 urlString: track.thumbnailUrl,
                 titleSeed: track.title,
-                size: 40,
+                size: clampedArt,
                 cornerRadius: 8
             )
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(isCurrent ? MuzakTheme.accent : MuzakTheme.inkPrimary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isCurrent ? MuzakTheme.ember : MuzakTheme.inkPrimary)
                     .lineLimit(1)
                 Text(track.artist)
-                    .font(.system(size: 12.5))
+                    .font(.caption)
                     .foregroundStyle(MuzakTheme.inkMuted)
                     .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 8)
+            if isCurrent {
+                ActiveQueueBarsView(player: appState.player)
+            }
             if !track.displayDuration.isEmpty {
                 Text(track.displayDuration)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(MuzakTheme.inkSubtle)
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+private struct ActiveQueueBarsView: View {
+    @ObservedObject var player: AudioPlayerController
+
+    var body: some View {
+        NowPlayingBarsView(isPlaying: player.isPlaying, color: MuzakTheme.ember, size: 14)
     }
 }

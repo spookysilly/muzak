@@ -9,13 +9,14 @@ pub mod theme_picker;
 pub mod toast;
 pub mod views;
 
-use rune::{Anim, Cx, Edge, El, ScrollSpec, Transition, col, el, row, text};
+use rune::{Anim, Cursor, Curve, Cx, Edge, El, ScrollSpec, TextStyle, Transition, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton,
     IconButtonVariant, Keybind, Kit, SegmentedControl, Spinner, TextArea, TextInput,
+    TooltipAppearance, TooltipStyle,
 };
 
-use crate::models::{AudioQuality, PlaybackStatus};
+use crate::models::{AudioQuality, MusicProvider, PlaybackStatus};
 #[cfg(target_os = "macos")]
 use crate::settings::YouTubePlaybackBackend;
 use crate::state::AppState;
@@ -26,12 +27,17 @@ pub const COOKIE_INPUT_KEY: &str = "cookie-input";
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.artwork.begin_render();
-    let dark = s.effective_dark(cx.system_dark());
+    let system_dark = cx.system_dark();
+    let dark = s.effective_dark(system_dark);
     let k = theme::kit_for(&s.theme_id, dark);
+    cx.help_look(TooltipStyle::from_kit(k, TooltipAppearance::Compact).help_look());
+
     let viewport = cx.window_size();
     let (vw, vh) = viewport;
     let is_mini = vh < 250.0 || (vw < 460.0 && vh < 360.0);
     let is_compact = !is_mini && vw < 720.0;
+
+    let mut overlays = Vec::new();
 
     let mut app_shell = col()
         .key("app-root")
@@ -47,10 +53,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         });
 
     if is_mini {
-        app_shell = app_shell.child(player_bar::mini_player(s, cx, k, viewport));
+        app_shell = app_shell.child(player_bar::mini_player(s, cx, k, viewport, &mut overlays));
     } else {
         let page_x = if is_compact { 16.0 } else { sp::PAGE_X };
-        let sidebar_w = if is_compact { 0.0 } else { 228.0 };
+        let sidebar_w = if is_compact { 0.0 } else { 224.0 };
         let content_w = (vw - sidebar_w - page_x * 2.0).max(0.0);
 
         let main_scroll = col()
@@ -63,21 +69,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .scroll_edge_fade(12.0)
             .child(views::active_view(s, k, is_compact, content_w));
 
-        let workspace = col()
-            .key("workspace")
+        let workspace = el()
+            .key("main-scroll-frame")
             .grow(1.0)
-            .min_w(0.0)
             .min_h(0.0)
+            .min_w(0.0)
             .h_full()
-            .child(top_header(s, cx, k, is_compact, vw))
-            .child(
-                el().key("main-scroll-frame")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .min_w(0.0)
-                    .w_full()
-                    .child(k.scroll_bar(main_scroll)),
-            );
+            .child(k.scroll_bar(main_scroll));
 
         let mut body = row()
             .key("app-body")
@@ -85,23 +83,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .w_full();
         if !is_compact {
-            body = body.child(sidebar::sidebar(s, cx, k));
+            body = body.child(sidebar::sidebar(s, cx, k, false));
         }
         body = body.child(workspace);
 
         app_shell = app_shell
+            .child(top_chrome(s, cx, k, is_compact, vw, dark, system_dark))
             .child(body)
-            .child(player_bar::player_bar(s, k, vw));
+            .child(player_bar::player_bar(s, k, viewport, &mut overlays));
     }
 
-    let mut overlays = Vec::new();
     if is_compact && s.compact_sidebar_open {
         compact_sidebar_drawer(s, cx, k, &mut overlays);
     }
     accounts_modal(s, k, &mut overlays);
     theme_picker::dialog(s, k, dark, &mut overlays);
-    eq_panel::dialog(s, k, viewport, &mut overlays);
-    speaker_picker::dialog(s, k, viewport, &mut overlays);
     playlist_modals::create_playlist_dialog(s, k, &mut overlays);
     playlist_modals::add_to_playlist_dialog(s, k, &mut overlays);
     clipboard_offer::overlay(s, k, viewport, &mut overlays);
@@ -112,14 +108,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn compact_sidebar_drawer(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, overlays: &mut Vec<El>) {
+    let drawer_enter = Curve::tween(0.20, theme::STRONG_EASE_OUT);
+    let drawer_exit = Curve::tween(0.15, theme::STRONG_EASE_OUT);
+
     overlays.push(
         el().key("compact-sidebar-scrim")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .fill(k.c.scrim)
-            .token_motion(k.motion.overlay)
             .transition(Transition::opacity())
+            .transition_motion(drawer_enter, drawer_exit)
             .a11y_hidden(),
     );
 
@@ -130,10 +129,10 @@ fn compact_sidebar_drawer(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, overlays
             .w(232.0)
             .h_full()
             .fill(k.c.bg_deep)
-            .token_motion(k.motion.overlay)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01))
+            .transition_motion(drawer_enter, drawer_exit)
             .modal(true, |s: &mut AppState| s.close_compact_sidebar())
-            .child(sidebar::sidebar(s, cx, k).w_full().h_full()),
+            .child(sidebar::sidebar(s, cx, k, true).w_full().h_full()),
         &k.elevation.overlay,
     );
 
@@ -148,22 +147,156 @@ fn compact_sidebar_drawer(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, overlays
     );
 }
 
-fn top_header(
+fn top_chrome(
     s: &AppState,
     cx: &mut Cx<AppState>,
     k: &Kit,
     is_compact: bool,
     viewport_w: f32,
+    dark: bool,
+    system_dark: bool,
 ) -> El {
+    let tl_left = (cx.titlebar_inset().max(cx.chrome_insets().leading) + 12.0).max(80.0);
     let has_query = !s.search_input.text.is_empty();
-    let show_keybind = viewport_w >= 460.0;
+    let show_keybind = viewport_w >= 520.0;
 
+    // Left zone: optional compact drawer toggle, Back/Forward, desktop Muzak mark
+    let zone_gap = if is_compact { 4.0 } else { 6.0 };
+    let mut left_zone = row()
+        .key("chrome-left")
+        .pl(tl_left)
+        .center_y()
+        .gap(zone_gap)
+        .window_drag();
+    if !is_compact {
+        left_zone = left_zone.grow(1.0).min_w(0.0);
+    }
+
+    if is_compact {
+        let sidebar_toggle = IconButton::new(&icons::SIDEBAR)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label("Toggle sidebar")
+            .help("Toggle Sidebar")
+            .pressed(s.compact_sidebar_open)
+            .on_press(|s: &mut AppState| s.toggle_compact_sidebar())
+            .build(k)
+            .key("compact-sidebar-toggle")
+            .press_scale(theme::PRESS_SCALE_CONTROL)
+            .no_window_drag();
+        left_zone = left_zone.child(sidebar_toggle);
+    }
+
+    let back_btn = IconButton::new(&icons::CHEVRON_LEFT)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Back")
+        .help("Back")
+        .shortcut("cmd+[")
+        .disabled(!s.can_navigate_back())
+        .on_press_tx(|s: &mut AppState, tx| {
+            tx.instant();
+            s.navigate_back();
+        })
+        .build(k)
+        .key("chrome-nav-back")
+        .press_scale(theme::PRESS_SCALE_CONTROL)
+        .no_window_drag();
+
+    let forward_btn = IconButton::new(&icons::CHEVRON_RIGHT)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Forward")
+        .help("Forward")
+        .shortcut("cmd+]")
+        .disabled(!s.can_navigate_forward())
+        .on_press_tx(|s: &mut AppState, tx| {
+            tx.instant();
+            s.navigate_forward();
+        })
+        .build(k)
+        .key("chrome-nav-forward")
+        .press_scale(theme::PRESS_SCALE_CONTROL)
+        .no_window_drag();
+
+    left_zone = left_zone
+        .child(
+            row()
+                .key("chrome-nav-group")
+                .center_y()
+                .gap(2.0)
+                .child(back_btn)
+                .child(forward_btn),
+        );
+
+    if !is_compact {
+        let brand_mark = {
+            let base = el()
+                .key("brand-badge")
+                .size(18.0, 18.0)
+                .radius(4.5)
+                .clip_rounded(4.5);
+            if let Some(px) = s.artwork.brand_icon_pixels() {
+                base.pixels_fit(px, rune::SurfaceFit::Fill)
+            } else {
+                base.center()
+                    .fill(k.c.layer_02)
+                    .child(icon(&icons::MUSIC, 11.0).color(k.c.icon_base))
+            }
+        };
+
+        let mut brand_row = row()
+            .key("chrome-brand")
+            .pl(2.0)
+            .center_y()
+            .gap(6.0)
+            .window_drag()
+            .child(brand_mark)
+            .child(
+                text("Muzak")
+                    .key("brand-title")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .single_line(),
+            );
+
+        if crate::app_env::is_dev_mode() && viewport_w >= 840.0 {
+            let dev_style = TextStyle {
+                family: k.ty.mono.family,
+                ..TextStyle::new(9.5, 500.0).lh(12.0).tracking(0.4)
+            };
+            brand_row = brand_row.child(
+                row()
+                    .key("brand-dev-badge")
+                    .center_y()
+                    .gap(4.0)
+                    .pl(2.0)
+                    .child(
+                        el().size(5.0, 5.0)
+                            .radius(2.5)
+                            .fill(theme::accent(k))
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text("DEV")
+                            .font(dev_style)
+                            .color(k.c.text_faint)
+                            .single_line(),
+                    ),
+            );
+        }
+
+        left_zone = left_zone.child(brand_row);
+    }
+
+    // Center zone: borderless filled search bar
     let mut search_input = TextInput::new(&s.search_input)
+        .plain()
         .label("Search")
         .placeholder("Search songs, albums, artists...")
         .leading_icon(&icons::SEARCH)
-        .leading_icon_size(14.0)
-        .height(34.0)
+        .leading_icon_size(13.5)
+        .height(28.0)
         .width(None)
         .caret_color(theme::accent_text(k))
         .selection_color(theme::accent_soft(k))
@@ -190,87 +323,60 @@ fn top_header(
         .key(SEARCH_INPUT_KEY)
         .no_window_drag();
 
-    let mut header = row()
-        .key("top-header")
-        .w_full()
-        .h(56.0)
-        .center_y()
-        .fill(k.c.bg_base)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+    let search_slot = el()
+        .key("search-bar-slot")
+        .grow(1.0)
+        .min_w(if is_compact { 60.0 } else { 160.0 })
+        .max_w(if is_compact { 400.0 } else { 420.0 })
+        .h(28.0)
+        .radius(k.radius.md)
+        .fill(if s.search_input.focused {
+            k.c.layer_02
+        } else {
+            k.c.layer_01
+        })
+        .no_window_drag()
+        .child(search_bar);
+
+    let mut center_zone = row()
+        .key("search-bar-drag-slot")
+        .min_w(0.0)
+        .h_full()
+        .center()
         .window_drag();
-
-    if is_compact {
-        let tl_left = (cx.titlebar_inset().max(cx.chrome_insets().leading) + 12.0).max(88.0);
-        let sidebar_toggle = IconButton::new(&icons::SIDEBAR)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .label("Toggle sidebar")
-            .pressed(s.compact_sidebar_open)
-            .on_press(|s: &mut AppState| {
-                s.toggle_compact_sidebar();
-            })
-            .build(k)
-            .key("compact-sidebar-toggle")
-            .press_scale(0.95)
-            .no_window_drag();
-
-        let search_slot = row()
-            .key("search-bar-drag-slot")
-            .grow(1.0)
-            .min_w(120.0)
-            .h_full()
-            .center_y()
-            .window_drag()
-            .child(
-                el().key("search-bar-slot")
-                    .grow(1.0)
-                    .min_w(120.0)
-                    .max_w(420.0)
-                    .no_window_drag()
-                    .child(search_bar),
-            );
-
-        header = header
-            .pl(tl_left)
-            .pr(16.0)
-            .gap(sp::SM)
-            .child(sidebar_toggle)
-            .child(search_slot);
+    center_zone = if is_compact {
+        center_zone.grow(1.0).clip_rounded(0.0).child(search_slot)
     } else {
-        let search_slot = row()
-            .key("search-bar-drag-slot")
-            .grow(1.0)
-            .min_w(160.0)
-            .h_full()
-            .center_y()
-            .window_drag()
-            .child(
-                el().key("search-bar-slot")
-                    .grow(1.0)
-                    .min_w(160.0)
-                    .max_w(420.0)
-                    .no_window_drag()
-                    .child(search_bar),
-            );
+        center_zone.grow(1.2).max_w(420.0).child(search_slot)
+    };
 
-        header = header
-            .px(sp::PAGE_X)
-            .gap(sp::MD)
-            .child(search_slot);
+    // Right zone: minimal ghost controls
+    let mut right_zone = row()
+        .key("chrome-right")
+        .pr(12.0)
+        .center_y()
+        .justify_end()
+        .gap(zone_gap)
+        .window_drag();
+    if !is_compact {
+        right_zone = right_zone.grow(1.0).min_w(0.0);
     }
 
     if let Some(ref err) = s.playback.error {
-        if !is_compact || viewport_w >= 440.0 {
-            let err_max_w = if is_compact {
-                140.0
-            } else if viewport_w < 860.0 {
-                220.0
+        if viewport_w >= 580.0 {
+            let err_max_w = if viewport_w < 860.0 {
+                120.0
+            } else if viewport_w < 1040.0 {
+                180.0
             } else {
-                300.0
+                240.0
             };
-            header = header.child(
+            right_zone = right_zone.child(
                 el().key("header-playback-err")
+                    .shrink()
+                    .min_w(0.0)
                     .max_w(err_max_w)
+                    .clip_rounded(k.radius.xs)
                     .no_window_drag()
                     .child(
                         Badge::new(err.clone())
@@ -281,19 +387,148 @@ fn top_header(
             );
         }
     } else if s.playback.status == PlaybackStatus::Buffering {
-        let mut pill = row()
-            .key("header-buffering-pill")
-            .center_y()
-            .gap(6.0)
-            .no_window_drag()
-            .child(Spinner::new().size(13.0).color(theme::accent_icon(k)).build(k));
-        if viewport_w >= 480.0 {
-            pill = pill.child(Badge::new("Buffering").variant(BadgeVariant::Subtle).build(k));
-        }
-        header = header.child(pill);
+        right_zone = right_zone.child(
+            row()
+                .key("header-buffering-pill")
+                .center_y()
+                .px(4.0)
+                .help("Buffering")
+                .no_window_drag()
+                .child(Spinner::new().size(13.0).color(k.c.icon_muted).build(k)),
+        );
     }
 
-    header
+    if s.has_any_connected_provider() || s.is_demo_scene {
+        let display_provider = if s.has_multiple_connected_providers() || s.is_demo_scene {
+            s.active_provider
+        } else if s.spotify_authenticated {
+            MusicProvider::Spotify
+        } else {
+            MusicProvider::YouTubeMusic
+        };
+        let is_expired = display_provider == MusicProvider::YouTubeMusic
+            && s.auth.is_some()
+            && s.ytm_session_expired;
+        let dot_color = if is_expired {
+            k.c.danger.icon
+        } else {
+            k.c.success.icon
+        };
+        let provider_label = display_provider.short_label();
+        let tooltip = if is_expired {
+            "YouTube Music session expired — Manage Accounts"
+        } else {
+            "Connected Services & Accounts"
+        };
+
+        let mut provider_inner = row()
+            .key("chrome-provider-btn")
+            .role("button")
+            .label(format!("{provider_label} connected"))
+            .help(tooltip)
+            .focusable(true)
+            .press_on_return()
+            .h(26.0)
+            .px(6.0)
+            .gap(6.0)
+            .center_y()
+            .radius(k.radius.md)
+            .cursor(Cursor::Pointer)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
+            .no_window_drag()
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(dot_color)
+                    .a11y_hidden(),
+            )
+            .on_press_tx(|s: &mut AppState, tx| {
+                tx.instant();
+                s.open_accounts_modal();
+            });
+
+        if viewport_w >= 640.0 {
+            provider_inner = provider_inner.child(
+                text(provider_label)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .single_line()
+                    .a11y_hidden(),
+            );
+        }
+
+        right_zone = right_zone.child(k.focus_ring(k.interactive(provider_inner), 2.0, 1.0));
+    }
+
+    let theme_toggle_label = if dark {
+        "Switch to Light Mode"
+    } else {
+        "Switch to Dark Mode"
+    };
+    let theme_toggle = IconButton::new(if dark { &icons::SUN } else { &icons::MOON })
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(theme_toggle_label)
+        .help(theme_toggle_label)
+        .on_press_tx(move |s: &mut AppState, tx| {
+            tx.instant();
+            s.toggle_light_dark(system_dark, tx);
+        })
+        .build(k)
+        .key("chrome-theme-toggle")
+        .press_scale(theme::PRESS_SCALE_CONTROL)
+        .no_window_drag();
+
+    let avatar_content = if s.is_signing_in_spotify && !s.has_any_connected_provider() {
+        Spinner::new().size(12.0).color(k.c.icon_muted).build(k)
+    } else if let Some(initial) = s.profile_avatar_initial() {
+        text(initial)
+            .font(k.ty.small_medium)
+            .color(k.c.text_base)
+            .single_line()
+    } else {
+        icon(&icons::USER, 13.0).color(k.c.icon_muted)
+    };
+
+    let avatar_btn = k.focus_ring(
+        k.interactive(
+            el().key("chrome-avatar-btn")
+                .role("button")
+                .label(s.profile_footer_label())
+                .help("Accounts & Settings")
+                .focusable(true)
+                .press_on_return()
+                .size(24.0, 24.0)
+                .radius(12.0)
+                .center()
+                .fill(k.c.layer_02)
+                .cursor(Cursor::Pointer)
+                .press_scale(theme::PRESS_SCALE_CONTROL)
+                .no_window_drag()
+                .child(avatar_content.a11y_hidden())
+                .on_press_tx(|s: &mut AppState, tx| {
+                    tx.instant();
+                    s.open_accounts_modal();
+                }),
+        ),
+        2.0,
+        1.0,
+    );
+
+    right_zone = right_zone.child(theme_toggle).child(avatar_btn);
+
+    row()
+        .key("top-header")
+        .w_full()
+        .h(40.0)
+        .gap(if is_compact { 4.0 } else { sp::SM })
+        .center_y()
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.alpha(k.c.border_muted, 0.5))
+        .window_drag()
+        .child(left_zone)
+        .child(center_zone)
+        .child(right_zone)
 }
 
 fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
@@ -328,7 +563,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                     })
                     .build(k)
                     .key("accounts-ytm-update")
-                    .press_scale(0.97),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             );
         }
         ytm_actions = ytm_actions.child(
@@ -338,7 +573,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                 .on_press(|s: &mut AppState| s.sign_out())
                 .build(k)
                 .key("accounts-ytm-sign-out")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     } else if !s.ytm_cookie_editor_open {
         ytm_actions = ytm_actions.child(
@@ -351,7 +586,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                 })
                 .build(k)
                 .key("accounts-ytm-connect")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
 
@@ -476,7 +711,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                     })
                     .build(k)
                     .key("auth-cancel")
-                    .press_scale(0.97),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             )
             .child(
                 Button::new("Save Cookie")
@@ -485,7 +720,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                     .on_press(|s: &mut AppState| s.save_auth_cookie())
                     .build(k)
                     .key("auth-save")
-                    .press_scale(0.97),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             );
 
         ytm_card = ytm_card.child(editor_actions);
@@ -537,7 +772,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
             .on_press(|s: &mut AppState| s.sign_out_spotify())
             .build(k)
             .key("accounts-spotify-sign-out")
-            .press_scale(0.97)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
     } else if s.is_signing_in_spotify {
         Button::new("Cancel")
             .variant(ButtonVariant::Neutral)
@@ -545,7 +780,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
             .on_press(|s: &mut AppState| s.cancel_spotify_sign_in())
             .build(k)
             .key("accounts-spotify-cancel")
-            .press_scale(0.97)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
     } else {
         Button::new("Sign In")
             .variant(ButtonVariant::Submit)
@@ -553,7 +788,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
             .on_press(|s: &mut AppState| s.start_spotify_sign_in())
             .build(k)
             .key("accounts-spotify-sign-in")
-            .press_scale(0.97)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
     };
 
     let spotify_header = row()
@@ -658,7 +893,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                     .on_press(|s: &mut AppState| s.open_webkit_login_window())
                     .build(k)
                     .key("accounts-ytm-webkit-signin")
-                    .press_scale(0.97),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             );
 
         col()
@@ -748,7 +983,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                 })
                 .build(k)
                 .key("accounts-appearance")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         )
         .child(Keybind::new(&["⌘", ","]).build(k));
 
@@ -770,7 +1005,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         })
         .build(k)
         .key("accounts-done")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let footer = row()
         .key("accounts-modal-footer")

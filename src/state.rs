@@ -70,6 +70,14 @@ struct PendingQueuePrebuffer {
     ready_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
 #[derive(Clone, Debug)]
 pub struct NavSnapshot {
     pub tab: NavTab,
@@ -241,6 +249,7 @@ pub struct AppState {
     pub active_tab: NavTab,
     pub previous_tab: NavTab,
     nav_history: Vec<NavSnapshot>,
+    nav_forward: Vec<NavSnapshot>,
     ytm_cache: ProviderViewCache,
     spotify_cache: ProviderViewCache,
 
@@ -294,6 +303,8 @@ pub struct AppState {
     pub queue_sources: Vec<QueueSource>,
     pub queue_index: Option<usize>,
     pub current_track_source: Option<QueueSource>,
+    pub shuffle_enabled: bool,
+    pub repeat_mode: RepeatMode,
     queue_seq: u64,
     pub playback: PlaybackSnapshot,
     pub scrub_preview_secs: Option<f64>,
@@ -362,12 +373,14 @@ pub struct AppState {
 
     // Context menu, hover sharing & toasts
     pub context_menu: Option<ContextMenuState>,
+    pub hovered_track_row_key: Option<String>,
     hovered_share_target: Option<(String, ShareTarget)>,
     hovered_inline_nav: Option<(String, Instant)>,
     inline_nav_armed_notified: bool,
     pub toasts: ToastStack<ToastMessage>,
 
     // Infrastructure
+    pub window_focused: bool,
     pub artwork: ArtworkManager,
     now_playing: Option<NowPlayingController>,
     waker: Option<Waker>,
@@ -444,6 +457,7 @@ impl AppState {
             active_tab: NavTab::Home,
             previous_tab: NavTab::Home,
             nav_history: Vec::new(),
+            nav_forward: Vec::new(),
             ytm_cache: ProviderViewCache::default(),
             spotify_cache: ProviderViewCache::default(),
 
@@ -496,6 +510,8 @@ impl AppState {
             queue_sources: Vec::new(),
             queue_index: None,
             current_track_source: None,
+            shuffle_enabled: false,
+            repeat_mode: RepeatMode::Off,
             queue_seq: 0,
             playback,
             scrub_preview_secs: None,
@@ -557,11 +573,13 @@ impl AppState {
             playlist_op_seq: 0,
 
             context_menu: None,
+            hovered_track_row_key: None,
             hovered_share_target: None,
             hovered_inline_nav: None,
             inline_nav_armed_notified: false,
             toasts: ToastStack::default(),
 
+            window_focused: true,
             artwork: ArtworkManager::new(),
             now_playing: None,
             waker: None,
@@ -944,6 +962,19 @@ impl AppState {
             self.saved_settings.mode = mode;
             self.persist_settings();
         }
+    }
+
+    pub fn toggle_light_dark(&mut self, system_dark: bool, tx: &mut Tx) {
+        let next_mode = if self.effective_dark(system_dark) {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.set_theme_mode(next_mode, tx);
+    }
+
+    pub fn set_hovered_track_row(&mut self, key: Option<String>) {
+        self.hovered_track_row_key = key;
     }
 
     pub fn set_audio_quality(&mut self, quality: AudioQuality, tx: &mut Tx) {
@@ -1777,7 +1808,7 @@ impl AppState {
                             {
                                 let _ = merge_artist_more_tracks(cached, more_tracks.clone());
                             }
-                            for snap in &mut self.nav_history {
+                            for snap in self.nav_history.iter_mut().chain(self.nav_forward.iter_mut()) {
                                 if let Some(ref mut snap_detail) = snap.collection
                                     && snap_detail.kind == BrowseKind::Artist
                                     && collection_cache_key(
@@ -2999,11 +3030,13 @@ impl AppState {
 
     pub fn select_tab(&mut self, tab: NavTab) {
         self.context_menu = None;
+        self.hovered_track_row_key = None;
         self.hovered_share_target = None;
         self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
         if tab != NavTab::Collection && tab != NavTab::Queue {
             self.nav_history.clear();
+            self.nav_forward.clear();
         }
         if self.active_tab != tab {
             if tab == NavTab::Queue {
@@ -3523,7 +3556,7 @@ impl AppState {
             }
             true
         });
-        for snap in &mut self.nav_history {
+        for snap in self.nav_history.iter_mut().chain(self.nav_forward.iter_mut()) {
             if snap.collection_provider != Some(provider) {
                 continue;
             }
@@ -3548,8 +3581,8 @@ impl AppState {
         }
     }
 
-    fn push_nav_snapshot(&mut self) {
-        let snap = if self.active_tab == NavTab::Collection {
+    fn current_nav_snapshot(&self) -> NavSnapshot {
+        if self.active_tab == NavTab::Collection {
             NavSnapshot {
                 tab: NavTab::Collection,
                 collection_provider: self.active_collection_provider,
@@ -3565,7 +3598,12 @@ impl AppState {
                 collection_kind: None,
                 collection: None,
             }
-        };
+        }
+    }
+
+    fn push_nav_snapshot(&mut self) {
+        let snap = self.current_nav_snapshot();
+        self.nav_forward.clear();
         if let Some(last) = self.nav_history.last()
             && last.tab == snap.tab
             && last.collection_provider == snap.collection_provider
@@ -4267,99 +4305,114 @@ impl AppState {
         }
     }
 
+    fn restore_nav_snapshot(&mut self, snap: NavSnapshot) {
+        self.active_tab = snap.tab;
+        if snap.tab == NavTab::Collection {
+            self.collection_seq = self.collection_seq.wrapping_add(1);
+            self.active_collection_provider = snap.collection_provider;
+            self.active_collection_id = snap.collection_id.clone();
+            self.active_collection_kind = snap.collection_kind;
+            self.collection_error = None;
+            self.artist_top_songs_expanded = false;
+            self.is_loading_artist_more_tracks = false;
+            self.artist_liked_songs_expanded = false;
+
+            if snap.collection_provider == Some(MusicProvider::Spotify)
+                && !self.spotify_authenticated
+            {
+                self.collection = None;
+                self.is_loading_collection = false;
+                return;
+            }
+
+            let cached = match (
+                snap.collection_provider,
+                snap.collection_id.as_deref(),
+                snap.collection_kind,
+            ) {
+                (Some(provider), Some(id), Some(kind)) => {
+                    self.get_cached_collection(provider, id, kind)
+                }
+                _ => None,
+            };
+            let is_cached = cached.is_some();
+            let restored = cached.or(snap.collection);
+            let has_content = restored
+                .as_ref()
+                .is_some_and(|c| !c.tracks.is_empty() || !c.albums.is_empty());
+            let has_loaded = is_cached || has_content || self.is_demo_scene;
+
+            if has_loaded {
+                if let Some(ref detail) = restored {
+                    let urls = collect_collection_artwork(detail);
+                    self.artwork.request_urls_high(urls);
+                }
+                self.collection = restored;
+                self.is_loading_collection = false;
+            } else {
+                self.collection = restored;
+                if let (Some(provider), Some(id), Some(kind)) = (
+                    snap.collection_provider,
+                    snap.collection_id,
+                    snap.collection_kind,
+                ) {
+                    if let Some(query) = id.strip_prefix("resolving:") {
+                        let hint = self
+                            .collection
+                            .as_ref()
+                            .map(|c| CollectionHint {
+                                title: c.title.clone(),
+                                subtitle: (!c.subtitle.is_empty()).then(|| c.subtitle.clone()),
+                                thumbnail_url: c.thumbnail_url.clone(),
+                                artist_name: c.artist_name.clone(),
+                                artist_browse_id: c.artist_browse_id.clone(),
+                            })
+                            .unwrap_or_else(|| CollectionHint {
+                                title: query.to_string(),
+                                subtitle: None,
+                                thumbnail_url: None,
+                                artist_name: None,
+                                artist_browse_id: None,
+                            });
+                        self.spawn_resolve_and_open_collection(
+                            provider,
+                            kind,
+                            query.to_string(),
+                            hint,
+                        );
+                    } else {
+                        self.spawn_collection_fetch(provider, id, kind);
+                    }
+                } else {
+                    self.is_loading_collection = false;
+                }
+            }
+        }
+    }
+
     pub fn navigate_back(&mut self) {
         self.context_menu = None;
+        self.hovered_track_row_key = None;
         self.hovered_share_target = None;
         self.clear_inline_nav_hover();
         self.compact_sidebar_open = false;
 
         if let Some(snap) = self.nav_history.pop() {
-            self.active_tab = snap.tab;
-            if snap.tab == NavTab::Collection {
-                self.collection_seq = self.collection_seq.wrapping_add(1);
-                self.active_collection_provider = snap.collection_provider;
-                self.active_collection_id = snap.collection_id.clone();
-                self.active_collection_kind = snap.collection_kind;
-                self.collection_error = None;
-                self.artist_top_songs_expanded = false;
-                self.is_loading_artist_more_tracks = false;
-                self.artist_liked_songs_expanded = false;
-
-                if snap.collection_provider == Some(MusicProvider::Spotify)
-                    && !self.spotify_authenticated
-                {
-                    self.collection = None;
-                    self.is_loading_collection = false;
-                    return;
-                }
-
-                let cached = match (
-                    snap.collection_provider,
-                    snap.collection_id.as_deref(),
-                    snap.collection_kind,
-                ) {
-                    (Some(provider), Some(id), Some(kind)) => {
-                        self.get_cached_collection(provider, id, kind)
-                    }
-                    _ => None,
-                };
-                let is_cached = cached.is_some();
-                let restored = cached.or(snap.collection);
-                let has_content = restored
-                    .as_ref()
-                    .is_some_and(|c| !c.tracks.is_empty() || !c.albums.is_empty());
-                let has_loaded = is_cached || has_content || self.is_demo_scene;
-
-                if has_loaded {
-                    if let Some(ref detail) = restored {
-                        let urls = collect_collection_artwork(detail);
-                        self.artwork.request_urls_high(urls);
-                    }
-                    self.collection = restored;
-                    self.is_loading_collection = false;
-                } else {
-                    self.collection = restored;
-                    if let (Some(provider), Some(id), Some(kind)) = (
-                        snap.collection_provider,
-                        snap.collection_id,
-                        snap.collection_kind,
-                    ) {
-                        if let Some(query) = id.strip_prefix("resolving:") {
-                            let hint = self
-                                .collection
-                                .as_ref()
-                                .map(|c| CollectionHint {
-                                    title: c.title.clone(),
-                                    subtitle: (!c.subtitle.is_empty()).then(|| c.subtitle.clone()),
-                                    thumbnail_url: c.thumbnail_url.clone(),
-                                    artist_name: c.artist_name.clone(),
-                                    artist_browse_id: c.artist_browse_id.clone(),
-                                })
-                                .unwrap_or_else(|| CollectionHint {
-                                    title: query.to_string(),
-                                    subtitle: None,
-                                    thumbnail_url: None,
-                                    artist_name: None,
-                                    artist_browse_id: None,
-                                });
-                            self.spawn_resolve_and_open_collection(
-                                provider,
-                                kind,
-                                query.to_string(),
-                                hint,
-                            );
-                        } else {
-                            self.spawn_collection_fetch(provider, id, kind);
-                        }
-                    } else {
-                        self.is_loading_collection = false;
-                    }
-                }
+            let current = self.current_nav_snapshot();
+            if self.nav_forward.len() >= NAV_HISTORY_CAPACITY {
+                self.nav_forward.remove(0);
             }
+            self.nav_forward.push(current);
+            self.restore_nav_snapshot(snap);
             return;
         }
 
         if self.active_tab == NavTab::Collection || self.active_tab == NavTab::Queue {
+            let current = self.current_nav_snapshot();
+            if self.nav_forward.len() >= NAV_HISTORY_CAPACITY {
+                self.nav_forward.remove(0);
+            }
+            self.nav_forward.push(current);
             self.active_tab = self.previous_tab;
         } else {
             self.active_tab = NavTab::Home;
@@ -4369,6 +4422,27 @@ impl AppState {
     pub fn can_navigate_back(&self) -> bool {
         !self.nav_history.is_empty()
             || matches!(self.active_tab, NavTab::Collection | NavTab::Queue)
+    }
+
+    pub fn can_navigate_forward(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    pub fn navigate_forward(&mut self) {
+        self.context_menu = None;
+        self.hovered_track_row_key = None;
+        self.hovered_share_target = None;
+        self.clear_inline_nav_hover();
+        self.compact_sidebar_open = false;
+
+        if let Some(snap) = self.nav_forward.pop() {
+            let current = self.current_nav_snapshot();
+            if self.nav_history.len() >= NAV_HISTORY_CAPACITY {
+                self.nav_history.remove(0);
+            }
+            self.nav_history.push(current);
+            self.restore_nav_snapshot(snap);
+        }
     }
 
     fn sync_current_track_source(&mut self) {
@@ -4810,8 +4884,10 @@ impl AppState {
     }
 
     pub fn has_next_track(&self) -> bool {
-        self.queue_index
-            .is_some_and(|idx| idx + 1 < self.queue.len())
+        self.queue_index.is_some_and(|idx| {
+            idx + 1 < self.queue.len()
+                || (self.repeat_mode == RepeatMode::All && !self.queue.is_empty())
+        })
     }
 
     pub fn next_track(&mut self) {
@@ -4819,7 +4895,52 @@ impl AppState {
             && idx + 1 < self.queue.len()
         {
             self.play_queue_index_with_reason(idx + 1, "next", true);
+        } else if self.repeat_mode == RepeatMode::All && !self.queue.is_empty() {
+            self.play_queue_index_with_reason(0, "next", true);
         }
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.shuffle_enabled = !self.shuffle_enabled;
+        if !self.shuffle_enabled {
+            self.sync_current_track_source();
+            return;
+        }
+        let start = self.queue_index.map(|idx| idx + 1).unwrap_or(0);
+        let len = self.queue.len();
+        if len > start + 1 {
+            let time_seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15);
+            let mut rng = time_seed
+                ^ self.queue_seq.wrapping_mul(0x517C_C1B7_2722_0A95)
+                ^ ((len as u64).wrapping_shl(17))
+                ^ 0xA076_1D64_78BD_642F;
+            if rng == 0 {
+                rng = 0xD1B5_4A32_D192_ED03;
+            }
+            for i in ((start + 1)..len).rev() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let span = (i - start + 1) as u64;
+                let j = start + (rng % span) as usize;
+                self.queue.swap(i, j);
+                self.queue_sources.swap(i, j);
+            }
+            self.queue_seq = self.queue_seq.wrapping_add(1);
+            self.prefetch_next_track();
+        }
+        self.sync_current_track_source();
+    }
+
+    pub fn cycle_repeat_mode(&mut self) {
+        self.repeat_mode = match self.repeat_mode {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        };
     }
 
     pub fn prev_track(&mut self) {
@@ -6002,6 +6123,8 @@ impl AppState {
         }
         self.nav_history
             .retain(|snap| snap.collection_provider != Some(MusicProvider::Spotify));
+        self.nav_forward
+            .retain(|snap| snap.collection_provider != Some(MusicProvider::Spotify));
         if self
             .collection
             .as_ref()
@@ -6366,6 +6489,8 @@ impl AppState {
             self.create_playlist_description_input.clear();
         }
         self.nav_history
+            .retain(|snap| snap.collection_provider != Some(MusicProvider::YouTubeMusic));
+        self.nav_forward
             .retain(|snap| snap.collection_provider != Some(MusicProvider::YouTubeMusic));
         if self
             .collection
@@ -6748,6 +6873,11 @@ impl AppState {
         self.active_tab = NavTab::Home;
         self.previous_tab = NavTab::Home;
         self.nav_history.clear();
+        self.nav_forward.clear();
+        self.hovered_track_row_key = None;
+        self.window_focused = true;
+        self.shuffle_enabled = false;
+        self.repeat_mode = RepeatMode::Off;
         self.collection_cache.clear();
         self.collection = None;
         self.active_collection_id = None;
@@ -7452,6 +7582,11 @@ impl AppState {
         self.active_tab = NavTab::Home;
         self.previous_tab = NavTab::Home;
         self.nav_history.clear();
+        self.nav_forward.clear();
+        self.hovered_track_row_key = None;
+        self.window_focused = true;
+        self.shuffle_enabled = false;
+        self.repeat_mode = RepeatMode::Off;
         self.collection_cache.clear();
         self.collection = None;
         self.active_collection_id = None;
@@ -8305,10 +8440,18 @@ impl AppState {
             return false;
         }
         self.record_current_track_departure(true, false, "ended");
-        if let Some(idx) = self.queue_index
+        if self.repeat_mode == RepeatMode::One {
+            self.start_playback_for_current();
+            self.prefetch_next_track();
+        } else if let Some(idx) = self.queue_index
             && idx + 1 < self.queue.len()
         {
             self.queue_index = Some(idx + 1);
+            self.sync_current_track_source();
+            self.start_playback_for_current();
+            self.prefetch_next_track();
+        } else if self.repeat_mode == RepeatMode::All && !self.queue.is_empty() {
+            self.queue_index = Some(0);
             self.sync_current_track_source();
             self.start_playback_for_current();
             self.prefetch_next_track();
@@ -8858,7 +9001,7 @@ impl AppState {
                 }
             }
         }
-        for snap in &mut self.nav_history {
+        for snap in self.nav_history.iter_mut().chain(self.nav_forward.iter_mut()) {
             if let Some(ref mut cached) = snap.collection
                 && cached.provider == provider
             {
@@ -15806,5 +15949,108 @@ mod tests {
 
         assert!(state.last_webkit_prebuffer_video_id.is_none());
         assert!(state.queue_end_rearm_done_for_track.is_none());
+    }
+
+    #[test]
+    fn nav_forward_round_trip_and_clears_on_fresh_navigation() {
+        let mut state = test_state();
+        state.active_tab = NavTab::Home;
+        assert!(!state.can_navigate_back());
+        assert!(!state.can_navigate_forward());
+
+        state.select_tab(NavTab::Queue);
+        assert_eq!(state.active_tab, NavTab::Queue);
+        assert!(state.can_navigate_back());
+        assert!(!state.can_navigate_forward());
+
+        state.navigate_back();
+        assert_eq!(state.active_tab, NavTab::Home);
+        assert!(state.can_navigate_forward());
+
+        state.navigate_forward();
+        assert_eq!(state.active_tab, NavTab::Queue);
+        assert!(!state.can_navigate_forward());
+        assert!(state.can_navigate_back());
+
+        state.navigate_back();
+        assert!(state.can_navigate_forward());
+        // Fresh navigation clears forward history.
+        state.select_tab(NavTab::Search);
+        assert!(!state.can_navigate_forward());
+    }
+
+    #[test]
+    fn toggle_shuffle_preserves_current_track_and_queue_sources_sync() {
+        let mut state = test_state();
+        let make = |id: &str| make_track_for(MusicProvider::YouTubeMusic, id, &format!("Track {id}"));
+        state.queue = vec![make("a"), make("b"), make("c"), make("d"), make("e")];
+        state.queue_sources = vec![
+            QueueSource::User,
+            QueueSource::Mcp,
+            QueueSource::Radio,
+            QueueSource::User,
+            QueueSource::Mcp,
+        ];
+        state.queue_index = Some(1);
+        state.sync_current_track_source();
+
+        let before_pairs: Vec<(String, QueueSource)> = state.queue[2..]
+            .iter()
+            .zip(state.queue_sources[2..].iter().copied())
+            .map(|(t, s)| (t.video_id.clone(), s))
+            .collect();
+
+        state.toggle_shuffle();
+        assert!(state.shuffle_enabled);
+        state.assert_queue_sources_in_sync();
+        assert_eq!(state.queue[0].video_id, "a");
+        assert_eq!(state.queue[1].video_id, "b");
+        assert_eq!(state.queue_sources[0], QueueSource::User);
+        assert_eq!(state.queue_sources[1], QueueSource::Mcp);
+
+        let mut after_pairs: Vec<(String, QueueSource)> = state.queue[2..]
+            .iter()
+            .zip(state.queue_sources[2..].iter().copied())
+            .map(|(t, s)| (t.video_id.clone(), s))
+            .collect();
+        let mut expected = before_pairs;
+        after_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(after_pairs, expected);
+
+        state.toggle_shuffle();
+        assert!(!state.shuffle_enabled);
+    }
+
+    #[test]
+    fn repeat_mode_cycles_and_drives_handle_track_ended() {
+        let mut state = test_state();
+        let make = |id: &str| make_track_for(MusicProvider::YouTubeMusic, id, &format!("Track {id}"));
+        state.queue = vec![make("t1"), make("t2")];
+        state.queue_sources = vec![QueueSource::User, QueueSource::User];
+        state.queue_index = Some(1);
+
+        assert_eq!(state.repeat_mode, RepeatMode::Off);
+        state.cycle_repeat_mode();
+        assert_eq!(state.repeat_mode, RepeatMode::All);
+
+        // Repeat All wraps from last track back to index 0 on natural end.
+        assert!(state.handle_track_ended("t2"));
+        assert_eq!(state.queue_index, Some(0));
+        assert_eq!(state.playback.status, PlaybackStatus::Playing);
+
+        // Repeat One replays current track without advancing index.
+        state.cycle_repeat_mode();
+        assert_eq!(state.repeat_mode, RepeatMode::One);
+        assert!(state.handle_track_ended("t1"));
+        assert_eq!(state.queue_index, Some(0));
+        assert_eq!(state.playback.status, PlaybackStatus::Playing);
+
+        // Repeat Off stops at end of queue.
+        state.cycle_repeat_mode();
+        assert_eq!(state.repeat_mode, RepeatMode::Off);
+        state.queue_index = Some(1);
+        assert!(state.handle_track_ended("t2"));
+        assert_eq!(state.playback.status, PlaybackStatus::Ended);
     }
 }

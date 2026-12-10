@@ -1,4 +1,4 @@
-use rune::{Align, El, ScrollSpec, Transition, col, el, icon, row, text};
+use rune::{Align, Curve, El, ScrollSpec, Transition, Vec2, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Keybind, Kit, Spinner,
 };
@@ -24,24 +24,26 @@ pub fn overlay(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Vec<E
     let transparent = accent.alpha(0.0);
     let backdrop_fill = k.alpha(k.c.bg_deep, if k.dark { 0.62 } else { 0.44 });
 
+    let enter_motion = Curve::tween(0.18, theme::STRONG_EASE_OUT);
+    let exit_motion = Curve::tween(0.12, theme::STRONG_EASE_OUT);
+
     overlays.push(
         el().key("clipboard-offer-backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .fill(backdrop_fill)
-            .backdrop_blur(14.0)
             .radial_gradient(
-                [0.5, 0.42],
-                [max_dim * 0.52, max_dim * 0.46],
+                [0.85, 0.14],
+                [max_dim * 0.48, max_dim * 0.44],
                 [
                     (0.0, accent_glow),
                     (0.6, accent_glow_mid),
                     (1.0, transparent),
                 ],
             )
-            .token_motion(k.motion.overlay)
             .transition(Transition::opacity())
+            .transition_motion(enter_motion, exit_motion)
             .a11y_hidden(),
     );
 
@@ -56,15 +58,16 @@ pub fn overlay(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Vec<E
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .center();
+        .items_end()
+        .justify_start();
     let layer = if is_tiny && vh < 200.0 {
         layer.pt(30.0).pb(8.0).px(10.0)
     } else if is_tiny {
-        layer.padding(12.0)
+        layer.pt(44.0).pb(10.0).px(10.0)
     } else if vh < 390.0 {
-        layer.padding(10.0)
+        layer.pt(48.0).pb(10.0).px(12.0)
     } else {
-        layer.padding(16.0)
+        layer.pt(52.0).pb(16.0).px(16.0)
     };
     overlays.push(layer.child(card));
 }
@@ -108,7 +111,7 @@ fn desktop_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vh: f32) -> 
         .build(k)
         .key("clipboard-offer-close")
         .press_on_return()
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let top_bar = row()
         .key("clipboard-offer-header")
@@ -141,7 +144,7 @@ fn desktop_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vh: f32) -> 
         .autofocus()
         .default_button()
         .press_on_return()
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let secondary_actions = if is_playlist {
         Button::new(secondary_open_label(&offer.target))
@@ -155,7 +158,7 @@ fn desktop_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vh: f32) -> 
             .h(32.0)
             .radius(8.0)
             .press_on_return()
-            .press_scale(0.97)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
     } else {
         row()
             .key("clipboard-offer-secondary-row")
@@ -174,7 +177,7 @@ fn desktop_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vh: f32) -> 
                     .h(32.0)
                     .radius(8.0)
                     .press_on_return()
-                    .press_scale(0.97),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             )
             .child(
                 Button::new("Add to Queue")
@@ -189,7 +192,7 @@ fn desktop_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vh: f32) -> 
                     .h(32.0)
                     .radius(8.0)
                     .press_on_return()
-                    .press_scale(0.97),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             )
     };
 
@@ -201,7 +204,7 @@ fn desktop_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vh: f32) -> 
         .build(k)
         .key("clipboard-offer-dismiss")
         .press_on_return()
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let actions = col()
         .key("clipboard-offer-actions")
@@ -242,8 +245,11 @@ fn desktop_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vh: f32) -> 
         .radius(18.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
-        .token_motion(k.motion.overlay)
-        .transition(Transition::scale(0.95))
+        .transition(Transition::scale_anchor(0.96, Vec2::new(1.0, 0.0)))
+        .transition_motion(
+            Curve::tween(0.18, theme::STRONG_EASE_OUT),
+            Curve::tween(0.12, theme::STRONG_EASE_OUT),
+        )
         .modal(true, |s: &mut AppState| s.dismiss_clipboard_offer())
         .child(surface_shield())
         .child(top_bar)
@@ -272,7 +278,7 @@ fn tiny_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vw: f32, vh: f3
         .build(k)
         .key("clipboard-offer-close")
         .press_on_return()
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let header_row = row()
         .key("clipboard-offer-tiny-header")
@@ -292,7 +298,7 @@ fn tiny_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vw: f32, vh: f3
         .autofocus()
         .default_button()
         .press_on_return()
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let mut action_row = row()
         .key("clipboard-offer-tiny-actions")
@@ -311,7 +317,7 @@ fn tiny_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vw: f32, vh: f3
                 .build(k)
                 .key("clipboard-offer-open-playlist")
                 .press_on_return()
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     } else {
         action_row = action_row
@@ -325,7 +331,7 @@ fn tiny_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vw: f32, vh: f3
                     .build(k)
                     .key("clipboard-offer-play-next")
                     .press_on_return()
-                    .press_scale(0.95),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             )
             .child(
                 IconButton::new(&icons::ADD_QUEUE)
@@ -337,7 +343,7 @@ fn tiny_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vw: f32, vh: f3
                     .build(k)
                     .key("clipboard-offer-add-queue")
                     .press_on_return()
-                    .press_scale(0.95),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             );
     }
 
@@ -363,8 +369,11 @@ fn tiny_card(s: &AppState, k: &Kit, offer: &ClipboardOfferState, vw: f32, vh: f3
         .radius(12.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
-        .token_motion(k.motion.overlay)
-        .transition(Transition::scale(0.95))
+        .transition(Transition::scale_anchor(0.96, Vec2::new(1.0, 0.0)))
+        .transition_motion(
+            Curve::tween(0.18, theme::STRONG_EASE_OUT),
+            Curve::tween(0.12, theme::STRONG_EASE_OUT),
+        )
         .modal(true, |s: &mut AppState| s.dismiss_clipboard_offer())
         .child(surface_shield())
         .child(artwork)

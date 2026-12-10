@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
-use rune::{Align, Color, Cursor, El, Icon, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{
+    Align, Beat, Color, Cursor, Direction, Easing, El, Icon, PointerPress, Sequence, SurfaceFit,
+    TextStyle, Tx, col, el, icon, row, text,
+};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, Callout, ControlSize, Divider,
-    IconButton, IconButtonVariant, Kit, Link, LinkUnderline, LinkVariant, ListRow,
-    SegmentedControl, Spinner, State,
+    IconButton, IconButtonVariant, Kit, Link, LinkUnderline, LinkVariant, SegmentedControl,
+    Spinner, State,
 };
 
 use crate::models::{
@@ -26,12 +29,12 @@ pub fn active_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
     let content = match s.active_tab {
         NavTab::Home => home_view(s, k, is_compact, content_w),
         NavTab::Search => search_view(s, k, is_compact, content_w),
-        NavTab::LikedSongs => liked_songs_view(s, k, is_compact),
+        NavTab::LikedSongs => liked_songs_view(s, k, is_compact, content_w),
         NavTab::Playlists => playlists_view(s, k, is_compact, content_w),
         NavTab::Albums => albums_view(s, k, is_compact, content_w),
         NavTab::Artists => artists_view(s, k, is_compact, content_w),
-        NavTab::History => history_view(s, k, is_compact),
-        NavTab::Queue => queue_view(s, k, is_compact),
+        NavTab::History => history_view(s, k, is_compact, content_w),
+        NavTab::Queue => queue_view(s, k, is_compact, content_w),
         NavTab::Collection => collection_view(s, k, is_compact, content_w),
     };
 
@@ -89,7 +92,7 @@ pub(crate) fn inline_nav_link_tx(
     if let Some(help_text) = help {
         link = link.help(help_text);
     }
-    link.build(k).key(key)
+    link.build(k).key(key).dir(Direction::Ltr)
 }
 
 pub(crate) fn inline_nav_link(
@@ -127,6 +130,8 @@ fn hover_armed_inline_nav_link(
             .key("label")
             .font(font)
             .color(k.c.text_muted)
+            .dir(Direction::Ltr)
+            .align(Align::Start)
             .truncate();
         let label_wrap = el()
             .key("label-wrap")
@@ -138,6 +143,7 @@ fn hover_armed_inline_nav_link(
             .center_y()
             .shrink()
             .min_w(0.0)
+            .dir(Direction::Ltr)
             .radius(k.radius.xs)
             .child(label_wrap)
             .on_hover_change(move |s: &mut AppState, inside, tx| {
@@ -162,7 +168,8 @@ fn hover_armed_inline_nav_link(
             }
         })
         .build(k)
-        .key(hover_key);
+        .key(hover_key)
+        .dir(Direction::Ltr);
     if !focusable {
         link = link.focusable(false);
     }
@@ -171,6 +178,7 @@ fn hover_armed_inline_nav_link(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn track_subtitle_row(
     s: &AppState,
     k: &Kit,
@@ -180,10 +188,34 @@ pub(crate) fn track_subtitle_row(
     focusable: bool,
     on_row_play: Option<RowPlayAction>,
 ) -> El {
+    track_subtitle_row_with_album(
+        s,
+        k,
+        track,
+        key_prefix,
+        show_source_label,
+        true,
+        focusable,
+        on_row_play,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_subtitle_row_with_album(
+    s: &AppState,
+    k: &Kit,
+    track: &Track,
+    key_prefix: &str,
+    show_source_label: bool,
+    include_album: bool,
+    focusable: bool,
+    on_row_play: Option<RowPlayAction>,
+) -> El {
     let mut line = row()
         .key(format!("{key_prefix}-subtitle"))
         .w_full()
         .min_w(0.0)
+        .dir(Direction::Ltr)
         .center_y()
         .gap(4.0);
 
@@ -226,11 +258,12 @@ pub(crate) fn track_subtitle_row(
         has_part = true;
     }
 
-    if let Some(album) = track
-        .album
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
+    if include_album
+        && let Some(album) = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
     {
         if has_part {
             line = line.child(
@@ -412,6 +445,8 @@ fn home_shelf(
                 .key(format!("home-shelf-title-{shelf_idx}"))
                 .grow(1.0)
                 .min_w(0.0)
+                .dir(Direction::Ltr)
+                .align(Align::Start)
                 .font(ty::HEADING)
                 .color(k.c.text_base)
                 .truncate(),
@@ -429,7 +464,7 @@ fn home_shelf(
                 })
                 .build(k)
                 .key(format!("home-shelf-toggle-{shelf_idx}"))
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
 
@@ -461,6 +496,7 @@ fn home_shelf(
                         44.0,
                         format!("qp-{shelf_idx}-{item_idx}"),
                         show_source,
+                        TrackRowLayout::compact(),
                         None,
                         move |s: &mut AppState| s.play_track_now(track_for_play.clone()),
                     ));
@@ -523,6 +559,8 @@ fn shelf_card(
                     text(subtitle)
                         .shrink()
                         .min_w(0.0)
+                        .dir(Direction::Ltr)
+                        .align(Align::Start)
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
                         .truncate(),
@@ -544,6 +582,9 @@ fn shelf_card(
         line
     } else {
         text(subtitle)
+            .w_full()
+            .dir(Direction::Ltr)
+            .align(Align::Start)
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)
             .truncate()
@@ -555,6 +596,9 @@ fn shelf_card(
         .gap(2.0)
         .child(
             text(title.clone())
+                .w_full()
+                .dir(Direction::Ltr)
+                .align(Align::Start)
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .truncate(),
@@ -575,7 +619,7 @@ fn shelf_card(
                 .pb(sp::SM)
                 .gap(9.0)
                 .radius(rad::LG)
-                .press_scale(0.985)
+                .press_scale(theme::PRESS_SCALE_ROW)
                 .cursor(Cursor::Pointer)
                 .child(art)
                 .child(meta),
@@ -597,6 +641,7 @@ fn shelf_card(
                 true,
                 key,
                 true,
+                false,
             )
         }
         ShelfItem::Browse(browse) => {
@@ -665,7 +710,7 @@ fn search_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
                 .radius(14.0)
                 .fill(fill)
                 .border(1.0, border_color)
-                .press_scale(0.97)
+                .press_scale(theme::PRESS_SCALE_CONTROL)
                 .cursor(Cursor::Pointer)
                 .child(
                     text(filter.label())
@@ -767,7 +812,7 @@ fn search_idle_state(k: &Kit) -> El {
                 })
                 .build(k)
                 .key(format!("suggest-{suggestion}"))
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
 
@@ -822,6 +867,8 @@ fn search_results_body(
                 text(liked.heading.clone())
                     .grow(1.0)
                     .min_w(0.0)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .font(ty::SECTION)
                     .color(k.c.text_base)
                     .truncate(),
@@ -839,7 +886,7 @@ fn search_results_body(
                     })
                     .build(k)
                     .key("search-liked-toggle")
-                    .press_scale(0.97),
+                    .press_scale(theme::PRESS_SCALE_CONTROL),
             );
         }
 
@@ -856,6 +903,7 @@ fn search_results_body(
                 40.0,
                 format!("search-liked-{idx}"),
                 show_source,
+                TrackRowLayout::compact(),
                 None,
                 move |s: &mut AppState| {
                     let tracks = s
@@ -922,6 +970,7 @@ fn search_results_body(
                 40.0,
                 format!("search-song-{idx}"),
                 show_source,
+                TrackRowLayout::compact(),
                 None,
                 move |s: &mut AppState| s.play_tracks_from(queue_arc.to_vec(), idx),
             ));
@@ -1034,6 +1083,9 @@ fn top_result_card(s: &AppState, k: &Kit, item: &ShelfItem, is_compact: bool) ->
         )
         .child(
             text(item.title().to_string())
+                .w_full()
+                .dir(Direction::Ltr)
+                .align(Align::Start)
                 .font(ty::HEADING)
                 .color(k.c.text_base)
                 .truncate(),
@@ -1041,6 +1093,9 @@ fn top_result_card(s: &AppState, k: &Kit, item: &ShelfItem, is_compact: bool) ->
     if !subtitle.is_empty() {
         meta = meta.child(
             text(subtitle)
+                .w_full()
+                .dir(Direction::Ltr)
+                .align(Align::Start)
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .truncate(),
@@ -1066,7 +1121,7 @@ fn top_result_card(s: &AppState, k: &Kit, item: &ShelfItem, is_compact: bool) ->
                     .radius(rad::LG)
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_muted)
-                    .press_scale(0.98)
+                    .press_scale(theme::PRESS_SCALE_ROW)
                     .cursor(Cursor::Pointer)
                     .on_press_tx(move |s: &mut AppState, tx| {
                         activate_shelf_item(s, tx, item_for_card.clone());
@@ -1100,6 +1155,7 @@ fn top_result_card(s: &AppState, k: &Kit, item: &ShelfItem, is_compact: bool) ->
             true,
             "top-result-card".to_string(),
             true,
+            false,
         ),
         ShelfItem::Browse(browse) => {
             attach_browse_interactions(card, browse.clone(), "top-result-card".to_string(), true)
@@ -1224,7 +1280,7 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
         })
         .build(k)
         .key("collection-back")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     root = root.child(row().key("collection-nav-row").w_full().child(back_btn));
 
@@ -1242,7 +1298,7 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                 })
                 .build(k)
                 .key("collection-connect-spotify")
-                .press_scale(0.97);
+                .press_scale(theme::PRESS_SCALE_CONTROL);
 
             return root.child(
                 el().w_full().max_w(480.0).child(
@@ -1323,7 +1379,7 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
         })
         .build(k)
         .key("collection-play-all")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let mut badges = row()
         .flex_wrap()
@@ -1399,6 +1455,8 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
             text(detail.title.clone())
                 .font(if is_compact { ty::HEADING } else { ty::DISPLAY })
                 .color(k.c.text_base)
+                .dir(Direction::Ltr)
+                .align(Align::Start)
                 .w_full()
                 .wrap(),
         );
@@ -1443,6 +1501,8 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                     text(extra)
                         .shrink()
                         .min_w(0.0)
+                        .dir(Direction::Ltr)
+                        .align(Align::Start)
                         .font(k.ty.ui)
                         .color(k.c.text_muted)
                         .truncate(),
@@ -1454,6 +1514,8 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
             text(detail.subtitle.trim().to_string())
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
+                .dir(Direction::Ltr)
+                .align(Align::Start)
                 .w_full()
                 .truncate(),
         );
@@ -1479,7 +1541,13 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
         ))
         .child(meta);
 
-    root = root.child(header).child(Divider::horizontal().build(k));
+    let non_artist_table = !is_artist
+        && !detail.tracks.is_empty()
+        && TrackRowLayout::table(is_compact, content_w, false).is_table;
+    root = root.child(header);
+    if !non_artist_table {
+        root = root.child(Divider::horizontal().build(k));
+    }
 
     if s.is_loading_collection && detail.tracks.is_empty() && detail.albums.is_empty() {
         return root.child(loading_callout(
@@ -1542,12 +1610,20 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                         })
                         .build(k)
                         .key("artist-liked-songs-toggle")
-                        .press_scale(0.97),
+                        .press_scale(theme::PRESS_SCALE_CONTROL),
                 );
             }
 
             let show_source = s.show_source_labels();
+            let table_layout = TrackRowLayout::table(is_compact, content_w, false);
             let mut list = col().key("artist-liked-tracks").w_full().gap(2.0);
+            if table_layout.is_table {
+                list = list.child(track_table_header(
+                    k,
+                    "artist-liked-table-header",
+                    table_layout,
+                ));
+            }
             for (idx, track) in artist_liked_tracks[..visible_count].iter().enumerate() {
                 list = list.child(track_list_row(
                     s,
@@ -1559,6 +1635,7 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                     40.0,
                     format!("artist-liked-track-{idx}"),
                     show_source,
+                    table_layout,
                     None,
                     move |s: &mut AppState| {
                         let tracks = s.collection.as_ref().map(|d| {
@@ -1629,11 +1706,19 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                         })
                         .build(k)
                         .key("artist-top-songs-toggle")
-                        .press_scale(0.97),
+                        .press_scale(theme::PRESS_SCALE_CONTROL),
                 );
             }
 
+            let table_layout = TrackRowLayout::table(is_compact, content_w, false);
             let mut list = col().key("collection-tracks").w_full().gap(2.0);
+            if table_layout.is_table {
+                list = list.child(track_table_header(
+                    k,
+                    "artist-top-table-header",
+                    table_layout,
+                ));
+            }
             for (idx, track) in detail.tracks[..visible_count].iter().enumerate() {
                 list = list.child(track_list_row(
                     s,
@@ -1645,6 +1730,7 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
                     40.0,
                     format!("col-track-{idx}"),
                     false,
+                    table_layout,
                     None,
                     move |s: &mut AppState| {
                         if let Some(tracks) = s.collection.as_ref().map(|d| d.tracks.clone()) {
@@ -1699,7 +1785,18 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
 
     let playlist_browse_id =
         (detail.kind == BrowseKind::Playlist).then(|| detail.browse_id.clone());
+    let mut table_layout = TrackRowLayout::table(is_compact, content_w, false);
+    if detail.kind == BrowseKind::Album {
+        table_layout = table_layout.without_album_col();
+    }
     let mut list = col().key("collection-tracks").w_full().gap(2.0);
+    if table_layout.is_table {
+        list = list.child(track_table_header(
+            k,
+            "collection-table-header",
+            table_layout,
+        ));
+    }
     for (idx, track) in detail.tracks.iter().enumerate() {
         list = list.child(track_list_row(
             s,
@@ -1711,6 +1808,7 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
             40.0,
             format!("col-track-{idx}"),
             false,
+            table_layout,
             None,
             move |s: &mut AppState| {
                 if let Some(tracks) = s.collection.as_ref().map(|d| d.tracks.clone()) {
@@ -1723,7 +1821,7 @@ fn collection_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> E
     root.child(list)
 }
 
-fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
+fn liked_songs_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
     let mut root = col().key("liked-view").w_full().gap(20.0);
 
     if !s.has_any_connected_provider() && !s.is_demo_scene {
@@ -1773,7 +1871,7 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
                 })
                 .build(k)
                 .key("liked-play-all")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
     root = root.child(header);
@@ -1806,7 +1904,11 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
     }
 
     let show_source = s.show_source_labels();
+    let table_layout = TrackRowLayout::table(is_compact, content_w, false);
     let mut list = col().key("liked-list").w_full().gap(2.0);
+    if table_layout.is_table {
+        list = list.child(track_table_header(k, "liked-table-header", table_layout));
+    }
     for (idx, track) in s.library.liked_songs.iter().enumerate() {
         list = list.child(track_list_row(
             s,
@@ -1818,6 +1920,7 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
             40.0,
             format!("liked-track-{idx}"),
             show_source,
+            table_layout,
             None,
             move |s: &mut AppState| {
                 let tracks = s.library.liked_songs.clone();
@@ -1826,7 +1929,11 @@ fn liked_songs_view(s: &AppState, k: &Kit, _is_compact: bool) -> El {
         ));
     }
 
-    root.child(Divider::horizontal().build(k)).child(list)
+    if table_layout.is_table {
+        root.child(list)
+    } else {
+        root.child(Divider::horizontal().build(k)).child(list)
+    }
 }
 
 fn playlists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
@@ -1881,7 +1988,7 @@ fn playlists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El
                 })
                 .build(k)
                 .key("playlists-new-btn")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
     root = root.child(header);
@@ -1915,14 +2022,14 @@ fn playlists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El
             })
             .build(k)
             .key("playlists-empty-new")
-            .press_scale(0.97);
+            .press_scale(theme::PRESS_SCALE_CONTROL);
         let refresh_btn = Button::new("Refresh")
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Regular)
             .on_press(|s: &mut AppState| s.load_library())
             .build(k)
             .key("playlists-empty-refresh")
-            .press_scale(0.97);
+            .press_scale(theme::PRESS_SCALE_CONTROL);
 
         return root.child(
             el().w_full().max_w(520.0).child(
@@ -2127,7 +2234,7 @@ fn artists_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
     root.child(grid)
 }
 
-fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
+fn history_view(s: &AppState, k: &Kit, is_compact: bool, _content_w: f32) -> El {
     let mut root = col().key("history-view").w_full().gap(20.0);
     let total_tracks = s.history_track_count();
 
@@ -2184,7 +2291,7 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
                 })
                 .build(k)
                 .key("history-clear-local")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
         has_actions = true;
     }
@@ -2209,7 +2316,7 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
             refresh_btn
                 .build(k)
                 .key("history-refresh")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
         has_actions = true;
     }
@@ -2261,7 +2368,7 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
                 })
                 .build(k)
                 .key("history-connect-btn")
-                .press_scale(0.97);
+                .press_scale(theme::PRESS_SCALE_CONTROL);
 
             return root.child(
                 el().w_full().max_w(480.0).child(
@@ -2296,7 +2403,7 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
             })
             .build(k)
             .key("history-signin-banner-btn")
-            .press_scale(0.97);
+            .press_scale(theme::PRESS_SCALE_CONTROL);
 
         root = root.child(
             Callout::neutral()
@@ -2343,6 +2450,8 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
             .child(
                 text(section.title.clone())
                     .min_w(0.0)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .font(ty::SECTION)
                     .color(k.c.text_base)
                     .truncate(),
@@ -2371,6 +2480,7 @@ fn history_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
                 art_size,
                 format!("history-{sec_idx}-{idx}"),
                 show_source,
+                TrackRowLayout::compact(),
                 None,
                 move |s: &mut AppState| s.play_track_now(track_for_play.clone()),
             ));
@@ -2405,7 +2515,7 @@ fn library_signed_out_card(
         })
         .build(k)
         .key(format!("{key}-connect-btn"))
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let callout = el()
         .w_full()
@@ -2432,7 +2542,7 @@ fn library_signed_out_card(
         .child(callout)
 }
 
-fn queue_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
+fn queue_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
     let mut root = col().key("queue-view").w_full().gap(20.0);
 
     let has_upcoming = s
@@ -2461,7 +2571,7 @@ fn queue_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
                 .on_press(|s: &mut AppState| s.clear_upcoming_queue())
                 .build(k)
                 .key("queue-clear-upcoming")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
     root = root.child(header);
@@ -2496,88 +2606,66 @@ fn queue_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
             PlaybackStatus::Playing | PlaybackStatus::Ended | PlaybackStatus::Stopped => None,
         };
 
-        let subtitle_row = track_subtitle_row(
+        let mut now_heading = row()
+            .key("queue-now-heading")
+            .w_full()
+            .center_y()
+            .gap(sp::SM)
+            .child(
+                text("Now Playing")
+                    .font(ty::SECTION)
+                    .color(k.c.text_base),
+            );
+        if let Some(badge) = status_badge {
+            now_heading = now_heading.child(badge);
+        }
+
+        let upcoming_start = cur_idx + 1;
+        let has_upcoming_rows = upcoming_start < s.queue.len();
+        let queue_layout = TrackRowLayout::table(is_compact, content_w, has_upcoming_rows);
+        let show_source = has_mixed_queue || s.show_source_labels();
+        let mut now_list = col().key("queue-now-list").w_full().gap(2.0);
+        if queue_layout.is_table {
+            now_list = now_list.child(track_table_header(
+                k,
+                "queue-now-table-header",
+                queue_layout,
+            ));
+        }
+        now_list = now_list.child(track_list_row(
             s,
             k,
             track,
-            "queue-now",
-            has_mixed_queue || s.show_source_labels(),
-            true,
+            Some(1),
+            Some(cur_idx),
             None,
-        );
-
-        let meta = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(
-                text(track.title.clone())
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_base)
-                    .truncate(),
-            )
-            .child(subtitle_row);
-
-        let mut now_row = row()
-            .key("queue-now-playing")
-            .w_full()
-            .px(sp::MD)
-            .py(10.0)
-            .gap(if is_compact { 10.0 } else { 14.0 })
-            .center_y()
-            .radius(rad::LG)
-            .fill(k.c.layer_01)
-            .border(1.0, theme::accent_border(k))
-            .child(k.elevate(
-                cover_art(
-                    s,
-                    k,
-                    track.thumbnail_url.as_deref(),
-                    if is_compact { 44.0 } else { 52.0 },
-                    k.radius.lg,
-                    "queue-now-art",
-                ),
-                &k.elevation.raised,
-            ))
-            .child(meta);
-
-        if let Some(badge) = status_badge {
-            now_row = now_row.child(badge);
-        }
-
-        let now_card = attach_track_interactions(
-            k.elevate(
-                now_row.child(
-                    text(track.display_duration())
-                        .font(ty::mono_time(k))
-                        .color(k.c.text_muted),
-                ),
-                &k.elevation.raised,
-            ),
-            track.clone(),
-            None,
-            None,
-            false,
+            if is_compact { 40.0 } else { 42.0 },
             "queue-now-playing".to_string(),
-            true,
-        );
+            show_source,
+            queue_layout,
+            None,
+            move |s: &mut AppState| s.toggle_play_pause(),
+        ));
 
         root = root.child(
             col()
                 .key("queue-now-section")
                 .w_full()
                 .gap(sp::SM)
-                .child(
-                    text("Now Playing")
-                        .font(ty::SECTION)
-                        .color(k.c.text_base),
-                )
-                .child(now_card),
+                .child(now_heading)
+                .child(now_list),
         );
 
-        let upcoming_start = cur_idx + 1;
-        if upcoming_start < s.queue.len() {
+        if has_upcoming_rows {
+            let upcoming_layout = queue_layout;
             let mut list = col().key("queue-upcoming-list").w_full().gap(2.0);
+            if upcoming_layout.is_table {
+                list = list.child(track_table_header(
+                    k,
+                    "queue-upcoming-table-header",
+                    upcoming_layout,
+                ));
+            }
             for (offset, track) in s.queue[upcoming_start..].iter().enumerate() {
                 let q_index = upcoming_start + offset;
                 let remove_btn = IconButton::new(&icons::CLOSE)
@@ -2588,9 +2676,8 @@ fn queue_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
                     .on_press(move |s: &mut AppState| s.remove_from_queue(q_index))
                     .build(k)
                     .key(format!("queue-remove-{q_index}"))
-                    .press_scale(0.95);
+                    .press_scale(theme::PRESS_SCALE_CONTROL);
 
-                let show_source = has_mixed_queue || s.show_source_labels();
                 list = list.child(track_list_row(
                     s,
                     k,
@@ -2601,6 +2688,7 @@ fn queue_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
                     40.0,
                     format!("queue-row-{q_index}"),
                     show_source,
+                    upcoming_layout,
                     Some(remove_btn),
                     move |s: &mut AppState| s.play_queue_index(q_index),
                 ));
@@ -2625,6 +2713,184 @@ fn queue_view(s: &AppState, k: &Kit, is_compact: bool) -> El {
     root
 }
 
+#[derive(Clone, Copy)]
+struct TrackRowLayout {
+    is_table: bool,
+    show_album_col: bool,
+    show_album_in_subtitle: bool,
+    has_extra_action: bool,
+}
+
+impl TrackRowLayout {
+    fn table(is_compact: bool, content_w: f32, has_extra_action: bool) -> Self {
+        let is_table = !is_compact && content_w >= 540.0;
+        let show_album_col = is_table && content_w >= 640.0;
+        Self {
+            is_table,
+            show_album_col,
+            show_album_in_subtitle: !show_album_col,
+            has_extra_action,
+        }
+    }
+
+    fn compact() -> Self {
+        Self {
+            is_table: false,
+            show_album_col: false,
+            show_album_in_subtitle: true,
+            has_extra_action: false,
+        }
+    }
+
+    fn without_album_col(mut self) -> Self {
+        self.show_album_col = false;
+        self.show_album_in_subtitle = false;
+        self
+    }
+}
+
+const LEVEL_BAR_0: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 7.0),
+    Beat::new(0.24).translate(0.0, 1.5).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.48).translate(0.0, 8.5).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.72).translate(0.0, 3.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.92).translate(0.0, 7.0).easing(Easing::EASE_IN_OUT),
+];
+
+const LEVEL_BAR_1: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 2.0),
+    Beat::new(0.28).translate(0.0, 7.5).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.56).translate(0.0, 0.5).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.86).translate(0.0, 6.5).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.14).translate(0.0, 2.0).easing(Easing::EASE_IN_OUT),
+];
+
+const LEVEL_BAR_2: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 5.0),
+    Beat::new(0.20).translate(0.0, 8.5).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.42).translate(0.0, 2.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.60).translate(0.0, 7.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.78).translate(0.0, 5.0).easing(Easing::EASE_IN_OUT),
+];
+
+fn playing_level_indicator(k: &Kit, key_prefix: &str, animate: bool) -> El {
+    let ink = theme::accent_icon(k);
+    let specs: [(&'static [Beat], f32); 3] = [
+        (LEVEL_BAR_0, 5.0),
+        (LEVEL_BAR_1, 10.0),
+        (LEVEL_BAR_2, 7.0),
+    ];
+
+    let mut bars = row()
+        .key(format!("{key_prefix}-level-bars"))
+        .size(14.0, 12.0)
+        .justify_center()
+        .items_end()
+        .gap(2.0)
+        .a11y_hidden();
+
+    for (i, (beats, static_h)) in specs.into_iter().enumerate() {
+        if animate {
+            let fill_bar = el()
+                .key(format!("{key_prefix}-bar-{i}"))
+                .w(2.0)
+                .h(12.0)
+                .radius(1.0)
+                .fill(ink)
+                .a11y_hidden()
+                .sequence(Sequence::new(beats).repeating());
+            let slot = el()
+                .key(format!("{key_prefix}-bar-slot-{i}"))
+                .w(2.0)
+                .h(12.0)
+                .clip_rounded(1.0)
+                .a11y_hidden()
+                .child(fill_bar);
+            bars = bars.child(slot);
+        } else {
+            let bar = el()
+                .key(format!("{key_prefix}-bar-{i}"))
+                .w(2.0)
+                .h(static_h)
+                .radius(1.0)
+                .fill(ink)
+                .a11y_hidden();
+            bars = bars.child(bar);
+        }
+    }
+
+    bars
+}
+
+fn track_table_header(k: &Kit, key: impl Into<String>, layout: TrackRowLayout) -> El {
+    let header_font = TextStyle {
+        size: 11.0,
+        weight: 500.0,
+        line_height: 14.0,
+        ..k.ty.small
+    };
+    let trailing_w = if layout.has_extra_action { 92.0 } else { 60.0 };
+
+    let mut main_cols = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(12.0)
+        .child(
+            text("Title")
+                .grow(if layout.show_album_col { 1.5 } else { 1.0 })
+                .min_w(0.0)
+                .dir(Direction::Ltr)
+                .align(Align::Start)
+                .font(header_font)
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+
+    if layout.show_album_col {
+        main_cols = main_cols.child(
+            text("Album")
+                .grow(1.0)
+                .min_w(0.0)
+                .dir(Direction::Ltr)
+                .align(Align::Start)
+                .font(header_font)
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+    }
+
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pt(2.0)
+        .pb(8.0)
+        .mb(2.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.alpha(k.c.border_muted, 0.55))
+        .child(
+            text("#")
+                .w(36.0)
+                .align(Align::Center)
+                .font(header_font)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+        .child(main_cols)
+        .child(el().w(trailing_w).h(14.0).a11y_hidden())
+        .child(
+            text("Time")
+                .w(48.0)
+                .align(Align::End)
+                .font(header_font)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn track_list_row(
     s: &AppState,
@@ -2636,107 +2902,386 @@ fn track_list_row(
     art_size: f32,
     key: String,
     show_source_label: bool,
+    layout: TrackRowLayout,
     trailing_action: Option<El>,
     on_play: impl Fn(&mut AppState) + Send + Sync + 'static,
 ) -> El {
     let is_current = s.is_track_current_for(track.provider, &track.video_id);
+    let is_playing = is_current && s.playback.status == PlaybackStatus::Playing;
+    let is_buffering = is_current && s.playback.status == PlaybackStatus::Buffering;
+    let is_playing_or_buffering = is_playing || is_buffering;
+    let can_toggle_current = is_current
+        && matches!(
+            s.playback.status,
+            PlaybackStatus::Playing | PlaybackStatus::Buffering | PlaybackStatus::Paused
+        );
+    let row_hover_key = format!("{key}-t-{}-{}", track.provider.id(), track.video_id);
+    let is_hovered = s.hovered_track_row_key.as_deref() == Some(row_hover_key.as_str());
+
     let on_play: RowPlayAction = Arc::new(on_play);
-    let subtitle_row = track_subtitle_row(
+    let subtitle_row = track_subtitle_row_with_album(
         s,
         k,
         track,
         &key,
         show_source_label,
+        layout.show_album_in_subtitle,
         false,
         Some(Arc::clone(&on_play)),
     );
-    let title_str = track.title.clone();
-    let duration_str = track.display_duration();
+
     let title_color = if is_current {
         theme::accent_text(k)
     } else {
         k.c.text_base
     };
     let time_font = ty::mono_time(k);
-    let duration_color = if is_current {
-        theme::accent_text(k)
-    } else {
-        k.c.text_faint
-    };
+    let duration_str = track.display_duration();
+    let has_index_lane = layout.is_table || index_num.is_some();
 
-    let mut list_row = ListRow::new(track.title.clone())
-        .key(key.clone())
-        .control_size(ControlSize::Large)
-        .selected(is_current)
-        .on_press_tx(move |s: &mut AppState, tx| {
-            s.clear_inline_nav_hover_with_tx(tx);
-            on_play(s);
-        })
-        .title_with(move |font, _ink| {
-            row()
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .gap(sp::MD)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text(title_str).font(font).color(title_color).truncate())
-                        .child(subtitle_row),
-                )
-                .child(
-                    text(duration_str)
-                        .font(time_font)
-                        .color(duration_color),
-                )
-        });
-
-    if let Some(num) = index_num {
-        let leading = if is_current {
-            el().w(24.0)
-                .center()
-                .child(icon(&icons::PLAY, 12.0).color(theme::accent_icon(k)))
-        } else {
-            text(num.to_string())
-                .w(24.0)
-                .align(Align::Center)
-                .font(time_font)
-                .color(k.c.text_faint)
-        };
-        list_row = list_row.leading(leading);
-    }
-
-    list_row = list_row.leading(cover_art(
+    let mut art = cover_art(
         s,
         k,
         track.thumbnail_url.as_deref(),
         art_size,
         k.radius.md,
         format!("{key}-art"),
-    ));
-
-    if let Some(action) = trailing_action {
-        list_row = list_row.trailing(action);
+    );
+    if !has_index_lane && (is_current || is_hovered) {
+        let overlay_glyph = if is_current {
+            if is_hovered {
+                icon(
+                    if is_playing_or_buffering {
+                        &icons::PAUSE
+                    } else {
+                        &icons::PLAY
+                    },
+                    13.0,
+                )
+                .color(theme::accent_icon(k))
+                .a11y_hidden()
+            } else if is_buffering {
+                Spinner::new()
+                    .size(12.0)
+                    .color(theme::accent_icon(k))
+                    .build(k)
+            } else {
+                playing_level_indicator(k, &key, is_playing && s.window_focused)
+            }
+        } else {
+            icon(&icons::PLAY, 13.0)
+                .color(Color::WHITE)
+                .a11y_hidden()
+        };
+        art = art.child(
+            el().key(format!("{key}-art-active"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::BLACK.alpha(0.48))
+                .center()
+                .a11y_hidden()
+                .child(overlay_glyph),
+        );
     }
 
-    let border_color = if is_current {
-        theme::accent_border(k)
+    let title_col = col()
+        .key(format!("{key}-meta"))
+        .grow(1.0)
+        .min_w(0.0)
+        .items_start()
+        .dir(Direction::Ltr)
+        .gap(2.0)
+        .child(
+            text(track.title.clone())
+                .w_full()
+                .dir(Direction::Ltr)
+                .align(Align::Start)
+                .font(k.ty.body_medium)
+                .color(title_color)
+                .truncate(),
+        )
+        .child(subtitle_row);
+
+    let title_lane = row()
+        .key(format!("{key}-title-lane"))
+        .grow(if layout.show_album_col { 1.5 } else { 1.0 })
+        .min_w(0.0)
+        .center_y()
+        .gap(if layout.is_table { 12.0 } else { 10.0 })
+        .child(art)
+        .child(title_col);
+
+    let on_play_trigger = Arc::clone(&on_play);
+    let mut trigger = row()
+        .key("trigger")
+        .role("button")
+        .label(track.title.clone())
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(12.0)
+        .radius(k.radius.sm)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .press_scale(theme::PRESS_SCALE_ROW)
+        .on_press_tx(move |s: &mut AppState, tx| {
+            s.clear_inline_nav_hover_with_tx(tx);
+            if can_toggle_current {
+                s.toggle_play_pause();
+            } else {
+                on_play_trigger(s);
+            }
+        })
+        .child(title_lane);
+
+    if layout.show_album_col {
+        let mut album_cell = row()
+            .key(format!("{key}-album-lane"))
+            .grow(1.0)
+            .min_w(0.0)
+            .center_y()
+            .dir(Direction::Ltr);
+        if let Some(album) = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            let track_album = track.clone();
+            let album_key = format!(
+                "{key}-col-album-{}-{}",
+                track.provider.id(),
+                track.video_id
+            );
+            album_cell = album_cell.child(hover_armed_inline_nav_link(
+                s,
+                k,
+                album_key,
+                album,
+                k.ty.small,
+                false,
+                Arc::clone(&on_play),
+                move |s: &mut AppState| s.open_album_for_track(&track_album),
+            ));
+        }
+        trigger = trigger.child(album_cell);
+    }
+
+    let trigger = k.focus_ring(trigger, 2.0, -2.0);
+
+    let can_like = s.is_provider_authenticated(track.provider) || s.is_demo_scene;
+    let is_liked = s.is_track_liked_for(track.provider, &track.video_id, track.is_liked);
+    let mut like_slot = el()
+        .key(format!("{key}-like-slot"))
+        .w(28.0)
+        .h(28.0)
+        .center();
+    if can_like && (is_liked || is_hovered) {
+        let provider = track.provider;
+        let video_id = track.video_id.clone();
+        let heart_icon = if is_liked {
+            &icons::HEART_FILLED
+        } else {
+            &icons::HEART
+        };
+        let heart_color = if is_liked {
+            theme::accent_icon(k)
+        } else {
+            k.c.icon_muted
+        };
+        let like_btn = IconButton::from_el(icon(heart_icon, 14.0).color(heart_color))
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .label(if is_liked {
+                "Unlike track"
+            } else {
+                "Like track"
+            })
+            .help(if is_liked {
+                "Remove from Liked Songs"
+            } else {
+                "Add to Liked Songs"
+            })
+            .on_press(move |s: &mut AppState| {
+                s.toggle_like_track_for(provider, video_id.clone(), is_liked);
+            })
+            .build(k)
+            .key(format!("{key}-like"))
+            .checked(is_liked)
+            .press_scale(theme::PRESS_SCALE_CONTROL);
+        like_slot = like_slot.child(like_btn);
+    }
+
+    let mut more_slot = el()
+        .key(format!("{key}-more-slot"))
+        .w(28.0)
+        .h(28.0)
+        .center();
+    if is_hovered {
+        let ctx_target = ContextMenuTarget::Track {
+            track: track.clone(),
+            queue_index,
+            playlist_browse_id: playlist_browse_id.clone(),
+        };
+        let more_btn = IconButton::from_el(icon(&icons::MORE, 14.0).color(k.c.icon_muted))
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .label("More options")
+            .help("More options")
+            .on_press_tx(move |s: &mut AppState, tx| {
+                tx.instant();
+                let _ = s.clear_inline_nav_hover_with_tx(tx);
+                let point = tx
+                    .press_point()
+                    .map(|p| p.window())
+                    .unwrap_or(PointerPress { x: 240.0, y: 200.0 });
+                s.open_context_menu(ctx_target.clone(), point);
+            })
+            .build(k)
+            .key(format!("{key}-more"))
+            .press_scale(theme::PRESS_SCALE_CONTROL);
+        more_slot = more_slot.child(more_btn);
+    }
+
+    let mut trailing_slots = row()
+        .key(format!("{key}-trailing"))
+        .center_y()
+        .gap(4.0)
+        .child(like_slot);
+    if layout.has_extra_action || trailing_action.is_some() {
+        let mut extra_slot = el()
+            .key(format!("{key}-extra-slot"))
+            .w(28.0)
+            .h(28.0)
+            .center();
+        if let Some(action) = trailing_action {
+            extra_slot = extra_slot.child(action);
+        }
+        trailing_slots = trailing_slots.child(extra_slot);
+    }
+    trailing_slots = trailing_slots.child(more_slot);
+
+    let time_w = if layout.is_table { 48.0 } else { 44.0 };
+    let time_el = text(duration_str)
+        .w(time_w)
+        .align(Align::End)
+        .font(time_font)
+        .color(k.c.text_faint)
+        .single_line();
+
+    let row_fill = if is_current {
+        k.c.layer_01
     } else {
         Color::TRANSPARENT
     };
+
+    let mut row_el = k.apply_hover_motion(
+        row()
+            .key(key.clone())
+            .role("listitem")
+            .w_full()
+            .min_w(0.0)
+            .px(if layout.is_table { 12.0 } else { 8.0 })
+            .py(6.0)
+            .gap(if layout.is_table { 12.0 } else { 8.0 })
+            .center_y()
+            .radius(k.radius.md)
+            .fill(row_fill)
+            .hover(k.c.hover),
+    );
+
+    if has_index_lane {
+        let lane_w = if layout.is_table { 36.0 } else { 28.0 };
+        let index_content = if is_current {
+            if is_hovered {
+                let on_play_toggle = Arc::clone(&on_play);
+                IconButton::from_el(
+                    icon(
+                        if is_playing_or_buffering {
+                            &icons::PAUSE
+                        } else {
+                            &icons::PLAY
+                        },
+                        13.0,
+                    )
+                    .color(theme::accent_icon(k)),
+                )
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(if is_playing_or_buffering {
+                    "Pause"
+                } else {
+                    "Play"
+                })
+                .on_press_tx(move |s: &mut AppState, tx| {
+                    s.clear_inline_nav_hover_with_tx(tx);
+                    if can_toggle_current {
+                        s.toggle_play_pause();
+                    } else {
+                        on_play_toggle(s);
+                    }
+                })
+                .build(k)
+                .key(format!("{key}-index-toggle"))
+                .press_scale(theme::PRESS_SCALE_CONTROL)
+            } else if is_buffering {
+                Spinner::new()
+                    .size(12.0)
+                    .color(theme::accent_icon(k))
+                    .build(k)
+            } else {
+                playing_level_indicator(k, &key, is_playing && s.window_focused)
+            }
+        } else if is_hovered {
+            let on_play_idx = Arc::clone(&on_play);
+            IconButton::from_el(icon(&icons::PLAY, 12.0).color(k.c.icon_base))
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(format!("Play {}", track.title))
+                .on_press_tx(move |s: &mut AppState, tx| {
+                    s.clear_inline_nav_hover_with_tx(tx);
+                    on_play_idx(s);
+                })
+                .build(k)
+                .key(format!("{key}-index-play"))
+                .press_scale(theme::PRESS_SCALE_CONTROL)
+        } else {
+            let label = index_num.map(|n| n.to_string()).unwrap_or_default();
+            text(label)
+                .w(lane_w)
+                .align(Align::Center)
+                .font(time_font)
+                .color(k.c.text_faint)
+                .single_line()
+        };
+
+        let index_lane = el()
+            .key(format!("{key}-index-lane"))
+            .w(lane_w)
+            .h(28.0)
+            .center()
+            .child(index_content);
+        row_el = row_el.child(index_lane);
+    }
+
+    let row_el = row_el
+        .child(trigger)
+        .child(trailing_slots)
+        .child(time_el);
+
     attach_track_interactions(
-        list_row.build(k).min_w(0.0).border(1.0, border_color),
+        row_el,
         track.clone(),
         queue_index,
         playlist_browse_id,
         true,
         key,
         true,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_track_interactions(
     element: El,
     track: Track,
@@ -2745,6 +3290,7 @@ fn attach_track_interactions(
     prewarm: bool,
     slot_key: String,
     fill_width: bool,
+    track_row_hover: bool,
 ) -> El {
     let inner = if prewarm && track.provider == MusicProvider::YouTubeMusic {
         let provider = track.provider;
@@ -2759,6 +3305,7 @@ fn attach_track_interactions(
     let share_target = ShareTarget::from_track(&track);
     let hover_key = format!("{slot_key}-t-{}-{}", track.provider.id(), track.video_id);
     let slot_for_hover = hover_key.clone();
+    let row_key_for_hover = hover_key.clone();
     let ctx_target = ContextMenuTarget::Track {
         track,
         queue_index,
@@ -2775,8 +3322,27 @@ fn attach_track_interactions(
             s.open_context_menu(ctx_target.clone(), point);
         })
         .on_hover_change(move |s: &mut AppState, inside, tx| {
-            tx.live_only();
             s.set_hovered_share_target(slot_for_hover.clone(), share_target.clone(), inside);
+            if track_row_hover {
+                let changed = if inside {
+                    s.hovered_track_row_key.as_deref() != Some(row_key_for_hover.as_str())
+                } else {
+                    s.hovered_track_row_key.as_deref() == Some(row_key_for_hover.as_str())
+                };
+                if changed {
+                    tx.local_only();
+                    tx.instant();
+                    if inside {
+                        s.set_hovered_track_row(Some(row_key_for_hover.clone()));
+                    } else {
+                        s.set_hovered_track_row(None);
+                    }
+                } else {
+                    tx.live_only();
+                }
+            } else {
+                tx.live_only();
+            }
         })
 }
 
@@ -2895,7 +3461,7 @@ fn error_callout(
                 .on_press(handler)
                 .build(k)
                 .key(format!("{key}-action"))
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
 
@@ -2918,9 +3484,92 @@ fn empty_callout(
                 .on_press(handler)
                 .build(k)
                 .key(format!("{key}-action"))
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
     }
 
     el().w_full().max_w(520.0).child(callout.build(k).key(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtl_track_title_aligns_to_leading_edge() {
+        use rune::render::KIND_GLYPH;
+        use rune::{Cx, Env, Runtime};
+
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            col()
+                .w(320.0)
+                .items_start()
+                .dir(Direction::Ltr)
+                .child(
+                    text("عالية على أبخرة النسغ البدائية")
+                        .w_full()
+                        .dir(Direction::Ltr)
+                        .align(Align::Start)
+                        .truncate(),
+                )
+        }
+
+        let mut rt = Runtime::new((), view, (320.0, 80.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let glyph_rects: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|inst| inst.params[1] == KIND_GLYPH)
+            .map(|inst| inst.rect)
+            .collect();
+        assert!(
+            !glyph_rects.is_empty(),
+            "expected Arabic track title to emit glyph instances"
+        );
+
+        let min_x = glyph_rects
+            .iter()
+            .map(|rect| rect[0])
+            .fold(f32::INFINITY, f32::min);
+        let max_x = glyph_rects
+            .iter()
+            .map(|rect| rect[0] + rect[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        assert!(
+            min_x < 16.0,
+            "expected RTL track title with Direction::Ltr + Align::Start to start near leading edge (x < 16.0), got min_x={min_x}, max_x={max_x}"
+        );
+        assert!(
+            max_x < 304.0,
+            "expected RTL track title not to be pushed flush against the right edge of the 320px container, got min_x={min_x}, max_x={max_x}"
+        );
+    }
+
+    #[test]
+    fn track_row_layout_album_visibility_distinguishes_narrow_from_album_page() {
+        let wide = TrackRowLayout::table(false, 800.0, false);
+        assert!(wide.is_table);
+        assert!(wide.show_album_col);
+        assert!(!wide.show_album_in_subtitle);
+
+        let narrow_table = TrackRowLayout::table(false, 580.0, false);
+        assert!(narrow_table.is_table);
+        assert!(!narrow_table.show_album_col);
+        assert!(narrow_table.show_album_in_subtitle);
+
+        let compact = TrackRowLayout::compact();
+        assert!(!compact.is_table);
+        assert!(!compact.show_album_col);
+        assert!(compact.show_album_in_subtitle);
+
+        let album_wide = TrackRowLayout::table(false, 800.0, false).without_album_col();
+        assert!(!album_wide.show_album_col);
+        assert!(!album_wide.show_album_in_subtitle);
+
+        let album_narrow = TrackRowLayout::table(true, 400.0, false).without_album_col();
+        assert!(!album_narrow.show_album_col);
+        assert!(!album_narrow.show_album_in_subtitle);
+    }
 }

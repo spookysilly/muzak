@@ -1,10 +1,168 @@
-use rune::{Align, Cursor, Cx, El, TextStyle, col, el, icon, row, text};
+use rune::{
+    Align, Curve, Cursor, Cx, Direction, El, GridTrack, Icon, TextStyle, col, el, icon, row, text,
+};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, LinkVariant, Slider, Spinner};
 
 use crate::models::{ContextMenuTarget, NavTab, PlaybackStatus, ShareTarget, Track, format_seconds};
-use crate::state::AppState;
+use crate::state::{AppState, RepeatMode};
 use crate::theme::{self, icons, sp, ty};
 use crate::ui::views::{cover_art, inline_nav_link_tx};
+
+#[allow(clippy::too_many_arguments)]
+fn slider_with_hover_thumb(
+    k: &Kit,
+    key: &'static str,
+    slider: El,
+    frac: f32,
+    hit_h: f32,
+    thumb_d: f32,
+    force_visible: bool,
+    disabled: bool,
+    width: Option<f32>,
+) -> El {
+    let frac = frac.clamp(0.0, 1.0);
+    let fade = Curve::tween(0.10, theme::STRONG_EASE_OUT);
+
+    let mut container = el()
+        .key(key)
+        .h(hit_h)
+        .hover_group()
+        .hover_motion(fade, fade);
+    container = match width {
+        Some(w) => container.w(w),
+        None => container.w_full().min_w(0.0),
+    };
+    container = container.child(slider);
+
+    if !disabled {
+        let lead_share = frac * 2.0;
+        let trail_share = (1.0 - frac).max(0.0) * 2.0;
+        let thumb_y = (hit_h - thumb_d) * 0.5;
+        let mut thumb = k.elevate(
+            el().key("thumb")
+                .grid_place(1, 1, 0, 1)
+                .size(thumb_d, thumb_d)
+                .mt(thumb_y)
+                .radius(thumb_d * 0.5)
+                .fill(k.c.text_base)
+                .a11y_hidden(),
+            &k.elevation.knob,
+        );
+        if force_visible {
+            thumb = thumb.opacity(1.0);
+        } else {
+            thumb = thumb.group_opacity(0.0, 1.0);
+        }
+
+        let thumb_layer = el()
+            .key("thumb-layer")
+            .pin(Some(-thumb_d * 0.5), Some(0.0), Some(-thumb_d * 0.5), Some(0.0))
+            .grid_columns(&[
+                GridTrack::new(0.0, lead_share),
+                GridTrack::fixed(thumb_d),
+                GridTrack::new(0.0, trail_share),
+            ])
+            .inert()
+            .a11y_hidden()
+            .child(thumb);
+
+        container = container.child(thumb_layer);
+    }
+
+    container
+}
+
+fn mode_toggle_button(
+    k: &Kit,
+    key: &'static str,
+    ic: &'static Icon,
+    label: &'static str,
+    help: &'static str,
+    active: bool,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let icon_color = if active {
+        k.c.text_base
+    } else {
+        k.c.icon_muted
+    };
+    let btn = IconButton::from_el(icon(ic, 15.0).color(icon_color))
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .label(label)
+        .help(help)
+        .pressed(active)
+        .on_press_tx(move |s: &mut AppState, tx| {
+            tx.instant();
+            on_press(s);
+        })
+        .build(k)
+        .key(key)
+        .press_scale(theme::PRESS_SCALE_CONTROL);
+
+    let mut wrap = el().key(format!("{key}-wrap")).size(28.0, 28.0).child(btn);
+    if active {
+        wrap = wrap.child(
+            el().key(format!("{key}-dot"))
+                .pin(Some(12.5), None, None, Some(1.0))
+                .size(3.0, 3.0)
+                .radius(1.5)
+                .fill(k.c.text_base)
+                .inert()
+                .a11y_hidden(),
+        );
+    }
+    wrap
+}
+
+fn track_like_button(
+    s: &AppState,
+    k: &Kit,
+    track: &Track,
+    key: &'static str,
+    control_size: ControlSize,
+    icon_size: f32,
+    is_mini: bool,
+) -> El {
+    let is_liked = s.is_track_liked_for(track.provider, &track.video_id, track.is_liked);
+    let provider = track.provider;
+    let video_id = track.video_id.clone();
+    let heart_icon = if is_liked {
+        &icons::HEART_FILLED
+    } else {
+        &icons::HEART
+    };
+    let heart_color = if is_liked {
+        theme::accent_icon(k)
+    } else {
+        k.c.icon_muted
+    };
+    let mut btn = IconButton::from_el(icon(heart_icon, icon_size).color(heart_color))
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(control_size)
+        .label(if is_liked {
+            "Unlike track"
+        } else {
+            "Like track"
+        })
+        .help(if is_liked {
+            "Remove from Liked Songs"
+        } else {
+            "Add to Liked Songs"
+        })
+        .on_press(move |s: &mut AppState| {
+            s.toggle_like_track_for(provider, video_id.clone(), is_liked);
+        })
+        .build(k)
+        .key(key)
+        .shrink_by(0.0)
+        .checked(is_liked)
+        .press_scale(theme::PRESS_SCALE_CONTROL);
+    if is_mini {
+        btn = btn.no_window_drag();
+    }
+    btn
+}
 
 fn now_playing_meta(
     k: &Kit,
@@ -36,21 +194,25 @@ fn now_playing_meta(
                 }
                 s.open_album_for_track(&track_album);
             },
-        );
+        )
+        .dir(Direction::Ltr);
         if is_mini {
             link = link.no_window_drag();
         }
         row()
             .key(format!("{title_key}-row"))
-            .w_full()
             .min_w(0.0)
+            .dir(Direction::Ltr)
             .child(link)
     } else {
         text(track.title.clone())
             .key(title_key)
             .font(k.ty.ui_medium)
             .color(k.c.text_base)
+            .dir(Direction::Ltr)
+            .align(Align::Start)
             .truncate()
+            .min_w(0.0)
     };
 
     let artist_el = if !track.artist.trim().is_empty() {
@@ -69,35 +231,41 @@ fn now_playing_meta(
                 }
                 s.open_artist_for_track(&track_artist);
             },
-        );
+        )
+        .dir(Direction::Ltr);
         if is_mini {
             link = link.no_window_drag();
         }
         row()
             .key(format!("{artist_key}-row"))
-            .w_full()
             .min_w(0.0)
+            .dir(Direction::Ltr)
             .child(link)
     } else {
         text(track.artist.clone())
             .key(artist_key)
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)
+            .dir(Direction::Ltr)
+            .align(Align::Start)
             .truncate()
+            .min_w(0.0)
     };
 
     col()
         .key(meta_key)
-        .grow(1.0)
+        .shrink()
         .min_w(0.0)
+        .dir(Direction::Ltr)
         .gap(gap)
         .child(title_el)
         .child(artist_el)
 }
 
-pub fn player_bar(s: &AppState, k: &Kit, viewport_w: f32) -> El {
+pub fn player_bar(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Vec<El>) -> El {
+    let viewport_w = viewport.0;
     if viewport_w < 460.0 {
-        return compact_player_bar(s, k);
+        return compact_player_bar(s, k, viewport, overlays);
     }
 
     let is_narrow = viewport_w < 720.0;
@@ -113,10 +281,10 @@ pub fn player_bar(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(left_now_playing(s, k, viewport_w))
         .child(center_transport(s, k, viewport_w))
-        .child(right_controls(s, k, viewport_w))
+        .child(right_controls(s, k, viewport, overlays))
 }
 
-fn compact_player_bar(s: &AppState, k: &Kit) -> El {
+fn compact_player_bar(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Vec<El>) -> El {
     let is_playing = s.playback.status == PlaybackStatus::Playing;
     let is_buffering = s.playback.status == PlaybackStatus::Buffering;
     let has_track = s.current_track().is_some();
@@ -143,6 +311,26 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
             false,
         );
 
+        let mut meta_and_like = row()
+            .key("player-meta-like")
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(meta);
+
+        if viewport.0 >= 340.0 && (s.is_provider_authenticated(track.provider) || s.is_demo_scene) {
+            meta_and_like = meta_and_like.child(track_like_button(
+                s,
+                k,
+                track,
+                "player-like",
+                ControlSize::Small,
+                14.0,
+                false,
+            ));
+        }
+
         let ctx_target = ContextMenuTarget::Track {
             track: track.clone(),
             queue_index: None,
@@ -157,9 +345,10 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
             .grow(1.0)
             .min_w(0.0)
             .center_y()
+            .justify_start()
             .gap(sp::SM)
             .child(art)
-            .child(meta)
+            .child(meta_and_like)
             .on_secondary_press(move |s: &mut AppState, point, tx| {
                 tx.instant();
                 s.open_context_menu(ctx_target.clone(), point);
@@ -179,12 +368,16 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
                 text("Nothing playing")
                     .font(k.ty.ui_medium)
                     .color(k.c.text_muted)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .truncate(),
             )
             .child(
                 text("Select a track")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .truncate(),
             );
         row()
@@ -207,7 +400,7 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
         .on_press(|s: &mut AppState| s.prev_track())
         .build(k)
         .key("transport-prev")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let play_bg = k.c.bg_icon_button_contrast;
     let play_ink = k.c.submit_icon;
@@ -245,7 +438,7 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
                 k.on(k.c.submit_hover, play_bg),
                 k.on(k.c.contrast_pressed, play_bg),
             )
-            .press_scale(0.95)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut AppState| s.toggle_play_pause());
     }
@@ -265,7 +458,7 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
         .on_press(|s: &mut AppState| s.next_track())
         .build(k)
         .key("transport-next")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let eq_active = s.eq.enabled || s.eq_panel_open;
     let eq_color = if eq_active {
@@ -273,7 +466,7 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
     } else {
         k.c.icon_muted
     };
-    let eq_btn = IconButton::from_el(icon(&icons::EQUALIZER, 14.0).color(eq_color))
+    let eq_trigger = IconButton::from_el(icon(&icons::EQUALIZER, 14.0).color(eq_color))
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label("Equalizer")
@@ -285,9 +478,12 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
         })
         .build(k)
         .key("player-eq-toggle")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
+    let eq_btn = crate::ui::eq_panel::popover(s, k, viewport, eq_trigger, overlays);
 
-    let speakers_btn = speakers_toggle_button(s, k, true);
+    let speakers_trigger = speakers_toggle_button(s, k, true);
+    let speakers_btn =
+        crate::ui::speaker_picker::popover(s, k, viewport, speakers_trigger, overlays);
 
     let actions = row()
         .key("transport-buttons")
@@ -325,6 +521,11 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
 
     let scrub_kit = theme::slider_kit(k);
     let dur_f32 = duration.max(1.0) as f32;
+    let scrub_frac = if duration > 0.0 {
+        (shown_pos / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
     let scrub_slider = Slider::new("player-scrub", shown_pos as f32)
         .range(0.0..=dur_f32)
         .knobless()
@@ -347,6 +548,18 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
         })
         .build(&scrub_kit);
 
+    let scrub_bar = slider_with_hover_thumb(
+        k,
+        "player-scrub-wrap",
+        scrub_slider,
+        scrub_frac,
+        20.0,
+        10.0,
+        s.scrub_preview_secs.is_some(),
+        duration <= 0.0,
+        None,
+    );
+
     let time_font = ty::mono_time(k);
     let timeline = row()
         .key("transport-timeline")
@@ -366,7 +579,7 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
             el().key("scrub-slot")
                 .grow(1.0)
                 .min_w(60.0)
-                .child(scrub_slider),
+                .child(scrub_bar),
         )
         .child(
             text(duration_label)
@@ -391,7 +604,13 @@ fn compact_player_bar(s: &AppState, k: &Kit) -> El {
         .child(timeline)
 }
 
-pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32, f32)) -> El {
+pub fn mini_player(
+    s: &AppState,
+    cx: &mut Cx<AppState>,
+    k: &Kit,
+    viewport: (f32, f32),
+    overlays: &mut Vec<El>,
+) -> El {
     let (vw, vh) = viewport;
     let insets = cx.chrome_insets();
     let is_ultra_short = vh < 140.0;
@@ -412,7 +631,7 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
     } else {
         k.c.icon_muted
     };
-    let eq_btn = IconButton::from_el(icon(&icons::EQUALIZER, 14.0).color(eq_color))
+    let eq_trigger = IconButton::from_el(icon(&icons::EQUALIZER, 14.0).color(eq_color))
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label("Equalizer")
@@ -424,7 +643,12 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
         })
         .build(k)
         .key("mini-eq-toggle")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
+    let eq_btn = crate::ui::eq_panel::popover(s, k, viewport, eq_trigger, overlays);
+
+    let speakers_trigger = speakers_toggle_button(s, k, true);
+    let speakers_btn =
+        crate::ui::speaker_picker::popover(s, k, viewport, speakers_trigger, overlays);
 
     let effective_vol = if s.playback.is_muted {
         0.0
@@ -447,7 +671,7 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
     .on_press(|s: &mut AppState| s.toggle_mute())
     .build(k)
     .key("mini-mute")
-    .press_scale(0.95);
+    .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let mut top_controls = row()
         .key("mini-top-controls")
@@ -456,7 +680,7 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
         .gap(2.0)
         .no_window_drag()
         .child(eq_btn)
-        .child(speakers_toggle_button(s, k, true))
+        .child(speakers_btn)
         .child(mute_btn);
 
     if vw >= 420.0 {
@@ -464,6 +688,7 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
         let vol_pct = (effective_vol * 100.0).round() as u32;
         let vol_slider = Slider::new("mini-volume", effective_vol)
             .range(0.0..=1.0)
+            .knobless()
             .width(64.0)
             .control_size(ControlSize::Mini)
             .label("Volume")
@@ -474,7 +699,18 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
                 s.set_volume(val);
             })
             .build(&vol_kit);
-        top_controls = top_controls.child(el().pl(2.0).child(vol_slider));
+        let vol_bar = slider_with_hover_thumb(
+            k,
+            "mini-volume-wrap",
+            vol_slider,
+            effective_vol,
+            16.0,
+            10.0,
+            false,
+            false,
+            Some(64.0),
+        );
+        top_controls = top_controls.child(el().pl(2.0).child(vol_bar));
     }
 
     let mut top_bar = row()
@@ -512,6 +748,26 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
             true,
         );
 
+        let mut meta_and_like = row()
+            .key("mini-meta-like")
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(meta);
+
+        if vw >= 330.0 && (s.is_provider_authenticated(track.provider) || s.is_demo_scene) {
+            meta_and_like = meta_and_like.child(track_like_button(
+                s,
+                k,
+                track,
+                "mini-like",
+                ControlSize::Small,
+                14.0,
+                true,
+            ));
+        }
+
         let ctx_target = ContextMenuTarget::Track {
             track: track.clone(),
             queue_index: None,
@@ -526,9 +782,10 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
             .grow(1.0)
             .min_w(0.0)
             .center_y()
+            .justify_start()
             .gap(row_gap)
             .child(art)
-            .child(meta)
+            .child(meta_and_like)
             .on_secondary_press(move |s: &mut AppState, point, tx| {
                 tx.instant();
                 s.open_context_menu(ctx_target.clone(), point);
@@ -548,12 +805,16 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
                 text("Nothing playing")
                     .font(k.ty.ui_medium)
                     .color(k.c.text_muted)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .truncate(),
             )
             .child(
                 text("Select a track")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .truncate(),
             );
         row()
@@ -580,7 +841,7 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
         .on_press(|s: &mut AppState| s.prev_track())
         .build(k)
         .key("mini-prev")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let play_bg = k.c.bg_icon_button_contrast;
     let play_ink = k.c.submit_icon;
@@ -614,7 +875,7 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
                 k.on(k.c.submit_hover, play_bg),
                 k.on(k.c.contrast_pressed, play_bg),
             )
-            .press_scale(0.95)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut AppState| s.toggle_play_pause());
     }
@@ -634,54 +895,15 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
         .on_press(|s: &mut AppState| s.next_track())
         .build(k)
         .key("mini-next")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
-    let mut transport = row()
+    let transport = row()
         .key("mini-transport")
         .center_y()
-        .gap(if vw < 330.0 { 2.0 } else { 4.0 });
-
-    if vw >= 330.0
-        && let Some(track) = s.current_track()
-        && (s.is_provider_authenticated(track.provider) || s.is_demo_scene)
-    {
-        let is_liked = s.is_track_liked_for(track.provider, &track.video_id, track.is_liked);
-        let provider = track.provider;
-        let video_id = track.video_id.clone();
-        let heart_icon = if is_liked {
-            &icons::HEART_FILLED
-        } else {
-            &icons::HEART
-        };
-        let heart_color = if is_liked {
-            theme::accent_icon(k)
-        } else {
-            k.c.icon_muted
-        };
-        let like_btn = IconButton::from_el(icon(heart_icon, 14.0).color(heart_color))
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .label(if is_liked {
-                "Unlike track"
-            } else {
-                "Like track"
-            })
-            .help(if is_liked {
-                "Remove from Liked Songs"
-            } else {
-                "Add to Liked Songs"
-            })
-            .on_press(move |s: &mut AppState| {
-                s.toggle_like_track_for(provider, video_id.clone(), is_liked);
-            })
-            .build(k)
-            .key("mini-like")
-            .checked(is_liked)
-            .press_scale(0.95);
-        transport = transport.child(like_btn);
-    }
-
-    transport = transport.child(prev_btn).child(play_btn).child(next_btn);
+        .gap(if vw < 330.0 { 2.0 } else { 4.0 })
+        .child(prev_btn)
+        .child(play_btn)
+        .child(next_btn);
 
     let middle_row = row()
         .key("mini-main")
@@ -712,6 +934,11 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
 
     let scrub_kit = theme::slider_kit(k);
     let dur_f32 = duration.max(1.0) as f32;
+    let scrub_frac = if duration > 0.0 {
+        (shown_pos / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
     let scrub_slider = Slider::new("mini-scrub", shown_pos as f32)
         .range(0.0..=dur_f32)
         .knobless()
@@ -734,6 +961,18 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
         })
         .build(&scrub_kit);
 
+    let scrub_bar = slider_with_hover_thumb(
+        k,
+        "mini-scrub-wrap",
+        scrub_slider,
+        scrub_frac,
+        20.0,
+        10.0,
+        s.scrub_preview_secs.is_some(),
+        duration <= 0.0,
+        None,
+    );
+
     let time_font = ty::mono_time(k);
     let timeline = row()
         .key("mini-timeline")
@@ -755,7 +994,7 @@ pub fn mini_player(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, viewport: (f32,
             el().key("mini-scrub-slot")
                 .grow(1.0)
                 .min_w(60.0)
-                .child(scrub_slider),
+                .child(scrub_bar),
         )
         .child(
             text(duration_label)
@@ -789,11 +1028,11 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         150.0
     };
     let max_w = if !is_narrow {
-        340.0
+        320.0
     } else if is_very_narrow {
         185.0
     } else {
-        240.0
+        232.0
     };
     let inner_gap = if is_narrow { sp::SM } else { sp::MD };
     let show_like = viewport_w >= 460.0;
@@ -804,7 +1043,7 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         .min_w(min_w)
         .max_w(max_w)
         .center_y()
-        .gap(inner_gap);
+        .justify_start();
 
     if let Some(track) = s.current_track() {
         let art = k.elevate(
@@ -837,53 +1076,35 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         let slot_key = format!("player-now-hover-{}-{}", track.provider.id(), track.video_id);
         let slot_for_hover = slot_key.clone();
 
-        let mut track_row = row()
-            .key(slot_key)
-            .w_full()
+        let mut meta_and_like = row()
+            .key("player-meta-like")
+            .shrink()
+            .min_w(0.0)
             .center_y()
-            .gap(inner_gap)
-            .child(art)
+            .gap(8.0)
             .child(meta);
 
         if show_like && (s.is_provider_authenticated(track.provider) || s.is_demo_scene) {
-            let is_liked = s.is_track_liked_for(track.provider, &track.video_id, track.is_liked);
-            let provider = track.provider;
-            let video_id = track.video_id.clone();
-            let heart_icon = if is_liked {
-                &icons::HEART_FILLED
-            } else {
-                &icons::HEART
-            };
-            let heart_color = if is_liked {
-                theme::accent_icon(k)
-            } else {
-                k.c.icon_muted
-            };
-
-            let like_btn = IconButton::from_el(icon(heart_icon, 16.0).color(heart_color))
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .label(if is_liked {
-                    "Unlike track"
-                } else {
-                    "Like track"
-                })
-                .help(if is_liked {
-                    "Remove from Liked Songs"
-                } else {
-                    "Add to Liked Songs"
-                })
-                .on_press(move |s: &mut AppState| {
-                    s.toggle_like_track_for(provider, video_id.clone(), is_liked);
-                })
-                .build(k)
-                .key("player-like")
-                .checked(is_liked)
-                .press_scale(0.95);
-            track_row = track_row.child(like_btn);
+            meta_and_like = meta_and_like.child(track_like_button(
+                s,
+                k,
+                track,
+                "player-like",
+                ControlSize::Large,
+                16.0,
+                false,
+            ));
         }
 
-        let track_row = track_row
+        let track_row = row()
+            .key(slot_key)
+            .shrink()
+            .min_w(0.0)
+            .max_w(max_w)
+            .center_y()
+            .gap(inner_gap)
+            .child(art)
+            .child(meta_and_like)
             .on_secondary_press(move |s: &mut AppState, point, tx| {
                 tx.instant();
                 s.open_context_menu(ctx_target.clone(), point);
@@ -905,15 +1126,22 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
                 text("Nothing playing")
                     .font(k.ty.ui_medium)
                     .color(k.c.text_muted)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .truncate(),
             )
             .child(
                 text("Select a track")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint)
+                    .dir(Direction::Ltr)
+                    .align(Align::Start)
                     .truncate(),
             );
-        left = left.child(placeholder_art).child(meta);
+        left = left
+            .gap(inner_gap)
+            .child(placeholder_art)
+            .child(meta);
     }
 
     left
@@ -922,6 +1150,7 @@ fn left_now_playing(s: &AppState, k: &Kit, viewport_w: f32) -> El {
 fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
     let is_narrow = viewport_w < 720.0;
     let is_very_narrow = viewport_w < 600.0;
+    let show_modes = viewport_w >= 560.0;
     let is_playing = s.playback.status == PlaybackStatus::Playing;
     let is_buffering = s.playback.status == PlaybackStatus::Buffering;
     let has_track = s.current_track().is_some();
@@ -936,7 +1165,7 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         .on_press(|s: &mut AppState| s.prev_track())
         .build(k)
         .key("transport-prev")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let play_bg = k.c.bg_icon_button_contrast;
     let play_ink = k.c.submit_icon;
@@ -979,7 +1208,7 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
                 k.on(k.c.submit_hover, play_bg),
                 k.on(k.c.contrast_pressed, play_bg),
             )
-            .press_scale(0.95)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut AppState| s.toggle_play_pause());
     }
@@ -999,15 +1228,53 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         .on_press(|s: &mut AppState| s.next_track())
         .build(k)
         .key("transport-next")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
-    let buttons = row()
+    let mut buttons = row()
         .key("transport-buttons")
         .center_y()
-        .gap(if is_very_narrow { sp::SM } else { sp::MD })
-        .child(prev_btn)
-        .child(play_btn)
-        .child(next_btn);
+        .gap(if is_very_narrow { sp::SM } else { sp::MD });
+
+    if show_modes {
+        let shuffle_btn = mode_toggle_button(
+            k,
+            "transport-shuffle",
+            &icons::SHUFFLE,
+            if s.shuffle_enabled {
+                "Disable shuffle"
+            } else {
+                "Enable shuffle"
+            },
+            if s.shuffle_enabled {
+                "Shuffle On"
+            } else {
+                "Shuffle"
+            },
+            s.shuffle_enabled,
+            |s: &mut AppState| s.toggle_shuffle(),
+        );
+        buttons = buttons.child(shuffle_btn);
+    }
+
+    buttons = buttons.child(prev_btn).child(play_btn).child(next_btn);
+
+    if show_modes {
+        let (repeat_icon, repeat_active, repeat_label, repeat_help) = match s.repeat_mode {
+            RepeatMode::Off => (&icons::REPEAT, false, "Repeat off", "Repeat"),
+            RepeatMode::All => (&icons::REPEAT, true, "Repeat all", "Repeat All"),
+            RepeatMode::One => (&icons::REPEAT_ONE, true, "Repeat one", "Repeat One"),
+        };
+        let repeat_btn = mode_toggle_button(
+            k,
+            "transport-repeat",
+            repeat_icon,
+            repeat_label,
+            repeat_help,
+            repeat_active,
+            |s: &mut AppState| s.cycle_repeat_mode(),
+        );
+        buttons = buttons.child(repeat_btn);
+    }
 
     let duration = s.effective_duration();
     let shown_pos = s
@@ -1028,6 +1295,11 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
 
     let scrub_kit = theme::slider_kit(k);
     let dur_f32 = duration.max(1.0) as f32;
+    let scrub_frac = if duration > 0.0 {
+        (shown_pos / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
     let scrub_slider = Slider::new("player-scrub", shown_pos as f32)
         .range(0.0..=dur_f32)
         .knobless()
@@ -1050,12 +1322,24 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         })
         .build(&scrub_kit);
 
+    let scrub_bar = slider_with_hover_thumb(
+        k,
+        "player-scrub-wrap",
+        scrub_slider,
+        scrub_frac,
+        20.0,
+        10.0,
+        s.scrub_preview_secs.is_some(),
+        duration <= 0.0,
+        None,
+    );
+
     let time_font = ty::mono_time(k);
     let time_w = if is_narrow { 38.0 } else { 44.0 };
     let timeline = row()
         .key("transport-timeline")
         .w_full()
-        .max_w(500.0)
+        .max_w(580.0)
         .center_y()
         .gap(if is_narrow { 6.0 } else { 10.0 })
         .child(
@@ -1071,7 +1355,7 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
             el().key("scrub-slot")
                 .grow(1.0)
                 .min_w(if is_narrow { 60.0 } else { 100.0 })
-                .child(scrub_slider),
+                .child(scrub_bar),
         )
         .child(
             text(duration_label)
@@ -1084,9 +1368,9 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         );
 
     let center_min_w = if viewport_w >= 790.0 {
-        220.0
+        260.0
     } else if !is_narrow {
-        196.0
+        220.0
     } else if is_very_narrow {
         170.0
     } else {
@@ -1104,7 +1388,13 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         .child(timeline)
 }
 
-fn right_controls(s: &AppState, k: &Kit, viewport_w: f32) -> El {
+fn right_controls(
+    s: &AppState,
+    k: &Kit,
+    viewport: (f32, f32),
+    overlays: &mut Vec<El>,
+) -> El {
+    let viewport_w = viewport.0;
     let is_narrow = viewport_w < 720.0;
     let is_very_narrow = viewport_w < 600.0;
     let show_volume = viewport_w >= 720.0;
@@ -1116,7 +1406,7 @@ fn right_controls(s: &AppState, k: &Kit, viewport_w: f32) -> El {
     } else {
         k.c.icon_muted
     };
-    let eq_btn = IconButton::from_el(icon(&icons::EQUALIZER, 16.0).color(eq_color))
+    let eq_trigger = IconButton::from_el(icon(&icons::EQUALIZER, 16.0).color(eq_color))
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Large)
         .label("Equalizer")
@@ -1128,7 +1418,12 @@ fn right_controls(s: &AppState, k: &Kit, viewport_w: f32) -> El {
         })
         .build(k)
         .key("player-eq-toggle")
-        .press_scale(0.95);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
+    let eq_btn = crate::ui::eq_panel::popover(s, k, viewport, eq_trigger, overlays);
+
+    let speakers_trigger = speakers_toggle_button(s, k, false);
+    let speakers_btn =
+        crate::ui::speaker_picker::popover(s, k, viewport, speakers_trigger, overlays);
 
     let effective_vol = if s.playback.is_muted {
         0.0
@@ -1151,14 +1446,14 @@ fn right_controls(s: &AppState, k: &Kit, viewport_w: f32) -> El {
     .on_press(|s: &mut AppState| s.toggle_mute())
     .build(k)
     .key("player-mute")
-    .press_scale(0.95);
+    .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let max_w = if !is_narrow {
-        340.0
+        320.0
     } else if is_very_narrow {
         185.0
     } else {
-        240.0
+        232.0
     };
 
     let mut controls = row()
@@ -1190,20 +1485,20 @@ fn right_controls(s: &AppState, k: &Kit, viewport_w: f32) -> El {
             })
             .build(k)
             .key("player-queue-toggle")
-            .press_scale(0.95);
+            .press_scale(theme::PRESS_SCALE_CONTROL);
         controls = controls.child(queue_btn);
     }
 
-    controls = controls
-        .child(speakers_toggle_button(s, k, false))
-        .child(mute_btn);
+    controls = controls.child(speakers_btn).child(mute_btn);
 
     if show_volume {
         let vol_kit = theme::neutral_slider_kit(k);
         let vol_pct = (effective_vol * 100.0).round() as u32;
+        let vol_w = if viewport_w < 790.0 { 74.0 } else { 96.0 };
         let vol_slider = Slider::new("player-volume", effective_vol)
             .range(0.0..=1.0)
-            .width(if viewport_w < 790.0 { 74.0 } else { 96.0 })
+            .knobless()
+            .width(vol_w)
             .control_size(ControlSize::Mini)
             .label("Volume")
             .hide_label()
@@ -1213,7 +1508,18 @@ fn right_controls(s: &AppState, k: &Kit, viewport_w: f32) -> El {
                 s.set_volume(val);
             })
             .build(&vol_kit);
-        controls = controls.child(vol_slider);
+        let vol_bar = slider_with_hover_thumb(
+            k,
+            "player-volume-wrap",
+            vol_slider,
+            effective_vol,
+            16.0,
+            10.0,
+            false,
+            false,
+            Some(vol_w),
+        );
+        controls = controls.child(vol_bar);
     }
 
     controls
@@ -1254,7 +1560,7 @@ fn speakers_toggle_button(s: &AppState, k: &Kit, compact: bool) -> El {
             .fill(theme::accent_soft(k))
             .border(1.0, theme::accent_border(k))
             .cursor(Cursor::Pointer)
-            .press_scale(0.95)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
             .child(icon(&icons::AIRPLAY, icon_sz).color(icon_color).a11y_hidden())
             .child(
                 text(active_count.max(1).to_string())
@@ -1264,7 +1570,6 @@ fn speakers_toggle_button(s: &AppState, k: &Kit, compact: bool) -> El {
                     .a11y_hidden(),
             )
             .on_press_tx(|s: &mut AppState, tx| {
-                tx.instant();
                 s.toggle_speaker_picker(tx);
             });
         k.focus_ring(k.interactive(pill), 2.0, 1.0)
@@ -1280,11 +1585,317 @@ fn speakers_toggle_button(s: &AppState, k: &Kit, compact: bool) -> El {
             .help("Audio Outputs")
             .pressed(is_active)
             .on_press_tx(|s: &mut AppState, tx| {
-                tx.instant();
                 s.toggle_speaker_picker(tx);
             })
             .build(k)
             .key("player-speakers-toggle")
-            .press_scale(0.95)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn hover_thumb_fades_on_hover_and_aligns_center_across_range() {
+        const WIDTH: f32 = 200.0;
+        const HIT_H: f32 = 20.0;
+        const THUMB_D: f32 = 10.0;
+
+        fn view(f: &f32, _: &mut Cx<f32>) -> El {
+            let k = theme::kit_for("default", true);
+            let slider = el().key("slider-hit").size(WIDTH, HIT_H);
+            el().size(300.0, 80.0).pl(20.0).pt(20.0).child(
+                slider_with_hover_thumb(
+                    k,
+                    "scrub-wrap",
+                    slider,
+                    *f,
+                    HIT_H,
+                    THUMB_D,
+                    false,
+                    false,
+                    Some(WIDTH),
+                ),
+            )
+        }
+
+        for frac in [0.0_f32, 0.25, 0.5, 1.0] {
+            let mut rt = Runtime::new(
+                frac,
+                view,
+                (300.0, 80.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+
+            let find = |rt: &Runtime<f32>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing element {key}"))
+            };
+
+            let wrap = find(&rt, "scrub-wrap");
+            let thumb = find(&rt, "thumb");
+            assert!(thumb.inert, "thumb must stay inert for pointer pass-through");
+            assert!(
+                thumb.opacity <= 0.001,
+                "thumb should be hidden at rest, got {}",
+                thumb.opacity
+            );
+
+            let expected_center_x = wrap.rect[0] + frac * wrap.rect[2];
+            let actual_center_x = thumb.rect[0] + thumb.rect[2] * 0.5;
+            assert!(
+                (actual_center_x - expected_center_x).abs() < 0.5,
+                "frac={frac}: expected thumb center {expected_center_x}, got {actual_center_x} (wrap={:?}, thumb={:?})",
+                wrap.rect,
+                thumb.rect
+            );
+
+            // Hover container: inert thumb must fade smoothly over ~100ms.
+            rt.pointer_move(wrap.rect[0] + 10.0, wrap.rect[1] + 10.0);
+            rt.frame(0.04);
+            let mid_opacity = find(&rt, "thumb").opacity;
+            assert!(
+                mid_opacity > 0.05 && mid_opacity < 0.99,
+                "frac={frac}: expected smooth mid-fade opacity at 40ms, got {mid_opacity}"
+            );
+
+            rt.frame(0.10);
+            let hovered_opacity = find(&rt, "thumb").opacity;
+            assert!(
+                hovered_opacity >= 0.99,
+                "frac={frac}: expected thumb fully visible after 140ms hover, got {hovered_opacity}"
+            );
+
+            // Leave container: thumb fades back out.
+            rt.pointer_move(290.0, 70.0);
+            rt.frame(0.15);
+            let exit_opacity = find(&rt, "thumb").opacity;
+            assert!(
+                exit_opacity <= 0.01,
+                "frac={frac}: expected thumb hidden after hover exit, got {exit_opacity}"
+            );
+        }
+    }
+
+    fn test_state_with_track(title: &str, artist: &str, album: Option<&str>) -> AppState {
+        let mut s = AppState::new_with_theme_overrides(None, None);
+        s.artwork.settle_brand_icon_for_test();
+        s.is_demo_scene = true;
+        s.queue = vec![Track {
+            provider: crate::models::MusicProvider::Spotify,
+            video_id: "track-1".into(),
+            title: title.into(),
+            artist: artist.into(),
+            artist_browse_id: Some("artist-1".into()),
+            album: album.map(str::to_string),
+            album_browse_id: album.map(|_| "album-1".to_string()),
+            duration_text: Some("5:37".into()),
+            duration_secs: Some(337.0),
+            thumbnail_url: None,
+            playlist_id: None,
+            set_video_id: None,
+            is_liked: false,
+        }];
+        s.queue_index = Some(0);
+        s
+    }
+
+    #[test]
+    fn now_playing_meta_truncates_before_like_button_and_keeps_short_titles_tight() {
+        struct Case {
+            title: &'static str,
+            artist: &'static str,
+            album: Option<&'static str>,
+            viewport: (f32, f32),
+            is_mini: bool,
+        }
+
+        let cases = [
+            Case {
+                title: "Instant Crush (feat. Julian Casablancas)",
+                artist: "Daft Punk",
+                album: Some("Random Access Memories"),
+                viewport: (1240.0, 800.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Instant Crush (feat. Julian Casablancas)",
+                artist: "Daft Punk",
+                album: None,
+                viewport: (1240.0, 800.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Instant Crush (feat. Julian Casablancas)",
+                artist: "Daft Punk",
+                album: Some("Random Access Memories"),
+                viewport: (720.0, 740.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Instant Crush (feat. Julian Casablancas)",
+                artist: "Daft Punk, Julian Casablancas & Friends",
+                album: Some("Random Access Memories"),
+                viewport: (660.0, 740.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Instant Crush (feat. Julian Casablancas)",
+                artist: "Daft Punk",
+                album: Some("Random Access Memories"),
+                viewport: (520.0, 740.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Instant Crush (feat. Julian Casablancas)",
+                artist: "Daft Punk",
+                album: Some("Random Access Memories"),
+                viewport: (400.0, 740.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Instant Crush (feat. Julian Casablancas)",
+                artist: "Daft Punk",
+                album: Some("Random Access Memories"),
+                viewport: (380.0, 150.0),
+                is_mini: true,
+            },
+            Case {
+                title: "Kerala",
+                artist: "Bonobo",
+                album: Some("Migration"),
+                viewport: (1240.0, 800.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Kerala",
+                artist: "Bonobo, Totally Enormous Extinct Dinosaurs & Friends",
+                album: Some("Migration"),
+                viewport: (1240.0, 800.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Kerala",
+                artist: "Bonobo",
+                album: Some("Migration"),
+                viewport: (400.0, 740.0),
+                is_mini: false,
+            },
+            Case {
+                title: "Kerala",
+                artist: "Bonobo",
+                album: Some("Migration"),
+                viewport: (420.0, 150.0),
+                is_mini: true,
+            },
+        ];
+
+        fn view_bar(s: &AppState, cx: &mut Cx<AppState>) -> El {
+            let k = theme::kit_for("default", true);
+            let mut overlays = Vec::new();
+            player_bar(s, k, cx.window_size(), &mut overlays)
+        }
+        fn view_mini(s: &AppState, cx: &mut Cx<AppState>) -> El {
+            let k = theme::kit_for("default", true);
+            let mut overlays = Vec::new();
+            mini_player(s, cx, k, cx.window_size(), &mut overlays)
+        }
+
+        for Case {
+            title,
+            artist,
+            album,
+            viewport,
+            is_mini,
+        } in cases
+        {
+            let state = test_state_with_track(title, artist, album);
+            let mut rt = Runtime::new(
+                state,
+                if is_mini { view_mini } else { view_bar },
+                viewport,
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+
+            let prefix = if is_mini { "mini" } else { "player" };
+            let els = rt.elements();
+            let find = |key: &str| {
+                els.iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} for {title:?} @ {viewport:?}"))
+            };
+
+            let meta = find(&format!("{prefix}-meta"));
+            let title_el = find(&format!("{prefix}-title"));
+            let artist_el = find(&format!("{prefix}-artist"));
+            let like = find(&format!("{prefix}-like"));
+            let meta_like = find(&format!("{prefix}-meta-like"));
+
+            let meta_like_right = meta_like.rect[0] + meta_like.rect[2];
+            let like_right = like.rect[0] + like.rect[2];
+            assert!(
+                like_right <= meta_like_right + 0.5,
+                "like button overflows meta_like for {title:?} @ {viewport:?}: like={:?}, meta_like={:?}",
+                like.rect,
+                meta_like.rect
+            );
+
+            for lbl in els
+                .iter()
+                .filter(|e| matches!(e.key.as_deref(), Some("label") | Some("label-wrap")))
+            {
+                let lbl_right = lbl.rect[0] + lbl.rect[2];
+                assert!(
+                    lbl_right <= like.rect[0] - 7.5,
+                    "inner {:?} overflows toward like button for {title:?} @ {viewport:?}: lbl={:?} (right={lbl_right}), like={:?}",
+                    lbl.key,
+                    lbl.rect,
+                    like.rect
+                );
+            }
+
+            // Title and artist must never overlap or come closer than the 8px gap to the Like button.
+            let title_right = title_el.rect[0] + title_el.rect[2];
+            let artist_right = artist_el.rect[0] + artist_el.rect[2];
+            let like_left = like.rect[0];
+            assert!(
+                title_right <= like_left - 7.5,
+                "title overlaps or crowds like button for {title:?} @ {viewport:?}: title_right={title_right}, like_left={like_left}, meta={:?}, title={:?}, like={:?}",
+                meta.rect,
+                title_el.rect,
+                like.rect
+            );
+            assert!(
+                artist_right <= like_left - 7.5,
+                "artist overlaps or crowds like button for {artist:?} @ {viewport:?}: artist_right={artist_right}, like_left={like_left}, meta={:?}, artist={:?}, like={:?}",
+                meta.rect,
+                artist_el.rect,
+                like.rect
+            );
+
+            // Short titles keep the Like button tightly anchored beside the text (not floating right),
+            // and a short title link above a long artist keeps hugging its own text width.
+            if title == "Kerala" && artist == "Bonobo" {
+                let text_right = title_right.max(artist_right);
+                let gap = like_left - text_right;
+                assert!(
+                    (gap - 8.0).abs() <= 1.5,
+                    "like button drifted away from short title @ {viewport:?}: gap={gap}, text_right={text_right}, like_left={like_left}"
+                );
+            } else if title == "Kerala" {
+                assert!(
+                    title_el.rect[2] < 80.0,
+                    "short title link should stay hugged to its text width even above a long artist: title={:?}",
+                    title_el.rect
+                );
+            }
+        }
     }
 }

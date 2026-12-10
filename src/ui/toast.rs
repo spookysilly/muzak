@@ -3,7 +3,7 @@ use rune_kit::{Kit, Toast, ToastEvent, ToastRegion};
 
 use crate::models::ToastTone;
 use crate::state::AppState;
-use crate::theme::{self, icons};
+use crate::theme::icons;
 
 pub fn overlay(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     let entries = s.toasts.entries();
@@ -17,7 +17,7 @@ pub fn overlay(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         let msg = &entry.options;
         let lead_icon = match msg.tone {
             ToastTone::Success => icon(&icons::CHECK, 15.0).color(k.c.success.icon),
-            ToastTone::Neutral => icon(&icons::QUEUE, 15.0).color(theme::accent_icon(k)),
+            ToastTone::Neutral => icon(&icons::QUEUE, 15.0).color(k.c.icon_muted),
             ToastTone::Danger => icon(&icons::CLOSE, 15.0).color(k.c.danger.icon),
         };
         let is_long_title_only = msg.subtitle.is_none() && msg.title.chars().count() > 22;
@@ -37,7 +37,7 @@ pub fn overlay(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
             toast = toast.description(sub.clone());
         }
 
-        region = region.toast(toast.build(k).border(1.0, k.alpha(k.c.std_border, 0.5)));
+        region = region.toast(toast.build(k));
     }
 
     let region_el = region.build(k).on_hover_change(|s: &mut AppState, inside, tx| {

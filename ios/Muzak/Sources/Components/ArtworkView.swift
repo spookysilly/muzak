@@ -107,6 +107,15 @@ struct ArtworkView: View {
         }
         .clipped()
         .clipShape(shape)
+        .overlay {
+            if isCircular {
+                Circle()
+                    .strokeBorder(MuzakTheme.hairline, lineWidth: 0.5)
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(MuzakTheme.hairline, lineWidth: 0.5)
+            }
+        }
         .task(id: remoteURL) {
             guard let url = remoteURL else {
                 loadedURL = nil
@@ -178,7 +187,7 @@ private struct ProceduralArtwork: View {
                 case .fallback:
                     Image(systemName: "music.note")
                         .font(.system(size: size * 0.32, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.35))
+                        .foregroundStyle(Color.white.opacity(0.4))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)

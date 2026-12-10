@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import UIKit
 
+enum RepeatMode: CaseIterable, Hashable, Sendable {
+    case off
+    case all
+    case one
+}
+
 enum LibraryViewportSection: Hashable, Sendable {
     case likedSongs
     case playlists
@@ -117,6 +123,9 @@ final class AppState: ObservableObject {
     // Playback Queue
     @Published var queue: [QueueItem] = []
     @Published var currentIndex: Int?
+    @Published var isShuffled: Bool = false
+    @Published var repeatMode: RepeatMode = .off
+    @Published var playingFromContext: String = "Listen Now"
 
     // Toast
     @Published var toastMessage: String?
@@ -197,7 +206,7 @@ final class AppState: ObservableObject {
         resolvedPlayer.applyVoiceInterruptionSettings(self.voiceInterruptionSettings)
 
         resolvedPlayer.onTrackEnded = { [weak self] in
-            self?.playNext()
+            self?.handleTrackEnded()
         }
         resolvedPlayer.onNextCommand = { [weak self] in
             self?.playNext()
@@ -336,6 +345,7 @@ final class AppState: ObservableObject {
             QueueItem(track: DemoData.getLucky),
         ]
         currentIndex = 0
+        playingFromContext = "Liked Songs"
         player.loadDemoTrack(DemoData.instantCrushShort, initialElapsed: 142, autoplay: true)
 
         if let screen = DemoData.initialDemoScreen {
@@ -840,9 +850,44 @@ final class AppState: ObservableObject {
 
     // MARK: - Playback & Queue
 
-    func playTrack(_ track: Track, in contextTracks: [Track]? = nil) {
+    private func resolvedPlayingContext(explicit: String?, track: Track?) -> String {
+        if let explicit {
+            let trimmed = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        if case .collection = currentActiveScope,
+           let album = track?.album?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !album.isEmpty {
+            return album
+        }
+        switch selectedTab {
+        case .home:
+            return "Listen Now"
+        case .search:
+            return "Search"
+        case .library:
+            switch activeLibrarySection {
+            case .likedSongs:
+                return "Liked Songs"
+            case .playlists:
+                return "Playlists"
+            case .albums:
+                return "Albums"
+            case .artists:
+                return "Artists"
+            case .history:
+                return "History"
+            }
+        }
+    }
+
+    func playTrack(_ track: Track, in contextTracks: [Track]? = nil, contextName: String? = nil) {
         upNextTask?.cancel()
         let resolvedTrack = withSyncedLike(track)
+        isShuffled = false
+        playingFromContext = resolvedPlayingContext(explicit: contextName, track: resolvedTrack)
         if let contextTracks, !contextTracks.isEmpty {
             let synced = contextTracks.map { QueueItem(track: withSyncedLike($0)) }
             queue = synced
@@ -861,16 +906,40 @@ final class AppState: ObservableObject {
         startCurrentTrack()
     }
 
-    func playTracks(_ tracks: [Track], shuffle: Bool = false) {
+    func playTracks(_ tracks: [Track], shuffle: Bool = false, contextName: String? = nil) {
         guard !tracks.isEmpty else { return }
         upNextTask?.cancel()
         var list = tracks.map { QueueItem(track: withSyncedLike($0)) }
         if shuffle {
             list.shuffle()
         }
+        isShuffled = shuffle
+        playingFromContext = resolvedPlayingContext(explicit: contextName, track: tracks.first)
         queue = list
         currentIndex = 0
         startCurrentTrack()
+    }
+
+    func toggleShuffle() {
+        isShuffled.toggle()
+        if isShuffled, let idx = currentIndex, idx + 2 < queue.count {
+            let upcomingStart = idx + 1
+            var upcoming = Array(queue[upcomingStart...])
+            upcoming.shuffle()
+            queue.replaceSubrange(upcomingStart..., with: upcoming)
+            prewarmUpcomingQueueTracks()
+        }
+    }
+
+    func cycleRepeatMode() {
+        switch repeatMode {
+        case .off:
+            repeatMode = .all
+        case .all:
+            repeatMode = .one
+        case .one:
+            repeatMode = .off
+        }
     }
 
     func jumpToQueueIndex(_ index: Int) {
@@ -879,10 +948,22 @@ final class AppState: ObservableObject {
         startCurrentTrack()
     }
 
+    func handleTrackEnded() {
+        guard currentIndex != nil, !queue.isEmpty else { return }
+        if repeatMode == .one {
+            startCurrentTrack()
+        } else {
+            playNext()
+        }
+    }
+
     func playNext() {
         guard let idx = currentIndex, !queue.isEmpty else { return }
         if idx + 1 < queue.count {
             currentIndex = idx + 1
+            startCurrentTrack()
+        } else if repeatMode == .all {
+            currentIndex = 0
             startCurrentTrack()
         } else {
             player.pause()
@@ -2000,13 +2081,13 @@ final class AppState: ObservableObject {
 
     func showToast(_ message: String) {
         toastTask?.cancel()
-        withAnimation(.easeOut(duration: 0.2)) {
+        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: 0.22)) {
             toastMessage = message
         }
         toastTask = Task {
             try? await Task.sleep(nanoseconds: 2_200_000_000)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.2)) {
+            withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: 0.15)) {
                 toastMessage = nil
             }
         }

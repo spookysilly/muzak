@@ -1,9 +1,9 @@
-use rune::El;
+use rune::{Anim, Curve, El, el};
 use rune_kit::{Kit, Menu, MenuItem};
 
 use crate::models::{BrowseKind, ContextMenuTarget, PlaybackStatus, ShareTarget, ToastTone};
 use crate::state::AppState;
-use crate::theme::icons;
+use crate::theme::{self, icons};
 
 pub fn overlay(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     let Some(ref state) = s.context_menu else {
@@ -333,5 +333,15 @@ pub fn overlay(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         }
     }
 
+    let before = overlays.len();
     menu.build_overlay(k, overlays);
+    if overlays.len() > before
+        && let Some(surface) = overlays.last_mut()
+    {
+        let built = std::mem::replace(surface, el());
+        *surface = built.transition_motion(
+            Anim::INSTANT,
+            Curve::tween(0.10, theme::STRONG_EASE_OUT),
+        );
+    }
 }

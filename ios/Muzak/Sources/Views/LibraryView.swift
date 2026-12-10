@@ -12,6 +12,7 @@ private enum LibrarySegment: String, CaseIterable, Identifiable {
 
 struct LibraryView: View {
     @EnvironmentObject private var appState: AppState
+    @ScaledMetric(relativeTo: .body) private var rowArtworkSize: CGFloat = 52
     @State private var segment: LibrarySegment = .likedSongs
 
     var body: some View {
@@ -41,7 +42,7 @@ struct LibraryView: View {
                 }
             }
             .padding(.top, 10)
-            .padding(.bottom, MuzakTheme.bottomChromeInset)
+            .padding(.bottom, MuzakTheme.scrollBottomPadding)
         }
         .background(MuzakTheme.canvas.ignoresSafeArea())
         .refreshable {
@@ -90,9 +91,9 @@ struct LibraryView: View {
     }
 
     private var headerRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 4) {
             Text("Library")
-                .font(.system(size: 27, weight: .bold))
+                .font(.largeTitle.weight(.bold))
                 .foregroundStyle(MuzakTheme.inkPrimary)
 
             Spacer()
@@ -102,7 +103,7 @@ struct LibraryView: View {
                 appState.showCreatePlaylist = true
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(MuzakTheme.inkPrimary)
                     .frame(width: 34, height: 34)
                     .background(
@@ -110,34 +111,52 @@ struct LibraryView: View {
                             .fill(MuzakTheme.surfaceElevated)
                             .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
                     )
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
             .accessibilityLabel("New Playlist")
 
             Button {
                 appState.showAccounts = true
             } label: {
-                Group {
-                    if let initial = appState.authStatus.avatarInitial {
-                        Text(initial)
-                            .font(.system(size: 14, weight: .semibold))
-                    } else {
-                        Image(systemName: "person.fill")
-                            .font(.system(size: 14, weight: .semibold))
+                ZStack(alignment: .bottomTrailing) {
+                    Group {
+                        if let initial = appState.authStatus.avatarInitial {
+                            Text(initial)
+                                .font(.subheadline.weight(.semibold))
+                        } else {
+                            Image(systemName: "person.fill")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(MuzakTheme.inkPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        Circle()
+                            .fill(MuzakTheme.surfaceElevated)
+                            .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
+                    )
+
+                    if appState.authStatus.isAnyAuthenticated {
+                        Circle()
+                            .fill(MuzakTheme.connectedGreen)
+                            .frame(width: 9, height: 9)
+                            .overlay(
+                                Circle()
+                                    .stroke(MuzakTheme.canvas, lineWidth: 2)
+                            )
+                            .offset(x: 1, y: 1)
                     }
                 }
-                .foregroundStyle(MuzakTheme.inkPrimary)
-                .frame(width: 34, height: 34)
-                .background(
-                    Circle()
-                        .fill(MuzakTheme.surfaceElevated)
-                        .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
-                )
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
             .accessibilityLabel("Accounts")
         }
-        .padding(.horizontal, MuzakTheme.horizontalPadding)
+        .padding(.leading, MuzakTheme.horizontalPadding)
+        .padding(.trailing, MuzakTheme.horizontalPadding - 5)
     }
 
     private var segmentBar: some View {
@@ -146,15 +165,14 @@ struct LibraryView: View {
                 ForEach(LibrarySegment.allCases) { item in
                     let isSelected = segment == item
                     Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            segment = item
-                        }
+                        segment = item
                     } label: {
                         Text(item.rawValue)
-                            .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                            .font(.footnote.weight(isSelected ? .semibold : .medium))
                             .foregroundStyle(isSelected ? MuzakTheme.canvas : MuzakTheme.inkMuted)
                             .padding(.horizontal, 14)
-                            .frame(height: 32)
+                            .padding(.vertical, 7)
+                            .frame(minHeight: 32)
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(isSelected ? MuzakTheme.inkPrimary : MuzakTheme.surface)
@@ -164,7 +182,7 @@ struct LibraryView: View {
                                     )
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                 }
             }
             .padding(.horizontal, MuzakTheme.horizontalPadding)
@@ -175,32 +193,32 @@ struct LibraryView: View {
     private var likedSongsSection: some View {
         if appState.likedSongs.isEmpty {
             Text("No liked songs")
-                .font(.system(size: 15, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(MuzakTheme.inkMuted)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 56)
         } else {
             HStack(spacing: 12) {
                 Button {
-                    appState.playTracks(appState.likedSongs, shuffle: false)
+                    appState.playTracks(appState.likedSongs, shuffle: false, contextName: "Liked Songs")
                 } label: {
                     Label("Play", systemImage: "play.fill")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(MuzakTheme.canvas)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 42)
+                        .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(MuzakTheme.inkPrimary))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MuzakPressableStyle())
 
                 Button {
-                    appState.playTracks(appState.likedSongs, shuffle: true)
+                    appState.playTracks(appState.likedSongs, shuffle: true, contextName: "Liked Songs")
                 } label: {
                     Label("Shuffle", systemImage: "shuffle")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(MuzakTheme.inkPrimary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 42)
+                        .frame(minHeight: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(MuzakTheme.surface)
@@ -210,7 +228,7 @@ struct LibraryView: View {
                                 )
                         )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MuzakPressableStyle())
             }
             .padding(.horizontal, MuzakTheme.horizontalPadding)
 
@@ -226,19 +244,19 @@ struct LibraryView: View {
                         showMoreButton: true,
                         viewportScope: .library
                     ) {
-                        appState.playTrack(track, in: appState.likedSongs)
+                        appState.playTrack(track, in: appState.likedSongs, contextName: "Liked Songs")
                     }
                 }
             }
-            .padding(.horizontal, MuzakTheme.horizontalPadding - 6)
         }
     }
 
     @ViewBuilder
     private var playlistsSection: some View {
+        let artSize = min(rowArtworkSize, 68)
         if appState.playlists.isEmpty {
             Text("No playlists")
-                .font(.system(size: 15, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(MuzakTheme.inkMuted)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 56)
@@ -252,18 +270,18 @@ struct LibraryView: View {
                             ArtworkView(
                                 urlString: playlist.thumbnailUrl,
                                 titleSeed: playlist.title,
-                                size: 52,
+                                size: artSize,
                                 cornerRadius: 10
                             )
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(playlist.title)
-                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(MuzakTheme.inkPrimary)
                                     .lineLimit(1)
 
                                 Text(playlist.subtitle)
-                                    .font(.system(size: 13))
+                                    .font(.footnote)
                                     .foregroundStyle(MuzakTheme.inkMuted)
                                     .lineLimit(1)
                             }
@@ -271,14 +289,14 @@ struct LibraryView: View {
                             Spacer()
 
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(MuzakTheme.inkSubtle)
                         }
                         .padding(.horizontal, MuzakTheme.horizontalPadding)
                         .padding(.vertical, 6)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                     .contextMenu {
                         Button {
                             appState.copyShareLink(browse: playlist)
@@ -295,7 +313,7 @@ struct LibraryView: View {
     private var albumsSection: some View {
         if appState.libraryAlbums.isEmpty {
             Text("No albums")
-                .font(.system(size: 15, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(MuzakTheme.inkMuted)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 56)
@@ -319,12 +337,12 @@ struct LibraryView: View {
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(album.title)
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(MuzakTheme.inkPrimary)
                                     .lineLimit(1)
 
                                 Text(album.subtitle.isEmpty ? (album.artistName ?? "Album") : album.subtitle)
-                                    .font(.system(size: 12))
+                                    .font(.caption)
                                     .foregroundStyle(MuzakTheme.inkMuted)
                                     .lineLimit(1)
                             }
@@ -332,7 +350,7 @@ struct LibraryView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                     .contextMenu {
                         Button {
                             appState.copyShareLink(browse: album)
@@ -348,9 +366,10 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var artistsSection: some View {
+        let artSize = min(rowArtworkSize, 68)
         if appState.libraryArtists.isEmpty {
             Text("No artists")
-                .font(.system(size: 15, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(MuzakTheme.inkMuted)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 56)
@@ -364,19 +383,19 @@ struct LibraryView: View {
                             ArtworkView(
                                 urlString: artist.thumbnailUrl,
                                 titleSeed: artist.title,
-                                size: 52,
-                                cornerRadius: 26,
+                                size: artSize,
+                                cornerRadius: artSize / 2,
                                 isCircular: true
                             )
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(artist.title)
-                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(MuzakTheme.inkPrimary)
                                     .lineLimit(1)
 
                                 Text(artist.subtitle.isEmpty ? "Artist" : artist.subtitle)
-                                    .font(.system(size: 13))
+                                    .font(.footnote)
                                     .foregroundStyle(MuzakTheme.inkMuted)
                                     .lineLimit(1)
                             }
@@ -384,14 +403,14 @@ struct LibraryView: View {
                             Spacer()
 
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(MuzakTheme.inkSubtle)
                         }
                         .padding(.horizontal, MuzakTheme.horizontalPadding)
                         .padding(.vertical, 6)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                     .contextMenu {
                         Button {
                             appState.copyShareLink(browse: artist)
@@ -408,7 +427,7 @@ struct LibraryView: View {
     private var historySection: some View {
         if appState.historySections.isEmpty {
             Text("No history")
-                .font(.system(size: 15, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(MuzakTheme.inkMuted)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 56)
@@ -418,7 +437,7 @@ struct LibraryView: View {
                 ForEach(appState.historySections) { section in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(section.title)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.headline)
                             .foregroundStyle(MuzakTheme.inkPrimary)
                             .padding(.horizontal, MuzakTheme.horizontalPadding)
 
@@ -433,11 +452,10 @@ struct LibraryView: View {
                                     showMoreButton: true,
                                     viewportScope: .library
                                 ) {
-                                    appState.playTrack(track, in: section.tracks)
+                                    appState.playTrack(track, in: section.tracks, contextName: section.title)
                                 }
                             }
                         }
-                        .padding(.horizontal, MuzakTheme.horizontalPadding - 6)
                     }
                 }
             }

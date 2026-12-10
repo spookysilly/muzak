@@ -2,6 +2,8 @@ import SwiftUI
 
 struct HomeView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .body) private var horizontalCardSize: CGFloat = 148
     @State private var expandedShelves: Set<String> = []
 
     var body: some View {
@@ -23,7 +25,7 @@ struct HomeView: View {
                 }
             }
             .padding(.top, 10)
-            .padding(.bottom, MuzakTheme.bottomChromeInset)
+            .padding(.bottom, MuzakTheme.scrollBottomPadding)
         }
         .background(MuzakTheme.canvas.ignoresSafeArea())
         .refreshable {
@@ -33,75 +35,53 @@ struct HomeView: View {
     }
 
     private var headerRow: some View {
-        HStack(spacing: 10) {
-            Image("MuzakEmblem")
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: 28, height: 28)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-
+        HStack(alignment: .center, spacing: 12) {
             Text("Listen Now")
-                .font(.system(size: 27, weight: .bold))
+                .font(.largeTitle.weight(.bold))
                 .foregroundStyle(MuzakTheme.inkPrimary)
 
             Spacer(minLength: 8)
 
-            if appState.authStatus.ytm.authenticated && appState.authStatus.spotify.authenticated {
-                Menu {
-                    ForEach(MusicProvider.allCases) { provider in
-                        Button {
-                            Task { await appState.switchProvider(provider) }
-                        } label: {
-                            HStack {
-                                Text(provider.label)
-                                if appState.activeProvider == provider {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(appState.activeProvider.shortLabel)
-                            .font(.system(size: 12, weight: .semibold))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    .foregroundStyle(MuzakTheme.inkPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(MuzakTheme.surfaceElevated)
-                            .overlay(Capsule().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
-                    )
-                }
-            }
-
             Button {
                 appState.showAccounts = true
             } label: {
-                Group {
-                    if let initial = appState.authStatus.avatarInitial {
-                        Text(initial)
-                            .font(.system(size: 14, weight: .semibold))
-                    } else {
-                        Image(systemName: "person.fill")
-                            .font(.system(size: 14, weight: .semibold))
+                ZStack(alignment: .bottomTrailing) {
+                    Group {
+                        if let initial = appState.authStatus.avatarInitial {
+                            Text(initial)
+                                .font(.subheadline.weight(.semibold))
+                        } else {
+                            Image(systemName: "person.fill")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(MuzakTheme.inkPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        Circle()
+                            .fill(MuzakTheme.surfaceElevated)
+                            .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
+                    )
+
+                    if appState.authStatus.isAnyAuthenticated {
+                        Circle()
+                            .fill(MuzakTheme.connectedGreen)
+                            .frame(width: 9, height: 9)
+                            .overlay(
+                                Circle()
+                                    .stroke(MuzakTheme.canvas, lineWidth: 2)
+                            )
+                            .offset(x: 1, y: 1)
                     }
                 }
-                .foregroundStyle(MuzakTheme.inkPrimary)
-                .frame(width: 34, height: 34)
-                .background(
-                    Circle()
-                        .fill(MuzakTheme.surfaceElevated)
-                        .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
-                )
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
             .accessibilityLabel("Accounts")
         }
-        .padding(.horizontal, MuzakTheme.horizontalPadding)
+        .padding(.leading, MuzakTheme.horizontalPadding)
+        .padding(.trailing, MuzakTheme.horizontalPadding - 5)
     }
 
     @ViewBuilder
@@ -111,26 +91,35 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(shelf.title)
-                    .font(.system(size: 18, weight: .bold))
+                    .font(.title3.weight(.bold))
                     .foregroundStyle(MuzakTheme.inkPrimary)
 
                 Spacer()
 
                 if shelf.items.count > 4 || shelf.layout == .cardGrid {
                     Button {
-                        withAnimation(.snappy(duration: 0.25)) {
+                        let toggle = {
                             if isExpanded {
                                 expandedShelves.remove(shelf.id)
                             } else {
                                 expandedShelves.insert(shelf.id)
                             }
                         }
+                        if shelf.layout == .trackList && !reduceMotion {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                toggle()
+                            }
+                        } else {
+                            toggle()
+                        }
                     } label: {
                         Text(isExpanded ? "Show less" : "Show all")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(MuzakTheme.inkMuted)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                 }
             }
             .padding(.horizontal, MuzakTheme.horizontalPadding)
@@ -154,11 +143,10 @@ struct HomeView: View {
                             showMoreButton: true,
                             viewportScope: .home
                         ) {
-                            appState.playTrack(track, in: tracks)
+                            appState.playTrack(track, in: tracks, contextName: shelf.title)
                         }
                     }
                 }
-                .padding(.horizontal, MuzakTheme.horizontalPadding - 6)
 
             case .cardGrid:
                 if isExpanded {
@@ -173,10 +161,11 @@ struct HomeView: View {
                     }
                     .padding(.horizontal, MuzakTheme.horizontalPadding)
                 } else {
+                    let clampedCardSize = min(horizontalCardSize, 200)
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 14) {
                             ForEach(shelf.items) { item in
-                                shelfCard(item, cardSize: 148)
+                                shelfCard(item, cardSize: clampedCardSize)
                             }
                         }
                         .scrollTargetLayout()
@@ -206,12 +195,12 @@ struct HomeView: View {
 
                     VStack(alignment: summary.kind == .artist ? .center : .leading, spacing: 2) {
                         Text(summary.title)
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkPrimary)
                             .lineLimit(1)
 
                         Text(summary.subtitle)
-                            .font(.system(size: 12, weight: .regular))
+                            .font(.caption)
                             .foregroundStyle(MuzakTheme.inkMuted)
                             .lineLimit(1)
                     }
@@ -222,8 +211,9 @@ struct HomeView: View {
                     .frame(width: cardSize, alignment: summary.kind == .artist ? .center : .leading)
                 }
                 .frame(maxWidth: cardSize == nil ? .infinity : nil, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
             .contextMenu {
                 Button {
                     appState.copyShareLink(browse: summary)
@@ -234,7 +224,7 @@ struct HomeView: View {
 
         case .track(let track):
             Button {
-                appState.playTrack(track)
+                appState.playTrack(track, contextName: "Listen Now")
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     ArtworkView(
@@ -246,12 +236,12 @@ struct HomeView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.title)
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkPrimary)
                             .lineLimit(1)
 
                         Text(track.artist)
-                            .font(.system(size: 12, weight: .regular))
+                            .font(.caption)
                             .foregroundStyle(MuzakTheme.inkMuted)
                             .lineLimit(1)
                     }
@@ -259,8 +249,9 @@ struct HomeView: View {
                     .frame(width: cardSize, alignment: .leading)
                 }
                 .frame(maxWidth: cardSize == nil ? .infinity : nil, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
             .onAppear {
                 appState.viewportTrackAppeared(track, in: .home)
             }
@@ -274,7 +265,7 @@ struct HomeView: View {
         VStack(spacing: 14) {
             if let error = appState.homeError {
                 Text(error)
-                    .font(.system(size: 14))
+                    .font(.subheadline)
                     .foregroundStyle(MuzakTheme.inkMuted)
                     .multilineTextAlignment(.center)
             }
@@ -286,13 +277,13 @@ struct HomeView: View {
                 }
             } label: {
                 Text(appState.authStatus.isAnyAuthenticated ? "Retry" : "Sign In")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(MuzakTheme.canvas)
                     .padding(.horizontal, 24)
-                    .frame(height: 42)
+                    .frame(minHeight: 44)
                     .background(Capsule().fill(MuzakTheme.inkPrimary))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 84)

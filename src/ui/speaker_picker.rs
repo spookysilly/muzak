@@ -1,7 +1,7 @@
 use rune::{Align, Color, Cursor, El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, Slider, Spinner,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
+    IconButtonVariant, Keybind, Kit, Placement, Popover, Slider, Spinner,
 };
 
 use crate::models::{
@@ -10,120 +10,121 @@ use crate::models::{
 use crate::state::AppState;
 use crate::theme::{self, icons, rad, sp, ty};
 
-pub fn dialog(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Vec<El>) {
-    if !s.speaker_picker_open {
-        return;
-    }
+pub fn popover(
+    s: &AppState,
+    k: &Kit,
+    viewport: (f32, f32),
+    trigger: El,
+    overlays: &mut Vec<El>,
+) -> El {
+    let popover_w = (viewport.0 - 24.0).clamp(280.0, 380.0);
+    let pad_x = 14.0;
 
-    let dialog_w = (viewport.0 - 24.0).clamp(280.0, 440.0);
-    let is_narrow = dialog_w < 340.0;
-    let pad_x = if is_narrow { 14.0 } else { 20.0 };
+    let mut pop = Popover::new("speaker-picker")
+        .trigger(trigger)
+        .title("Audio Outputs")
+        .placement(Placement::TopEnd)
+        .gutter(8.0)
+        .padding(0.0)
+        .width(popover_w)
+        .open(s.speaker_picker_open)
+        .on_close(|s: &mut AppState| s.close_speaker_picker())
+        .modal_wheel_outside(true);
 
-    let local_devices: Vec<&AudioOutputDevice> = s
-        .outputs
-        .devices
-        .iter()
-        .filter(|d| d.kind.is_local())
-        .collect();
-    let airplay_devices: Vec<&AudioOutputDevice> = s
-        .outputs
-        .devices
-        .iter()
-        .filter(|d| d.kind.is_airplay())
-        .collect();
+    if s.speaker_picker_open {
+        let local_devices: Vec<&AudioOutputDevice> = s
+            .outputs
+            .devices
+            .iter()
+            .filter(|d| d.kind.is_local())
+            .collect();
+        let airplay_devices: Vec<&AudioOutputDevice> = s
+            .outputs
+            .devices
+            .iter()
+            .filter(|d| d.kind.is_airplay())
+            .collect();
 
-    let show_sync_offset = s.has_mixed_local_and_airplay();
+        let show_sync_offset = s.has_mixed_local_and_airplay();
 
-    // Estimate height so tall device lists or short viewports smoothly transition to scrolling.
-    let device_est_h = |d: &&AudioOutputDevice| -> f32 {
-        let base = if d.is_active { 74.0 } else { 42.0 };
-        let err_h = if d.status_error.is_some() { 22.0 } else { 0.0 };
-        base + err_h
-    };
-    let local_h: f32 = if local_devices.is_empty() {
-        34.0
-    } else {
-        local_devices.iter().map(device_est_h).sum::<f32>()
-            + (local_devices.len().saturating_sub(1) as f32) * 6.0
-    };
-    let airplay_h: f32 = if airplay_devices.is_empty() {
-        38.0
-    } else {
-        airplay_devices.iter().map(device_est_h).sum::<f32>()
-            + (airplay_devices.len().saturating_sub(1) as f32) * 6.0
-    };
-    let sync_h = if show_sync_offset { 88.0 } else { 0.0 };
-    let error_h = if s.outputs.last_error.is_some() { 72.0 } else { 0.0 };
-    let est_total_h = 256.0 + local_h + airplay_h + sync_h + error_h;
-    let max_dialog_h = (viewport.1 - 36.0).clamp(110.0, 620.0);
-    let use_fixed_height = est_total_h > max_dialog_h || viewport.1 < 560.0;
+        let mut body = col()
+            .key("speaker-picker-body")
+            .w_full()
+            .px(pad_x)
+            .pt(12.0)
+            .pb(14.0)
+            .gap(14.0);
 
-    let mut body = col()
-        .key("speaker-picker-body")
-        .w_full()
-        .px(pad_x)
-        .pt(14.0)
-        .pb(16.0)
-        .gap(16.0);
+        if let Some(ref err) = s.outputs.last_error {
+            body = body.child(
+                Callout::danger()
+                    .role("alert")
+                    .description(err.clone())
+                    .build(k)
+                    .key("speaker-picker-global-error"),
+            );
+        }
 
-    if let Some(ref err) = s.outputs.last_error {
-        body = body.child(
-            Callout::danger()
-                .role("alert")
-                .description(err.clone())
-                .build(k)
-                .key("speaker-picker-global-error"),
-        );
-    }
+        body = body
+            .child(local_section(&local_devices, k))
+            .child(home_speakers_section(s, &airplay_devices, k));
 
-    body = body
-        .child(local_section(&local_devices, k))
-        .child(home_speakers_section(s, &airplay_devices, k));
+        if show_sync_offset {
+            body = body.child(sync_offset_section(s, k));
+        }
 
-    if show_sync_offset {
-        body = body.child(sync_offset_section(s, k));
-    }
+        let mut body_scroll = col()
+            .key("speaker-picker-scroll")
+            .shrink()
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(12.0);
 
-    let mut body_scroll = col()
-        .key("speaker-picker-scroll")
-        .shrink()
-        .min_h(0.0)
-        .w_full()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-    if use_fixed_height {
-        body_scroll = body_scroll.grow(1.0);
-    }
+        if viewport.1 < 280.0 {
+            body_scroll = body_scroll
+                .child(top_control_strip(s, k, pad_x))
+                .child(Divider::horizontal().build(k))
+                .child(body);
+        } else {
+            body_scroll = body_scroll.child(body);
+        }
 
-    let mut dlg = Dialog::new("speaker-picker", "Audio Outputs")
-        .open(true)
-        .width(dialog_w)
-        .on_close(|s: &mut AppState| s.close_speaker_picker());
-
-    dlg = if use_fixed_height {
-        dlg.height(max_dialog_h)
-    } else {
-        dlg.fit()
-    };
-
-    if viewport.1 < 260.0 {
-        body_scroll = body_scroll
-            .child(top_control_strip(s, k, pad_x))
-            .child(Divider::horizontal().build(k))
-            .child(body);
-        dlg = dlg.child(k.scroll_bar(body_scroll));
-    } else {
-        body_scroll = body_scroll.child(body);
-        dlg = dlg
-            .child(top_control_strip(s, k, pad_x))
-            .child(Divider::horizontal().build(k))
+        let scroll_frame = col()
+            .key("speaker-picker-scroll-frame")
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+            .max_h((viewport.1 - 190.0).clamp(110.0, 460.0))
             .child(k.scroll_bar(body_scroll));
+
+        let footer = col()
+            .key("speaker-picker-footer-wrap")
+            .w_full()
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+            .px(pad_x)
+            .py(10.0)
+            .child(footer_row(k));
+
+        let mut panel = col()
+            .key("speaker-picker-popover-content")
+            .w_full()
+            .shrink()
+            .min_h(0.0);
+
+        if viewport.1 >= 280.0 {
+            panel = panel
+                .child(top_control_strip(s, k, pad_x))
+                .child(Divider::horizontal().build(k));
+        }
+
+        panel = panel.child(scroll_frame).child(footer);
+        pop = pop.child(panel);
     }
 
-    dlg.footer(footer_row(k))
-        .footer_fill(k.c.bg_deep)
-        .build(k, overlays);
+    pop.build(k, overlays)
 }
 
 fn top_control_strip(s: &AppState, k: &Kit, pad_x: f32) -> El {
@@ -204,14 +205,15 @@ fn top_control_strip(s: &AppState, k: &Kit, pad_x: f32) -> El {
             })
             .build(k)
             .key("speaker-picker-refresh")
-            .press_scale(0.95)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
     };
 
     row()
         .key("speaker-picker-controls")
         .w_full()
         .px(pad_x)
-        .pb(12.0)
+        .pt(8.0)
+        .pb(10.0)
         .justify_between()
         .center_y()
         .gap(sp::SM)
@@ -294,7 +296,7 @@ fn home_speakers_section(s: &AppState, devices: &[&AudioOutputDevice], k: &Kit) 
             .radius(12.0)
             .fill(fill)
             .border(1.0, border_color)
-            .press_scale(0.97)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
             .cursor(Cursor::Pointer)
             .motion(k.motion.control)
             .child(
@@ -399,7 +401,7 @@ fn device_row(dev: &AudioOutputDevice, k: &Kit) -> El {
         .center_y()
         .radius(rad::LG)
         .cursor(Cursor::Pointer)
-        .press_scale(0.99)
+        .press_scale(theme::PRESS_SCALE_ROW)
         .child(checkbox)
         .child(icon(dev_icon, 15.0).color(dev_icon_color).a11y_hidden())
         .child(
@@ -604,7 +606,7 @@ fn sync_offset_section(s: &AppState, k: &Kit) -> El {
             })
             .build(k)
             .key("speaker-sync-reset")
-            .press_scale(0.97);
+            .press_scale(theme::PRESS_SCALE_CONTROL);
         header_right = header_right.child(reset_btn);
     }
 
@@ -673,7 +675,7 @@ fn footer_row(k: &Kit) -> El {
         })
         .build(k)
         .key("speaker-picker-done")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     row()
         .key("speaker-picker-footer")

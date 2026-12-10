@@ -3,6 +3,9 @@ import SwiftUI
 struct CollectionView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .body) private var artistHeroSize: CGFloat = 132
+    @ScaledMetric(relativeTo: .body) private var collectionHeroSize: CGFloat = 164
 
     let route: CollectionRoute
     let backLabel: String
@@ -46,14 +49,15 @@ struct CollectionView: View {
                 } else if let errorMessage, detail == nil {
                     VStack(spacing: 12) {
                         Text(errorMessage)
-                            .font(.system(size: 14))
+                            .font(.subheadline)
                             .foregroundStyle(MuzakTheme.inkMuted)
                             .multilineTextAlignment(.center)
                         Button("Retry") {
                             Task { await load() }
                         }
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(MuzakTheme.accent)
+                        .buttonStyle(MuzakPressableStyle())
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 72)
@@ -74,7 +78,7 @@ struct CollectionView: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, MuzakTheme.bottomChromeInset)
+            .padding(.bottom, MuzakTheme.scrollBottomPadding)
         }
         .background(MuzakTheme.canvas.ignoresSafeArea())
         .navigationBarBackButtonHidden(true)
@@ -100,32 +104,32 @@ struct CollectionView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                     Text(backLabel)
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                 }
                 .foregroundStyle(MuzakTheme.inkPrimary)
                 .padding(.horizontal, 13)
-                .frame(height: 34)
+                .frame(minHeight: 34)
                 .background(
                     Capsule(style: .continuous)
                         .fill(MuzakTheme.surface)
                         .overlay(Capsule().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
 
             Spacer()
 
             Menu {
                 if !allPlayableTracks.isEmpty {
                     Button {
-                        appState.playTracks(allPlayableTracks, shuffle: false)
+                        appState.playTracks(allPlayableTracks, shuffle: false, contextName: detail?.title)
                     } label: {
                         Label("Play", systemImage: "play.fill")
                     }
                     Button {
-                        appState.playTracks(allPlayableTracks, shuffle: true)
+                        appState.playTracks(allPlayableTracks, shuffle: true, contextName: detail?.title)
                     } label: {
                         Label("Shuffle", systemImage: "shuffle")
                     }
@@ -148,7 +152,7 @@ struct CollectionView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(MuzakTheme.inkPrimary)
                     .frame(width: 34, height: 34)
                     .background(
@@ -156,26 +160,37 @@ struct CollectionView: View {
                             .fill(MuzakTheme.surface)
                             .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
                     )
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("More options")
         }
-        .padding(.horizontal, MuzakTheme.horizontalPadding)
+        .padding(.leading, MuzakTheme.horizontalPadding)
+        .padding(.trailing, MuzakTheme.horizontalPadding - 5)
     }
 
     private func heroHeader(_ detail: CollectionDetail) -> some View {
-        VStack(spacing: 14) {
+        let resolvedHeroSize = detail.kind == .artist
+            ? min(artistHeroSize, 176)
+            : min(collectionHeroSize, 212)
+
+        return VStack(spacing: 14) {
             ArtworkView(
                 urlString: detail.thumbnailUrl ?? route.thumbnailUrlHint,
                 titleSeed: detail.title,
-                size: detail.kind == .artist ? 132 : 164,
+                size: resolvedHeroSize,
                 cornerRadius: 16,
                 isCircular: detail.kind == .artist
             )
-            .shadow(color: Color.black.opacity(0.45), radius: 22, y: 10)
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.14),
+                radius: 22,
+                y: 10
+            )
 
             VStack(spacing: 4) {
                 Text(detail.title)
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.title2.weight(.bold))
                     .foregroundStyle(MuzakTheme.inkPrimary)
                     .multilineTextAlignment(.center)
 
@@ -195,15 +210,15 @@ struct CollectionView: View {
                         )
                     } label: {
                         Text(artistName)
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(MuzakTheme.accent)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                 }
 
                 if !detail.subtitle.isEmpty {
                     Text(detail.subtitle)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.footnote)
                         .foregroundStyle(MuzakTheme.inkMuted)
                         .multilineTextAlignment(.center)
                 }
@@ -211,29 +226,29 @@ struct CollectionView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    appState.playTracks(allPlayableTracks, shuffle: false)
+                    appState.playTracks(allPlayableTracks, shuffle: false, contextName: detail.title)
                 } label: {
                     Label("Play", systemImage: "play.fill")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(MuzakTheme.canvas)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 44)
+                        .frame(minHeight: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(MuzakTheme.inkPrimary)
                         )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MuzakPressableStyle())
                 .disabled(allPlayableTracks.isEmpty)
 
                 Button {
-                    appState.playTracks(allPlayableTracks, shuffle: true)
+                    appState.playTracks(allPlayableTracks, shuffle: true, contextName: detail.title)
                 } label: {
                     Label("Shuffle", systemImage: "shuffle")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(MuzakTheme.inkPrimary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 44)
+                        .frame(minHeight: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(MuzakTheme.surface)
@@ -243,7 +258,7 @@ struct CollectionView: View {
                                 )
                         )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MuzakPressableStyle())
                 .disabled(allPlayableTracks.isEmpty)
             }
             .padding(.top, 4)
@@ -257,15 +272,15 @@ struct CollectionView: View {
             HStack {
                 HStack(spacing: 7) {
                     Image(systemName: "heart.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MuzakTheme.accent)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(MuzakTheme.ember)
                     Text("Liked Songs")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.headline)
                         .foregroundStyle(MuzakTheme.inkPrimary)
                 }
                 Spacer()
                 Text("\(tracks.count) \(tracks.count == 1 ? "song" : "songs")")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(MuzakTheme.inkMuted)
             }
             .padding(.horizontal, MuzakTheme.horizontalPadding)
@@ -284,11 +299,10 @@ struct CollectionView: View {
                         showMoreButton: false,
                         viewportScope: viewportScope
                     ) {
-                        appState.playTrack(track, in: tracks)
+                        appState.playTrack(track, in: tracks, contextName: "Liked Songs")
                     }
                 }
             }
-            .padding(.horizontal, MuzakTheme.horizontalPadding - 6)
         }
     }
 
@@ -304,7 +318,7 @@ struct CollectionView: View {
             if detail.kind == .artist {
                 HStack {
                     Text("Top Songs")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.headline)
                         .foregroundStyle(MuzakTheme.inkPrimary)
                     Spacer()
                     if isLoadingMoreTracks {
@@ -316,10 +330,12 @@ struct CollectionView: View {
                             Task { await loadMoreArtistTracks(detail) }
                         } label: {
                             Text("Show all")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.footnote.weight(.medium))
                                 .foregroundStyle(MuzakTheme.inkMuted)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MuzakPressableStyle())
                     }
                 }
                 .padding(.horizontal, MuzakTheme.horizontalPadding)
@@ -345,11 +361,10 @@ struct CollectionView: View {
                         },
                         viewportScope: viewportScope
                     ) {
-                        appState.playTrack(track, in: detail.tracks)
+                        appState.playTrack(track, in: detail.tracks, contextName: detail.title)
                     }
                 }
             }
-            .padding(.horizontal, MuzakTheme.horizontalPadding - 6)
         }
     }
 
@@ -361,7 +376,7 @@ struct CollectionView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             Text("Albums & Singles")
-                .font(.system(size: 16, weight: .bold))
+                .font(.headline)
                 .foregroundStyle(MuzakTheme.inkPrimary)
                 .padding(.horizontal, MuzakTheme.horizontalPadding)
 
@@ -379,18 +394,19 @@ struct CollectionView: View {
                             )
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(album.title)
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(MuzakTheme.inkPrimary)
                                     .lineLimit(1)
                                 Text(album.subtitle)
-                                    .font(.system(size: 12))
+                                    .font(.caption)
                                     .foregroundStyle(MuzakTheme.inkMuted)
                                     .lineLimit(1)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                 }
             }
             .padding(.horizontal, MuzakTheme.horizontalPadding)
@@ -440,9 +456,7 @@ struct CollectionView: View {
 
     private func loadMoreArtistTracks(_ current: CollectionDetail) async {
         guard let moreId = current.moreTracksBrowseId else {
-            withAnimation(.snappy(duration: 0.25)) {
-                didExpandAllTracks = true
-            }
+            didExpandAllTracks = true
             return
         }
         isLoadingMoreTracks = true

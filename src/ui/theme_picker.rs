@@ -140,7 +140,7 @@ pub fn dialog(s: &AppState, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
                         k.c.border_base
                     },
                 )
-                .press_scale(0.985)
+                .press_scale(theme::PRESS_SCALE_ROW)
                 .cursor(Cursor::Pointer)
                 .child(theme::swatch_view(k, swatch, 56.0, 20.0))
                 .child(
@@ -224,7 +224,7 @@ pub fn dialog(s: &AppState, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
                 })
                 .build(k)
                 .key("theme-picker-done")
-                .press_scale(0.97),
+                .press_scale(theme::PRESS_SCALE_CONTROL),
         );
 
     let footer = row()

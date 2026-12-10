@@ -24,6 +24,12 @@ pub const PRESS_UP: Anim = Curve::tween_proportional(0.15, STRONG_EASE_OUT);
 /// Hover fade-out curve (instant enter, 100ms strong ease-out exit).
 pub const HOVER_EXIT: Anim = Curve::tween_proportional(0.10, STRONG_EASE_OUT);
 
+/// Standardized press scale for buttons, icon buttons, and chips.
+pub const PRESS_SCALE_CONTROL: f32 = 0.97;
+
+/// Standardized press scale for full-width rows and cards.
+pub const PRESS_SCALE_ROW: f32 = 0.99;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -515,10 +521,11 @@ pub fn kit_for(theme_id: &str, dark: bool) -> &'static Kit {
     leaked
 }
 
-/// A variant of the app kit with higher-contrast unfilled track in light mode so playback
-/// scrubbers remain clearly readable against `player-bar`'s `layer_01` surface.
+/// A variant of the app kit with clean ink fill and higher-contrast unfilled track in light mode
+/// so playback scrubbers stay refined and legible against `player-bar`'s surface.
 pub fn slider_kit(k: &Kit) -> Kit {
     let mut slider = k.clone();
+    slider.c.bg_accent = k.c.text_base;
     if !k.dark {
         slider.c.layer_03 = k.c.layer_04;
     }
@@ -699,10 +706,40 @@ pub mod icons {
         body: r#"<path d="M12.25 4.75L6.75 10L12.25 15.25" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
     };
 
+    pub static CHEVRON_LEFT: Icon = Icon {
+        name: "chevron-left",
+        view: 20.0,
+        body: r#"<path d="M12.25 4.75L6.75 10L12.25 15.25" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
     pub static CHEVRON_RIGHT: Icon = Icon {
         name: "chevron-right",
         view: 20.0,
         body: r#"<path d="M7.75 4.75L13.25 10L7.75 15.25" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static SHUFFLE: Icon = Icon {
+        name: "shuffle",
+        view: 20.0,
+        body: r#"<path d="M14.25 4.25L16.75 6.75L14.25 9.25M14.25 10.75L16.75 13.25L14.25 15.75" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.25 6.75H6.1C7.05 6.75 7.95 7.2 8.5 7.98L11.5 12.02C12.05 12.8 12.95 13.25 13.9 13.25H16.5M3.25 13.25H6.1C7.05 13.25 7.95 12.8 8.5 12.02L9.15 11.1M10.85 8.9L11.5 7.98C12.05 7.2 12.95 6.75 13.9 6.75H16.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static REPEAT: Icon = Icon {
+        name: "repeat",
+        view: 20.0,
+        body: r#"<path d="M14 4L16.5 6.5L14 9M6 16L3.5 13.5L6 11" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.25 6.5H6.5C4.84 6.5 3.5 7.84 3.5 9.5V10.25M3.75 13.5H13.5C15.16 13.5 16.5 12.16 16.5 10.5V9.75" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static REPEAT_ONE: Icon = Icon {
+        name: "repeat-one",
+        view: 20.0,
+        body: r#"<path d="M14 4L16.5 6.5L14 9M6 16L3.5 13.5L6 11" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.25 6.5H6.5C4.84 6.5 3.5 7.84 3.5 9.5V10.25M3.75 13.5H13.5C15.16 13.5 16.5 12.16 16.5 10.5V9.75" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.35 8.6L10.35 7.85V12.15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static MORE: Icon = Icon {
+        name: "more",
+        view: 20.0,
+        body: r#"<circle cx="5.25" cy="10" r="1.35" fill="currentColor"/><circle cx="10" cy="10" r="1.35" fill="currentColor"/><circle cx="14.75" cy="10" r="1.35" fill="currentColor"/>"#,
     };
 
     pub static TRASH: Icon = Icon {

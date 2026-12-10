@@ -3,7 +3,8 @@ use rune::{
     Transition, Tx, canvas_with, col, el, row, text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Keybind, Kit, Switch,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Keybind, Kit, Placement,
+    Popover, Switch,
 };
 
 use crate::audio::eq::{
@@ -31,70 +32,95 @@ const KNOB_GRAB_SLOP: f32 = 3.0;
 const ZERO_SNAP_DB: f32 = 0.3;
 const KEYBOARD_STEP_DB: f32 = 0.5;
 
-pub fn dialog(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mut Vec<El>) {
-    if !s.eq_panel_open {
-        return;
-    }
+pub fn popover(
+    s: &AppState,
+    k: &Kit,
+    viewport: (f32, f32),
+    trigger: El,
+    overlays: &mut Vec<El>,
+) -> El {
+    let popover_w = (viewport.0 - 24.0).clamp(276.0, 560.0);
+    let is_narrow = popover_w < 440.0;
+    let pad_x = if is_narrow { 12.0 } else { 16.0 };
 
-    let dialog_w = (viewport.0 - 24.0).clamp(276.0, 680.0);
-    let is_narrow = dialog_w < 440.0;
-    let is_short = viewport.1 < 580.0;
-    let pad_x = if is_narrow { 12.0 } else { 20.0 };
+    let mut pop = Popover::new("eq-panel")
+        .trigger(trigger)
+        .title("Equalizer")
+        .placement(Placement::TopEnd)
+        .gutter(8.0)
+        .padding(0.0)
+        .width(popover_w)
+        .open(s.eq_panel_open)
+        .on_close(|s: &mut AppState| s.close_eq_panel())
+        .modal_wheel_outside(true);
 
-    let body = col()
-        .key("eq-body")
-        .w_full()
-        .px(pad_x)
-        .pt(14.0)
-        .pb(16.0)
-        .gap(14.0)
-        .child(preset_strip(s, k))
-        .child(frequency_curve_card(&s.eq, k))
-        .child(band_sliders_row(s, k, is_narrow));
+    if s.eq_panel_open {
+        let body = col()
+            .key("eq-body")
+            .w_full()
+            .px(pad_x)
+            .pt(12.0)
+            .pb(14.0)
+            .gap(12.0)
+            .child(preset_strip(s, k))
+            .child(frequency_curve_card(&s.eq, k))
+            .child(band_sliders_row(s, k, is_narrow));
 
-    let mut body_scroll = col()
-        .key("eq-body-scroll")
-        .shrink()
-        .min_h(0.0)
-        .w_full()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-    if is_short {
-        body_scroll = body_scroll.grow(1.0);
-    }
+        let mut body_scroll = col()
+            .key("eq-body-scroll")
+            .shrink()
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(12.0);
 
-    let mut dlg = Dialog::new("eq-panel", "Equalizer")
-        .open(true)
-        .width(dialog_w)
-        .on_close(|s: &mut AppState| s.close_eq_panel());
+        if viewport.1 < 280.0 {
+            body_scroll = body_scroll
+                .child(top_control_strip(s, k, pad_x, is_narrow))
+                .child(Divider::horizontal().build(k))
+                .child(body);
+        } else {
+            body_scroll = body_scroll.child(body);
+        }
 
-    dlg = if is_short {
-        dlg.height((viewport.1 - 32.0).clamp(110.0, 580.0))
-    } else {
-        dlg.fit()
-    };
-
-    if viewport.1 < 260.0 {
-        body_scroll = body_scroll
-            .child(top_control_strip(s, k, is_narrow))
-            .child(Divider::horizontal().build(k))
-            .child(body);
-        dlg = dlg.child(k.scroll_bar(body_scroll));
-    } else {
-        body_scroll = body_scroll.child(body);
-        dlg = dlg
-            .child(top_control_strip(s, k, is_narrow))
-            .child(Divider::horizontal().build(k))
+        let scroll_frame = col()
+            .key("eq-scroll-frame")
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+            .max_h((viewport.1 - 190.0).clamp(110.0, 520.0))
             .child(k.scroll_bar(body_scroll));
+
+        let footer = col()
+            .key("eq-footer-wrap")
+            .w_full()
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+            .px(pad_x)
+            .py(10.0)
+            .child(footer_row(s, k, is_narrow));
+
+        let mut panel = col()
+            .key("eq-popover-content")
+            .w_full()
+            .shrink()
+            .min_h(0.0);
+
+        if viewport.1 >= 280.0 {
+            panel = panel
+                .child(top_control_strip(s, k, pad_x, is_narrow))
+                .child(Divider::horizontal().build(k));
+        }
+
+        panel = panel.child(scroll_frame).child(footer);
+        pop = pop.child(panel);
     }
 
-    dlg.footer(footer_row(s, k, is_narrow))
-        .footer_fill(k.c.bg_deep)
-        .build(k, overlays);
+    pop.build(k, overlays)
 }
 
-fn top_control_strip(s: &AppState, k: &Kit, is_narrow: bool) -> El {
+fn top_control_strip(s: &AppState, k: &Kit, pad_x: f32, is_narrow: bool) -> El {
     let enable_switch = Switch::new(s.eq.enabled)
         .label(if s.eq.enabled { "Active" } else { "Bypassed" })
         .on_toggle(|s: &mut AppState| {
@@ -123,7 +149,7 @@ fn top_control_strip(s: &AppState, k: &Kit, is_narrow: bool) -> El {
         })
         .build(k)
         .key("eq-reset")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     let right = row()
         .key("eq-controls-right")
@@ -135,8 +161,9 @@ fn top_control_strip(s: &AppState, k: &Kit, is_narrow: bool) -> El {
     row()
         .key("eq-controls")
         .w_full()
-        .px(if is_narrow { 12.0 } else { 20.0 })
-        .pb(14.0)
+        .px(pad_x)
+        .pt(8.0)
+        .pb(12.0)
         .justify_between()
         .center_y()
         .gap(if is_narrow { sp::SM } else { sp::MD })
@@ -185,7 +212,7 @@ fn preset_strip(s: &AppState, k: &Kit) -> El {
             .radius(13.0)
             .fill(fill)
             .border(1.0, border_color)
-            .press_scale(0.97)
+            .press_scale(theme::PRESS_SCALE_CONTROL)
             .cursor(Cursor::Pointer)
             .motion(k.motion.control)
             .child(
@@ -592,12 +619,13 @@ fn footer_row(s: &AppState, k: &Kit, is_narrow: bool) -> El {
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
         .on_press_tx(|s: &mut AppState, tx| {
+            tx.instant();
             s.close_eq_panel();
             tx.blur();
         })
         .build(k)
         .key("eq-done")
-        .press_scale(0.97);
+        .press_scale(theme::PRESS_SCALE_CONTROL);
 
     row()
         .key("eq-footer")

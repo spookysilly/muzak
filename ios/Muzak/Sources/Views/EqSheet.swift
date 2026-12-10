@@ -35,7 +35,7 @@ struct EqSheet: View {
                     Button("Done") {
                         dismiss()
                     }
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(MuzakTheme.accent)
                 }
             }
@@ -45,7 +45,7 @@ struct EqSheet: View {
     private var enableRow: some View {
         HStack {
             Text("Enabled")
-                .font(.system(size: 15.5, weight: .semibold))
+                .font(.headline)
                 .foregroundStyle(MuzakTheme.inkPrimary)
             Spacer()
             Toggle("Equalizer", isOn: Binding(
@@ -60,7 +60,8 @@ struct EqSheet: View {
             .tint(MuzakTheme.accent)
         }
         .padding(.horizontal, 16)
-        .frame(height: 50)
+        .padding(.vertical, 10)
+        .frame(minHeight: 50)
         .background(cardBackground)
     }
 
@@ -77,10 +78,11 @@ struct EqSheet: View {
                         appState.updateEq(next)
                     } label: {
                         Text(preset.shortLabel)
-                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                            .font(.footnote.weight(isSelected ? .semibold : .medium))
                             .foregroundStyle(isSelected ? MuzakTheme.canvas : MuzakTheme.inkMuted)
                             .padding(.horizontal, 13)
-                            .frame(height: 32)
+                            .padding(.vertical, 7)
+                            .frame(minHeight: 32)
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(isSelected ? MuzakTheme.inkPrimary : MuzakTheme.surface)
@@ -90,7 +92,7 @@ struct EqSheet: View {
                                     )
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                 }
             }
         }
@@ -125,11 +127,11 @@ struct EqSheet: View {
         VStack(spacing: 10) {
             HStack {
                 Text("Preamp")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(MuzakTheme.inkPrimary)
                 Spacer()
                 Text(String(format: "%+.1f dB", appState.eqSettings.preampDb))
-                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .font(.footnote.monospaced())
                     .foregroundStyle(MuzakTheme.inkMuted)
             }
 
@@ -169,8 +171,10 @@ private struct VerticalEqBandSlider: View {
     var body: some View {
         VStack(spacing: 8) {
             Text(String(format: "%+.0f", value))
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .font(.caption2.monospaced())
                 .foregroundStyle(isEnabled ? MuzakTheme.inkMuted : MuzakTheme.inkSubtle)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
 
             GeometryReader { geo in
                 let height = max(geo.size.height, 1)
@@ -181,11 +185,11 @@ private struct VerticalEqBandSlider: View {
 
                 ZStack(alignment: .top) {
                     Capsule(style: .continuous)
-                        .fill(Color.white.opacity(0.1))
+                        .fill(MuzakTheme.inkSubtle.opacity(0.24))
                         .frame(width: 4, height: height)
 
                     Rectangle()
-                        .fill(Color.white.opacity(0.2))
+                        .fill(MuzakTheme.inkSubtle.opacity(0.5))
                         .frame(width: 12, height: 1)
                         .offset(y: centerY)
 
@@ -213,8 +217,10 @@ private struct VerticalEqBandSlider: View {
             .frame(height: 156)
 
             Text(label)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .font(.caption2.weight(.semibold).monospaced())
                 .foregroundStyle(MuzakTheme.inkMuted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
         .accessibilityElement()
         .accessibilityLabel("\(label) Hz")

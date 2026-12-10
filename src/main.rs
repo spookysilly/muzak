@@ -122,10 +122,14 @@ fn main() -> ExitCode {
         app = app.media_keys();
     }
     app.on_focus(|s: &mut AppState, focused, tx| {
+        s.window_focused = focused;
         if focused {
             s.check_clipboard_on_hover_or_focus(tx);
-        } else if s.clear_inline_nav_hover_with_tx(tx) {
-            tx.instant();
+        } else {
+            s.set_hovered_track_row(None);
+            if s.clear_inline_nav_hover_with_tx(tx) {
+                tx.instant();
+            }
         }
     })
     .on_key_capture(on_key_capture)
@@ -302,6 +306,26 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         tx.instant();
         s.navigate_back();
+        return true;
+    }
+
+    // ⌘] navigates forward in the collection / view history stack.
+    if !tx.key_repeat()
+        && ev.is_command(']')
+        && !ev.mods.shift
+        && !ev.mods.alt
+        && !tx.text_focused()
+        && !any_auth_modal
+        && !any_playlist_modal
+        && !s.theme_picker_open
+        && !s.eq_panel_open
+        && !s.speaker_picker_open
+        && s.clipboard_offer.is_none()
+        && s.context_menu.is_none()
+        && s.can_navigate_forward()
+    {
+        tx.instant();
+        s.navigate_forward();
         return true;
     }
 

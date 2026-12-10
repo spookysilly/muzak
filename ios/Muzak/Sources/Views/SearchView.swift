@@ -3,6 +3,8 @@ import SwiftUI
 struct SearchView: View {
     @EnvironmentObject private var appState: AppState
     @FocusState private var isSearchFocused: Bool
+    @ScaledMetric(relativeTo: .body) private var topResultArtworkSize: CGFloat = 54
+    @ScaledMetric(relativeTo: .body) private var browseRowArtworkSize: CGFloat = 46
     @State private var showAllLikedMatches = false
 
     var body: some View {
@@ -23,7 +25,7 @@ struct SearchView: View {
                     }
                 }
                 .padding(.top, 4)
-                .padding(.bottom, MuzakTheme.bottomChromeInset)
+                .padding(.bottom, MuzakTheme.scrollBottomPadding)
             }
             .scrollDismissesKeyboard(.interactively)
         }
@@ -35,7 +37,7 @@ struct SearchView: View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(MuzakTheme.inkMuted)
 
                 TextField(
@@ -43,7 +45,7 @@ struct SearchView: View {
                     text: $appState.searchQuery,
                     prompt: Text("Search").foregroundStyle(MuzakTheme.inkMuted)
                 )
-                .font(.system(size: 16, weight: .medium))
+                .font(.body)
                 .foregroundStyle(MuzakTheme.inkPrimary)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -63,19 +65,19 @@ struct SearchView: View {
                         appState.clearSearch()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                             .frame(width: 22, height: 22)
                             .background(Circle().fill(MuzakTheme.surfaceElevated))
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                     .accessibilityLabel("Clear search")
                 }
             }
             .padding(.horizontal, 14)
-            .frame(height: 44)
+            .frame(minHeight: 44)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(MuzakTheme.surface)
@@ -95,10 +97,11 @@ struct SearchView: View {
                             appState.submitSearch()
                         } label: {
                             Text(filter.label)
-                                .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                                .font(.footnote.weight(isSelected ? .semibold : .medium))
                                 .foregroundStyle(isSelected ? MuzakTheme.canvas : MuzakTheme.inkMuted)
                                 .padding(.horizontal, 14)
-                                .frame(height: 32)
+                                .padding(.vertical, 7)
+                                .frame(minHeight: 32)
                                 .background(
                                     Capsule(style: .continuous)
                                         .fill(isSelected ? MuzakTheme.inkPrimary : MuzakTheme.surface)
@@ -111,7 +114,7 @@ struct SearchView: View {
                                         )
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MuzakPressableStyle())
                     }
                 }
                 .padding(.horizontal, MuzakTheme.horizontalPadding)
@@ -129,24 +132,24 @@ struct SearchView: View {
                 HStack {
                     HStack(spacing: 7) {
                         Image(systemName: "heart.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(MuzakTheme.accent)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(MuzakTheme.ember)
                         Text(likedMatches.heading)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.headline)
                             .foregroundStyle(MuzakTheme.inkPrimary)
                     }
                     Spacer()
                     if likedMatches.tracks.count > 3 {
                         Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                showAllLikedMatches.toggle()
-                            }
+                            showAllLikedMatches.toggle()
                         } label: {
                             Text(showAllLikedMatches ? "Show less" : "Show all")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.footnote.weight(.medium))
                                 .foregroundStyle(MuzakTheme.inkMuted)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MuzakPressableStyle())
                     }
                 }
                 .padding(.horizontal, MuzakTheme.horizontalPadding)
@@ -166,18 +169,17 @@ struct SearchView: View {
                             showMoreButton: false,
                             viewportScope: .search
                         ) {
-                            appState.playTrack(track, in: likedMatches.tracks)
+                            appState.playTrack(track, in: likedMatches.tracks, contextName: likedMatches.heading)
                         }
                     }
                 }
-                .padding(.horizontal, MuzakTheme.horizontalPadding - 6)
             }
         }
 
         if let topResult = res.topResult {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Top Result")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(MuzakTheme.inkPrimary)
                     .padding(.horizontal, MuzakTheme.horizontalPadding)
 
@@ -189,7 +191,7 @@ struct SearchView: View {
         if !res.songs.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Songs")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(MuzakTheme.inkPrimary)
                     .padding(.horizontal, MuzakTheme.horizontalPadding)
 
@@ -204,11 +206,10 @@ struct SearchView: View {
                             showMoreButton: false,
                             viewportScope: .search
                         ) {
-                            appState.playTrack(track, in: res.songs)
+                            appState.playTrack(track, in: res.songs, contextName: "Search")
                         }
                     }
                 }
-                .padding(.horizontal, MuzakTheme.horizontalPadding - 6)
             }
         }
 
@@ -226,7 +227,7 @@ struct SearchView: View {
 
         if res.isEmpty && !appState.isSearching {
             Text("No results")
-                .font(.system(size: 15, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(MuzakTheme.inkMuted)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 56)
@@ -235,6 +236,7 @@ struct SearchView: View {
 
     @ViewBuilder
     private func topResultCard(_ item: ShelfItem) -> some View {
+        let artSize = min(topResultArtworkSize, 72)
         switch item {
         case .browse(let summary):
             Button {
@@ -244,19 +246,19 @@ struct SearchView: View {
                     ArtworkView(
                         urlString: summary.thumbnailUrl,
                         titleSeed: summary.title,
-                        size: 54,
+                        size: artSize,
                         cornerRadius: 10,
                         isCircular: summary.kind == .artist
                     )
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(summary.title)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.headline)
                             .foregroundStyle(MuzakTheme.inkPrimary)
                             .lineLimit(1)
 
                         Text(summary.subtitle)
-                            .font(.system(size: 13, weight: .regular))
+                            .font(.footnote)
                             .foregroundStyle(MuzakTheme.inkMuted)
                             .lineLimit(1)
                     }
@@ -264,7 +266,7 @@ struct SearchView: View {
                     Spacer()
 
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(MuzakTheme.inkSubtle)
                 }
                 .padding(14)
@@ -277,28 +279,28 @@ struct SearchView: View {
                         )
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
 
         case .track(let track):
             Button {
-                appState.playTrack(track)
+                appState.playTrack(track, contextName: "Search")
             } label: {
                 HStack(spacing: 14) {
                     ArtworkView(
                         urlString: track.thumbnailUrl,
                         titleSeed: track.title,
-                        size: 54,
+                        size: artSize,
                         cornerRadius: 10
                     )
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(track.title)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.headline)
                             .foregroundStyle(MuzakTheme.inkPrimary)
                             .lineLimit(1)
 
                         Text(track.artistAndAlbum)
-                            .font(.system(size: 13, weight: .regular))
+                            .font(.footnote)
                             .foregroundStyle(MuzakTheme.inkMuted)
                             .lineLimit(1)
                     }
@@ -306,7 +308,7 @@ struct SearchView: View {
                     Spacer()
 
                     Image(systemName: "play.fill")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(MuzakTheme.inkPrimary)
                 }
                 .padding(14)
@@ -319,7 +321,7 @@ struct SearchView: View {
                         )
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MuzakPressableStyle())
             .id(track.id)
             .onAppear {
                 appState.viewportTrackAppeared(track, in: .search)
@@ -331,9 +333,10 @@ struct SearchView: View {
     }
 
     private func browseSection(title: String, items: [BrowseSummary]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let artSize = min(browseRowArtworkSize, 64)
+        return VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.system(size: 16, weight: .bold))
+                .font(.headline)
                 .foregroundStyle(MuzakTheme.inkPrimary)
                 .padding(.horizontal, MuzakTheme.horizontalPadding)
 
@@ -346,19 +349,19 @@ struct SearchView: View {
                             ArtworkView(
                                 urlString: summary.thumbnailUrl,
                                 titleSeed: summary.title,
-                                size: 46,
+                                size: artSize,
                                 cornerRadius: 8,
                                 isCircular: summary.kind == .artist
                             )
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(summary.title)
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(MuzakTheme.inkPrimary)
                                     .lineLimit(1)
 
                                 Text(summary.subtitle)
-                                    .font(.system(size: 13))
+                                    .font(.footnote)
                                     .foregroundStyle(MuzakTheme.inkMuted)
                                     .lineLimit(1)
                             }
@@ -366,14 +369,14 @@ struct SearchView: View {
                             Spacer()
 
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(MuzakTheme.inkSubtle)
                         }
                         .padding(.vertical, 6)
                         .padding(.horizontal, MuzakTheme.horizontalPadding)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                     .contextMenu {
                         Button {
                             appState.copyShareLink(browse: summary)

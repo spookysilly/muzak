@@ -22,7 +22,7 @@ struct AccountsSheet: View {
                 VStack(spacing: 16) {
                     if let statusError {
                         Text(statusError)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(MuzakTheme.ember)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(12)
@@ -38,6 +38,9 @@ struct AccountsSheet: View {
 
                     ytmCard
                     spotifyCard
+                    if appState.authStatus.ytm.authenticated && appState.authStatus.spotify.authenticated {
+                        activeProviderCard
+                    }
                     audioQualityCard
                     voiceInterruptionsCard
                 }
@@ -53,7 +56,7 @@ struct AccountsSheet: View {
                     Button("Done") {
                         dismiss()
                     }
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(MuzakTheme.accent)
                 }
             }
@@ -78,19 +81,19 @@ struct AccountsSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("YouTube Music")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.headline)
                         .foregroundStyle(MuzakTheme.inkPrimary)
 
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(appState.authStatus.ytm.authenticated ? Color.green : MuzakTheme.inkSubtle)
+                            .fill(appState.authStatus.ytm.authenticated ? MuzakTheme.connectedGreen : MuzakTheme.inkSubtle)
                             .frame(width: 7, height: 7)
                         Text(
                             appState.authStatus.ytm.authenticated
                                 ? (appState.authStatus.ytm.accountLabel ?? "Connected")
                                 : "Not connected"
                         )
-                        .font(.system(size: 13))
+                        .font(.footnote)
                         .foregroundStyle(MuzakTheme.inkMuted)
                     }
                 }
@@ -101,27 +104,27 @@ struct AccountsSheet: View {
                     Button("Sign Out") {
                         Task { await appState.signOutYtm() }
                     }
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(MuzakTheme.inkMuted)
                     .padding(.horizontal, 14)
-                    .frame(height: 34)
+                    .frame(minHeight: 34)
                     .background(
                         Capsule()
                             .fill(MuzakTheme.surfaceElevated)
                             .overlay(Capsule().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
                     )
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                 } else {
                     Button("Sign In") {
                         statusError = nil
                         showYtmWebSignIn = true
                     }
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(MuzakTheme.canvas)
                     .padding(.horizontal, 16)
-                    .frame(height: 34)
+                    .frame(minHeight: 34)
                     .background(Capsule().fill(MuzakTheme.inkPrimary))
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                 }
             }
 
@@ -130,7 +133,7 @@ struct AccountsSheet: View {
             DisclosureGroup("Paste Cookie", isExpanded: $showPasteCookie) {
                 VStack(spacing: 10) {
                     TextEditor(text: $pastedCookie)
-                        .font(.system(size: 12.5, design: .monospaced))
+                        .font(.caption.monospaced())
                         .foregroundStyle(MuzakTheme.inkPrimary)
                         .scrollContentBackground(.hidden)
                         .frame(height: 84)
@@ -152,22 +155,22 @@ struct AccountsSheet: View {
                                 ProgressView().tint(MuzakTheme.canvas).scaleEffect(0.8)
                             }
                             Text("Save Cookie")
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.subheadline.weight(.semibold))
                         }
                         .foregroundStyle(MuzakTheme.canvas)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
+                        .frame(minHeight: 38)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(MuzakTheme.inkPrimary)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MuzakPressableStyle())
                     .disabled(pastedCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSavingCookie)
                 }
                 .padding(.top, 8)
             }
-            .font(.system(size: 13.5, weight: .medium))
+            .font(.footnote.weight(.medium))
             .foregroundStyle(MuzakTheme.inkMuted)
             .tint(MuzakTheme.inkMuted)
         }
@@ -179,19 +182,19 @@ struct AccountsSheet: View {
         HStack {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Spotify")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(MuzakTheme.inkPrimary)
 
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(appState.authStatus.spotify.authenticated ? Color.green : MuzakTheme.inkSubtle)
+                        .fill(appState.authStatus.spotify.authenticated ? MuzakTheme.connectedGreen : MuzakTheme.inkSubtle)
                         .frame(width: 7, height: 7)
                     Text(
                         appState.authStatus.spotify.authenticated
                             ? (appState.authStatus.spotify.accountLabel ?? "Connected")
                             : "Not connected"
                     )
-                    .font(.system(size: 13))
+                    .font(.footnote)
                     .foregroundStyle(MuzakTheme.inkMuted)
                 }
             }
@@ -202,16 +205,16 @@ struct AccountsSheet: View {
                 Button("Sign Out") {
                     Task { await appState.signOutSpotify() }
                 }
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(MuzakTheme.inkMuted)
                 .padding(.horizontal, 14)
-                .frame(height: 34)
+                .frame(minHeight: 34)
                 .background(
                     Capsule()
                         .fill(MuzakTheme.surfaceElevated)
                         .overlay(Capsule().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
                 )
-                .buttonStyle(.plain)
+                .buttonStyle(MuzakPressableStyle())
             } else {
                 Button {
                     Task { await startSpotifyOAuth() }
@@ -221,16 +224,38 @@ struct AccountsSheet: View {
                             ProgressView().tint(MuzakTheme.canvas).scaleEffect(0.75)
                         }
                         Text("Connect Spotify")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                     }
                     .foregroundStyle(MuzakTheme.canvas)
                     .padding(.horizontal, 16)
-                    .frame(height: 34)
+                    .frame(minHeight: 34)
                     .background(Capsule().fill(MuzakTheme.inkPrimary))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MuzakPressableStyle())
                 .disabled(isStartingSpotify)
             }
+        }
+        .padding(16)
+        .background(cardBackground)
+    }
+
+    private var activeProviderCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Active Provider")
+                .font(.headline)
+                .foregroundStyle(MuzakTheme.inkPrimary)
+
+            Picker("Active Provider", selection: Binding(
+                get: { appState.activeProvider },
+                set: { next in
+                    Task { await appState.switchProvider(next) }
+                }
+            )) {
+                ForEach(MusicProvider.allCases) { provider in
+                    Text(provider.label).tag(provider)
+                }
+            }
+            .pickerStyle(.segmented)
         }
         .padding(16)
         .background(cardBackground)
@@ -240,11 +265,11 @@ struct AccountsSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Audio Quality")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(MuzakTheme.inkPrimary)
                 Spacer()
                 Text(appState.audioQuality.detailLabel)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(MuzakTheme.inkMuted)
             }
 
@@ -265,12 +290,12 @@ struct AccountsSheet: View {
     private var voiceInterruptionsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Voice & Interruptions")
-                .font(.system(size: 16, weight: .bold))
+                .font(.headline)
                 .foregroundStyle(MuzakTheme.inkPrimary)
 
             HStack {
                 Text("After Voice")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(MuzakTheme.inkPrimary)
                 Spacer(minLength: 12)
                 Picker("After Voice", selection: Binding(
@@ -294,7 +319,7 @@ struct AccountsSheet: View {
 
             HStack {
                 Text("When Ducked")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(MuzakTheme.inkPrimary)
                 Spacer(minLength: 12)
                 Picker("When Ducked", selection: Binding(
@@ -325,7 +350,7 @@ struct AccountsSheet: View {
                 }
             )) {
                 Text("Smooth Fade-In")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(MuzakTheme.inkPrimary)
             }
             .tint(MuzakTheme.accent)
@@ -341,7 +366,7 @@ struct AccountsSheet: View {
                 }
             )) {
                 Text("Ignore System Alerts")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(MuzakTheme.inkPrimary)
             }
             .tint(MuzakTheme.accent)
@@ -358,13 +383,13 @@ struct AccountsSheet: View {
                     }
                 )) {
                     Text("Mix With Other Apps")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(MuzakTheme.inkPrimary)
                 }
                 .tint(MuzakTheme.accent)
 
                 Text("Disables Lock Screen and AirPods media controls.")
-                    .font(.system(size: 12))
+                    .font(.caption)
                     .foregroundStyle(MuzakTheme.inkMuted)
             }
         }

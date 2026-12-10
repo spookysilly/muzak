@@ -27,11 +27,11 @@ struct CreatePlaylistSheet: View {
                             )
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(seedTrack.title)
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(MuzakTheme.inkPrimary)
                                     .lineLimit(1)
                                 Text(seedTrack.artist)
-                                    .font(.system(size: 12.5))
+                                    .font(.caption)
                                     .foregroundStyle(MuzakTheme.inkMuted)
                                     .lineLimit(1)
                             }
@@ -50,31 +50,31 @@ struct CreatePlaylistSheet: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Title")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                         TextField("Playlist name", text: $title)
-                            .font(.system(size: 15.5, weight: .medium))
+                            .font(.body)
                             .foregroundStyle(MuzakTheme.inkPrimary)
                             .padding(.horizontal, 14)
-                            .frame(height: 44)
+                            .frame(minHeight: 44)
                             .background(fieldBackground)
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Description")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                         TextField("Optional", text: $descriptionText)
-                            .font(.system(size: 15))
+                            .font(.body)
                             .foregroundStyle(MuzakTheme.inkPrimary)
                             .padding(.horizontal, 14)
-                            .frame(height: 44)
+                            .frame(minHeight: 44)
                             .background(fieldBackground)
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Privacy")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                         Picker("Privacy", selection: $privacy) {
                             ForEach(PlaylistPrivacy.allCases) { option in
@@ -86,7 +86,7 @@ struct CreatePlaylistSheet: View {
 
                     if let errorMessage {
                         Text(errorMessage)
-                            .font(.system(size: 13))
+                            .font(.footnote)
                             .foregroundStyle(MuzakTheme.ember)
                     }
                 }
@@ -111,7 +111,7 @@ struct CreatePlaylistSheet: View {
                             ProgressView().tint(MuzakTheme.accent)
                         } else {
                             Text("Create")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.body.weight(.semibold))
                         }
                     }
                     .foregroundStyle(MuzakTheme.accent)
@@ -152,6 +152,7 @@ struct CreatePlaylistSheet: View {
 struct AddToPlaylistSheet: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .body) private var rowArtworkSize: CGFloat = 46
 
     let track: Track
 
@@ -166,22 +167,23 @@ struct AddToPlaylistSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let artSize = min(rowArtworkSize, 60)
+        return NavigationStack {
             VStack(spacing: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(MuzakTheme.inkMuted)
                     TextField(
                         "",
                         text: $filterText,
                         prompt: Text("Filter playlists").foregroundStyle(MuzakTheme.inkMuted)
                     )
-                    .font(.system(size: 15))
+                    .font(.body)
                     .foregroundStyle(MuzakTheme.inkPrimary)
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 40)
+                .frame(minHeight: 40)
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(MuzakTheme.surface)
@@ -200,16 +202,20 @@ struct AddToPlaylistSheet: View {
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.headline)
                                     .foregroundStyle(MuzakTheme.accent)
-                                    .frame(width: 46, height: 46)
+                                    .frame(width: artSize, height: artSize)
                                     .background(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(MuzakTheme.tabActiveFill)
+                                            .fill(MuzakTheme.surfaceElevated)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .strokeBorder(MuzakTheme.hairline, lineWidth: 1)
+                                            )
                                     )
 
                                 Text("New Playlist…")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(MuzakTheme.inkPrimary)
 
                                 Spacer()
@@ -218,7 +224,7 @@ struct AddToPlaylistSheet: View {
                             .padding(.vertical, 6)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MuzakPressableStyle())
 
                         ForEach(filteredPlaylists) { playlist in
                             Button {
@@ -231,16 +237,16 @@ struct AddToPlaylistSheet: View {
                                     ArtworkView(
                                         urlString: playlist.thumbnailUrl,
                                         titleSeed: playlist.title,
-                                        size: 46,
+                                        size: artSize,
                                         cornerRadius: 10
                                     )
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(playlist.title)
-                                            .font(.system(size: 15, weight: .semibold))
+                                            .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(MuzakTheme.inkPrimary)
                                             .lineLimit(1)
                                         Text(playlist.subtitle)
-                                            .font(.system(size: 12.5))
+                                            .font(.caption)
                                             .foregroundStyle(MuzakTheme.inkMuted)
                                             .lineLimit(1)
                                     }
@@ -250,7 +256,7 @@ struct AddToPlaylistSheet: View {
                                 .padding(.vertical, 6)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(MuzakPressableStyle())
                         }
                     }
                     .padding(.bottom, 24)
@@ -264,6 +270,7 @@ struct AddToPlaylistSheet: View {
                     Button("Done") {
                         dismiss()
                     }
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(MuzakTheme.accent)
                 }
             }
