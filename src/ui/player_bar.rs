@@ -1,5 +1,5 @@
 use rune::{
-    Align, Curve, Cursor, Cx, Direction, El, GridTrack, Icon, TextStyle, col, el, icon, row, text,
+    Align, Curve, Cursor, Cx, Direction, El, GridTrack, Icon, col, el, icon, row, text,
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, LinkVariant, Slider, Spinner};
 
@@ -1641,71 +1641,36 @@ fn right_controls(
 }
 
 fn speakers_toggle_button(s: &AppState, k: &Kit, compact: bool) -> El {
-    let active_count = s.active_output_count();
-    let has_airplay = s.has_active_airplay_output();
-    let is_active = s.speaker_picker_open || has_airplay || active_count > 1;
-    let show_count = active_count > 1 || has_airplay;
+    // Highlighted while open, or when macOS is playing to an AirPlay speaker.
+    let is_airplay = s.active_output().is_some_and(|d| d.kind.is_airplay());
+    let is_active = s.speaker_picker_open || is_airplay;
     let icon_color = if is_active {
         theme::accent_icon(k)
     } else {
         k.c.icon_muted
     };
     let icon_sz = if compact { 14.0 } else { 16.0 };
+    let help = match s.active_output() {
+        Some(dev) => format!("Audio Output · {}", dev.name),
+        None => "Audio Output".to_string(),
+    };
 
-    if show_count {
-        let count_font = TextStyle {
-            size: if compact { 10.5 } else { 11.0 },
-            weight: 600.0,
-            line_height: if compact { 12.0 } else { 14.0 },
-            ..ty::mono_time(k)
-        };
-        let pill = row()
-            .key("player-speakers-toggle")
-            .role("button")
-            .label("Audio outputs")
-            .help("Audio Outputs")
-            .focusable(true)
-            .press_on_return()
-            .checked(is_active)
-            .h(if compact { 24.0 } else { 32.0 })
-            .px(if compact { 6.0 } else { 8.0 })
-            .gap(4.0)
-            .center()
-            .radius(k.radius.md)
-            .fill(theme::accent_soft(k))
-            .border(1.0, theme::accent_border(k))
-            .cursor(Cursor::Pointer)
-            .press_scale(theme::PRESS_SCALE_CONTROL)
-            .child(icon(&icons::AIRPLAY, icon_sz).color(icon_color).a11y_hidden())
-            .child(
-                text(active_count.max(1).to_string())
-                    .font(count_font)
-                    .color(theme::accent_text(k))
-                    .single_line()
-                    .a11y_hidden(),
-            )
-            .on_press_tx(|s: &mut AppState, tx| {
-                s.toggle_speaker_picker(tx);
-            });
-        k.focus_ring(k.interactive(pill), 2.0, 1.0)
-    } else {
-        IconButton::from_el(icon(&icons::AIRPLAY, icon_sz).color(icon_color))
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(if compact {
-                ControlSize::Small
-            } else {
-                ControlSize::Large
-            })
-            .label("Audio outputs")
-            .help("Audio Outputs")
-            .pressed(is_active)
-            .on_press_tx(|s: &mut AppState, tx| {
-                s.toggle_speaker_picker(tx);
-            })
-            .build(k)
-            .key("player-speakers-toggle")
-            .press_scale(theme::PRESS_SCALE_CONTROL)
-    }
+    IconButton::from_el(icon(&icons::AIRPLAY, icon_sz).color(icon_color))
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(if compact {
+            ControlSize::Small
+        } else {
+            ControlSize::Large
+        })
+        .label("Audio output")
+        .help(help)
+        .pressed(is_active)
+        .on_press_tx(|s: &mut AppState, tx| {
+            s.toggle_speaker_picker(tx);
+        })
+        .build(k)
+        .key("player-speakers-toggle")
+        .press_scale(theme::PRESS_SCALE_CONTROL)
 }
 
 #[cfg(test)]
@@ -1800,7 +1765,6 @@ mod tests {
 
     fn test_state_with_track(title: &str, artist: &str, album: Option<&str>) -> AppState {
         let mut s = AppState::new_with_theme_overrides(None, None);
-        s.artwork.settle_brand_icon_for_test();
         s.is_demo_scene = true;
         s.queue = vec![Track {
             provider: crate::models::MusicProvider::Spotify,

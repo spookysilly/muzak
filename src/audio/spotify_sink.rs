@@ -16,7 +16,7 @@ use crate::models::{AudioQuality, PlaybackStatus};
 use super::router::ActiveAudioOutput;
 use super::{
     CANCEL_SLEEP_SLICE, DEVICE_LOST_FALLBACK_WINDOW, DEVICE_LOST_RETRY_BACKOFFS, DrainResult,
-    EngineShared, OpenOutputResult, OutputEventOutcome, PushResult, drain_sync_delay_tail, eq,
+    EngineShared, OpenOutputResult, OutputEventOutcome, PushResult, eq,
     finish_session_output, handle_detached_output, inspect_output_events, lock_unpoison,
     mark_track_ended, maybe_wake_playing_ui, open_and_attach_output, park_while_paused,
     peek_pending_seek, push_pcm_with_backpressure, release_audio_output, release_warm_output,
@@ -407,7 +407,6 @@ fn seek_spotify_player(
     }
 
     pcm_queue.set_paused_drop(true);
-    shared.flush_airplay_and_delay();
     {
         let mut state = lock_unpoison(&shared.state);
         if !shared.is_current(generation) {
@@ -581,7 +580,6 @@ fn seek_spotify_player(
             Ok(SpotifySeekOutcome::OutputDetached(actual_secs))
         }
         PostSeekAction::Apply { should_play, waker } => {
-            shared.flush_airplay_and_delay();
             pcm_queue.set_paused_drop(!should_play);
             if should_play {
                 player.play();
@@ -658,7 +656,6 @@ fn recover_spotify_device_lost(
     release_warm_output(old_warm);
 
     pcm_queue.set_paused_drop(true);
-    shared.flush_airplay_and_delay();
     if *librespot_state == LibrespotState::Playing {
         player.pause();
         *librespot_state = LibrespotState::Paused;
@@ -1151,85 +1148,6 @@ pub(super) fn run_spotify_playback_session(
             };
             if !shared.is_current(generation) {
                 break 'session;
-            }
-            match drain_sync_delay_tail(
-                shared,
-                generation,
-                &out,
-                local_output_epoch,
-                SPOTIFY_SAMPLE_RATE,
-                SPOTIFY_CHANNELS,
-                &mut last_ui_wake,
-            )? {
-                PushResult::Pushed => {}
-                PushResult::SeekRequested => continue 'session,
-                PushResult::Paused => {
-                    pcm_queue.set_paused_drop(true);
-                    if !park_while_paused(
-                        shared,
-                        generation,
-                        &mut output,
-                        &mut resume_seek_secs,
-                        true,
-                    ) {
-                        break 'session;
-                    }
-                    continue 'session;
-                }
-                PushResult::OutputDetached => {
-                    pcm_queue.set_paused_drop(true);
-                    if !handle_detached_output(
-                        shared,
-                        generation,
-                        &mut output,
-                        &mut resume_seek_secs,
-                    ) {
-                        break 'session;
-                    }
-                    continue 'session;
-                }
-                PushResult::DeviceLost => {
-                    match recover_spotify_device_lost(
-                        shared,
-                        generation,
-                        player,
-                        &uri,
-                        &pcm_queue,
-                        &mut event_rx,
-                        &mut event_tracker,
-                        &mut librespot_state,
-                        &mut track_eof,
-                        &mut eq_processor,
-                        &mut output,
-                    )? {
-                        SpotifyDeviceLostOutcome::Reopened {
-                            output: reopened,
-                            epoch,
-                            base_secs,
-                        } => {
-                            output = Some(reopened);
-                            local_output_epoch = epoch;
-                            initial_base_secs = base_secs;
-                            last_ui_wake = Instant::now();
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::OutputDetached(pos) => {
-                            resume_seek_secs = Some(pos);
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::SeekRequested => {
-                            resume_seek_secs = None;
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::Paused(pos) => {
-                            resume_seek_secs = Some(pos);
-                            shared.wait_while_paused(generation);
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::Cancelled => break 'session,
-                    }
-                }
-                PushResult::Cancelled => break 'session,
             }
             out.finish();
 

@@ -20,7 +20,6 @@ use rune_kit::{
 
 use crate::models::{AudioQuality, MusicProvider, PlaybackStatus};
 #[cfg(target_os = "macos")]
-use crate::settings::YouTubePlaybackBackend;
 use crate::state::AppState;
 use crate::theme::{self, icons, rad, sp};
 
@@ -60,6 +59,8 @@ const CHROME_NAV_GAP: f32 = 2.0;
 const CHROME_NAV_W: f32 = CHROME_BTN * 2.0 + CHROME_NAV_GAP;
 /// Leftmost x of the sidebar toggle; the same in both sidebar states.
 const CHROME_TOGGLE_MIN_X: f32 = 90.0;
+/// Gap between the sidebar toggle and ‹ › when the sidebar is hidden.
+const CHROME_TOGGLE_NAV_GAP: f32 = 8.0;
 
 /// Capsule width for a window `vw` wide whose stage is `stage_w` wide.
 pub fn dock_width(vw: f32, stage_w: f32) -> f32 {
@@ -365,48 +366,6 @@ fn nav_buttons(s: &AppState, k: &Kit) -> El {
         .child(forward_btn)
 }
 
-fn brand_row(s: &AppState, k: &Kit) -> El {
-    let brand_mark = {
-        let base = el()
-            .key("brand-badge")
-            .size(18.0, 18.0)
-            .radius(5.0)
-            .clip_rounded(5.0);
-        if let Some(px) = s.artwork.brand_icon_pixels() {
-            base.pixels_fit(px, rune::SurfaceFit::Fill)
-        } else {
-            base.center()
-                .fill(k.c.layer_02)
-                .child(icon(&icons::MUSIC, 11.0).color(k.c.icon_base))
-        }
-    };
-
-    let mut brand = row()
-        .key("chrome-brand")
-        .center_y()
-        .gap(6.0)
-        .window_drag()
-        .child(brand_mark)
-        .child(
-            text("Muzak")
-                .key("brand-title")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .single_line(),
-        );
-
-    if crate::app_env::is_dev_mode() {
-        brand = brand.child(
-            el().key("brand-dev-badge")
-                .size(5.0, 5.0)
-                .radius(2.5)
-                .fill(theme::accent(k))
-                .help("Dev Build"),
-        );
-    }
-    brand
-}
-
 #[allow(clippy::too_many_arguments)]
 fn top_chrome(
     s: &AppState,
@@ -472,16 +431,12 @@ fn top_chrome(
     // Titlebar B. The traffic lights and the sidebar toggle stay together as window controls at
     // the same x in both sidebar states.
     let toggle_x = (tl_inset + 14.0).max(CHROME_TOGGLE_MIN_X);
-    let (nav_x, brand_x) = if lanes.sidebar_open {
-        // ‹ › end on the sidebar rows' right edge; the mark starts on the stage content line.
-        (
-            SIDEBAR_W - SIDEBAR_ROW_INSET - CHROME_NAV_W,
-            lanes.stage_x + sp::PAGE_X,
-        )
+    let nav_x = if lanes.sidebar_open {
+        // ‹ › end on the sidebar rows' right edge.
+        SIDEBAR_W - SIDEBAR_ROW_INSET - CHROME_NAV_W
     } else {
-        // Sidebar hidden: ‹ › and the mark follow the toggle.
-        let nav_x = toggle_x + CHROME_BTN + 8.0;
-        (nav_x, nav_x + CHROME_NAV_W + 12.0)
+        // Sidebar hidden: ‹ › follow the toggle.
+        toggle_x + CHROME_BTN + CHROME_TOGGLE_NAV_GAP
     };
 
     let sidebar_toggle = IconButton::new(&icons::SIDEBAR)
@@ -514,12 +469,12 @@ fn top_chrome(
             .child(e)
     };
 
-    // Search: centered on the stage, as wide as `SEARCH_W` when that clears the mark and the
+    // Search: centered on the stage, as wide as `SEARCH_W` when that clears ‹ › and the
     // right cluster.
     let stage_center = lanes.stage_x + lanes.stage_w * 0.5;
-    let brand_end_est = brand_x + 92.0;
+    let left_end = nav_x + CHROME_NAV_W;
     let right_start_est = viewport_w - STAGE_INSET - right_cluster_width_est(s, viewport_w);
-    let half_room = (stage_center - brand_end_est - 16.0)
+    let half_room = (stage_center - left_end - 16.0)
         .min(right_start_est - 16.0 - stage_center)
         .max(0.0);
     let search_w = SEARCH_W.min(half_room * 2.0).max(120.0);
@@ -531,7 +486,6 @@ fn top_chrome(
         .window_drag()
         .child(centered(sidebar_toggle, toggle_x).key("chrome-toggle-slot"))
         .child(centered(nav_buttons(s, k), nav_x).key("chrome-nav-slot"))
-        .child(centered(brand_row(s, k), brand_x).key("chrome-left"))
         .child(
             centered(
                 titlebar_search(s, k, Some(search_w)),
@@ -1059,23 +1013,9 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     }
 
     #[cfg(target_os = "macos")]
-    let youtube_backend_card = {
-        let backend_labels: [&str; 2] =
-            YouTubePlaybackBackend::ALL.map(YouTubePlaybackBackend::label);
-        let backend_control =
-            SegmentedControl::new(&backend_labels, Some(s.youtube_backend.index()))
-                .width(None)
-                .label("YouTube playback backend")
-                .on_pick(|s: &mut AppState, idx, tx| {
-                    if let Some(b) = YouTubePlaybackBackend::from_index(idx) {
-                        s.set_youtube_backend(b, tx);
-                    }
-                })
-                .build(k)
-                .key("accounts-youtube-backend");
-
+    let youtube_playback_card = {
         let backend_header = row()
-            .key("accounts-youtube-backend-header")
+            .key("accounts-youtube-playback-header")
             .w_full()
             .justify_between()
             .center_y()
@@ -1092,7 +1032,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                             .truncate(),
                     )
                     .child(
-                        text(s.youtube_backend.detail_label())
+                        text("Plays through Safari's WebKit engine")
                             .font(k.ty.text_xsmall)
                             .color(k.c.text_muted)
                             .truncate(),
@@ -1109,7 +1049,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
             );
 
         col()
-            .key("accounts-youtube-backend-card")
+            .key("accounts-youtube-playback-card")
             .w_full()
             .fill(k.c.bg_base)
             .border(1.0, k.c.border_muted)
@@ -1118,7 +1058,6 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
             .py(12.0)
             .gap(8.0)
             .child(backend_header)
-            .child(backend_control)
     };
 
     let quality_labels: [&str; 3] = AudioQuality::ALL.map(AudioQuality::label);
@@ -1178,7 +1117,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         .child(ytm_card)
         .child(spotify_card);
     #[cfg(target_os = "macos")]
-    let body = body.child(youtube_backend_card);
+    let body = body.child(youtube_playback_card);
     let body = body.child(quality_card);
 
     let footer_left = row()
@@ -1245,7 +1184,6 @@ mod tests {
 
     fn test_state() -> AppState {
         let mut s = AppState::new_with_theme_overrides(None, None);
-        s.artwork.settle_brand_icon_for_test();
         s.is_demo_scene = true;
         s
     }
@@ -1352,14 +1290,17 @@ mod tests {
             assert!((right(nav.rect) - right(home.rect)).abs() < 0.5, "vw={vw}: nav right {} vs sidebar row right {}", right(nav.rect), right(home.rect));
             assert!((right(home.rect) - (SIDEBAR_W - SIDEBAR_ROW_INSET)).abs() < 0.5, "vw={vw}: sidebar row right {:?}", home.rect);
 
-            // The mark starts on the stage content line.
+            // No in-app logo or name in the titlebar.
+            for rt in [&open, &hidden] {
+                for key in ["chrome-brand", "brand-badge", "brand-title", "brand-dev-badge"] {
+                    assert!(!has(rt, key), "vw={vw}: {key} should be gone");
+                }
+            }
+
             for (rt, label) in [(&open, "open"), (&hidden, "hidden")] {
                 let stage = find(rt, "main-scroll-frame");
-                let brand = find(rt, "chrome-brand");
+                let nav = find(rt, "chrome-nav-group");
                 let chrome_right = find(rt, "chrome-right");
-                if label == "open" {
-                    assert!((brand.rect[0] - (stage.rect[0] + sp::PAGE_X)).abs() < 0.5, "vw={vw} {label}: brand {:?} stage {:?}", brand.rect, stage.rect);
-                }
                 // The right cluster ends exactly on the stage's right edge.
                 assert!((right(chrome_right.rect) - right(stage.rect)).abs() < 0.5, "vw={vw} {label}: right cluster {:?} vs stage {:?}", chrome_right.rect, stage.rect);
                 // Search is centered on the stage, not the window, and clears its neighbours.
@@ -1367,7 +1308,7 @@ mod tests {
                 let sc = search.rect[0] + search.rect[2] * 0.5;
                 let stc = stage.rect[0] + stage.rect[2] * 0.5;
                 assert!((sc - stc).abs() < 0.5, "vw={vw} {label}: search center {sc} vs stage center {stc}");
-                assert!(search.rect[0] > right(brand.rect), "vw={vw} {label}: search overlaps brand");
+                assert!(search.rect[0] > right(nav.rect), "vw={vw} {label}: search overlaps ‹ ›");
                 assert!(right(search.rect) < chrome_right.rect[0].min(find(rt, "chrome-provider-btn").rect[0]), "vw={vw} {label}: search overlaps right cluster");
                 assert!(inside(find(rt, SEARCH_INPUT_KEY).rect, search.rect), "vw={vw} {label}: input outside field");
             }
@@ -1376,12 +1317,10 @@ mod tests {
                 assert!((search.rect[2] - SEARCH_W).abs() < 0.5, "vw={vw}: search width {:?}", search.rect);
             }
 
-            // Sidebar hidden: ‹ › and the mark follow the toggle with even steps.
+            // Sidebar hidden: ‹ › follow the toggle directly.
             let nav_h = find(&hidden, "chrome-nav-group");
-            let brand_h = find(&hidden, "chrome-brand");
             assert!(nav_h.rect[0] > right(t_hidden.rect), "vw={vw}: hidden nav should follow the toggle");
-            assert!(brand_h.rect[0] > right(nav_h.rect), "vw={vw}: hidden brand should follow ‹ ›");
-            assert!((nav_h.rect[0] - right(t_hidden.rect) - 8.0).abs() < 0.5, "vw={vw}: toggle→nav gap");
+            assert!((nav_h.rect[0] - right(t_hidden.rect) - CHROME_TOGGLE_NAV_GAP).abs() < 0.5, "vw={vw}: toggle→nav gap");
         }
         // No floating search pill anywhere.
         assert!(!has(&render_with((1280.0, 800.0), false, true), "search-pill"));

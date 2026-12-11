@@ -19,19 +19,9 @@ const COVER_TARGET_SCALE: f32 = 2.0;
 const MAX_IN_MEMORY_IMAGES: usize = 1200;
 const MAX_FAILURE_ENTRIES: usize = 1024;
 const PROCEDURAL_SIZE: u32 = 256;
-const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const SIDEBAR_ICON_PROD: &[u8] = include_bytes!("../assets/SidebarIcon.png");
-const SIDEBAR_ICON_DEV: &[u8] = include_bytes!("../assets/SidebarIconDev.png");
+const USER_AGENT: &str = muzak_core::innertube::WEB_SAFARI_USER_AGENT;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn brand_icon_bytes(is_dev: bool) -> &'static [u8] {
-    if is_dev {
-        SIDEBAR_ICON_DEV
-    } else {
-        SIDEBAR_ICON_PROD
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FetchPriority {
@@ -201,8 +191,6 @@ struct WakerSlot {
 
 pub struct ArtworkManager {
     cache: rune::ImageCache,
-    brand_icon: rune::Image,
-    brand_icon_settled: bool,
     cache_dir: Option<PathBuf>,
     waker_slot: Arc<Mutex<WakerSlot>>,
     images: HashMap<String, ImageEntry>,
@@ -280,8 +268,6 @@ impl ArtworkManager {
         };
 
         let cache = rune::ImageCache::new(Arc::clone(&forward_waker));
-        let brand_icon = cache.load(brand_icon_bytes(crate::app_env::is_dev_mode()).to_vec());
-        let brand_icon_settled = brand_icon.is_ready();
 
         let queue = Arc::new(FetchQueue::new());
         let (result_tx, result_rx) = mpsc::channel::<FetchResult>();
@@ -319,8 +305,6 @@ impl ArtworkManager {
 
         Self {
             cache,
-            brand_icon,
-            brand_icon_settled,
             cache_dir: config.cache_dir,
             waker_slot,
             images: HashMap::new(),
@@ -419,11 +403,6 @@ impl ArtworkManager {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-
-        if !self.brand_icon_settled && self.brand_icon.is_ready() {
-            self.brand_icon_settled = true;
-            changed = true;
-        }
 
         let mut drained = Vec::new();
         while let Ok(result) = self.result_rx.try_recv() {
@@ -546,13 +525,6 @@ impl ArtworkManager {
         }
         self.request_visible(url);
         None
-    }
-
-    pub fn brand_icon_pixels(&self) -> Option<&rune::Pixels> {
-        self.brand_icon
-            .size()
-            .is_some()
-            .then(|| self.brand_icon.pixels())
     }
 
     pub fn cached_file_path(&self, url: &str) -> Option<PathBuf> {
@@ -710,12 +682,6 @@ impl ArtworkManager {
         for (_, url) in evictable {
             self.images.remove(&url);
         }
-    }
-
-    #[cfg(test)]
-    pub fn settle_brand_icon_for_test(&mut self) {
-        let _ = self.brand_icon.wait();
-        self.brand_icon_settled = true;
     }
 
     #[cfg(test)]
@@ -1423,7 +1389,7 @@ mod tests {
 
     use super::{
         ArtworkManager, BackoffPolicy, FailureKind, FailureState, FetchFn, MAX_FAILURE_ENTRIES,
-        QueueInner, brand_icon_bytes, cache_file_path, record_failure, write_cache_atomic,
+        QueueInner, cache_file_path, record_failure, write_cache_atomic,
     };
 
     static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1594,20 +1560,6 @@ mod tests {
     }
 
     #[test]
-    fn brand_icon_payloads_are_distinct_valid_pngs() {
-        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-
-        let prod = brand_icon_bytes(false);
-        let dev = brand_icon_bytes(true);
-
-        assert!(!prod.is_empty());
-        assert!(!dev.is_empty());
-        assert!(prod.starts_with(PNG_MAGIC));
-        assert!(dev.starts_with(PNG_MAGIC));
-        assert_ne!(prod, dev);
-    }
-
-    #[test]
     fn async_decode_completion_triggers_poll_and_exposes_pixels() {
         let png = make_test_png(12, 34, 56);
         let fetcher: FetchFn = Arc::new(move |_| Ok(png.clone()));
@@ -1622,7 +1574,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         let url = "https://example.test/async-decode.png";
         manager.request_url(url);
@@ -1678,7 +1629,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         let url = "https://example.test/corrupt.png";
         manager.request_url(url);
@@ -1820,7 +1770,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         assert!(manager.pixels("").is_none());
         assert!(manager.pixels("demo://cover-1").is_none());
@@ -1962,7 +1911,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         manager.request_url_high(gate_url);
         {
@@ -2179,7 +2127,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         manager.request_url(slow_url);
         {
@@ -2258,7 +2205,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         manager.request_urls([transient_url, not_found_url]);
 
@@ -2354,7 +2300,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         manager.request_url(url_a);
         assert!(poll_until(&mut manager, &signal, Duration::from_secs(3), |m, _| {
@@ -2431,7 +2376,6 @@ mod tests {
             fetcher,
         );
         manager.attach_waker(signal.waker());
-        manager.settle_brand_icon_for_test();
 
         let view1_urls: Vec<String> = (0..8)
             .map(|i| format!("https://example.test/view1-cover-{i}.png"))

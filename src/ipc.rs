@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rune::{AppHandle, Tx};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use crate::innertube::InnerTubeClient;
 use crate::models::{
     AudioOutputDevice, AudioOutputsSnapshot, AudioQuality, AuthCredentials, BrowseKind,
     BrowseSummary, HistorySection, HomeShelf, LibraryData, MusicProvider, NavTab,
-    PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy, SYNC_OFFSET_MAX_MS, SYNC_OFFSET_MIN_MS,
+    PlaybackSnapshot, PlaybackStatus, PlaylistPrivacy,
     SearchFilter, SearchResults, ShareTarget, ShelfItem, ShelfLayout, Track,
 };
 use crate::session_signals::{
@@ -33,15 +33,12 @@ use crate::session_signals::{
     SessionSignalsSnapshot, SessionSignalsSummary, TasteArtistScore, TasteCooldownTrack,
     TasteProfile, TasteTrackScore, TimeOfDayBucket,
 };
-use crate::settings::YouTubePlaybackBackend;
 use crate::spotify::{SpotifyClient, parse_spotify_collection_id};
 use crate::state::AppState;
 use crate::theme::{self, ThemeMode};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const UI_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
-const OUTPUT_REFRESH_WAIT_TIMEOUT: Duration = Duration::from_millis(3200);
-const OUTPUT_REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(75);
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONNECT_POLL_ATTEMPTS: usize = 50;
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
@@ -537,11 +534,8 @@ fn dispatch_method(
         "get_eq" => handle_get_eq(handle),
         "set_eq" => handle_set_eq(handle, params),
         "set_audio_quality" => handle_set_audio_quality(handle, params),
-        "set_youtube_backend" => handle_set_youtube_backend(handle, params),
         "list_outputs" => handle_list_outputs(handle, params),
-        "set_outputs" => handle_set_outputs(handle, params),
-        "set_output_volume" => handle_set_output_volume(handle, params),
-        "set_sync_offset" => handle_set_sync_offset(handle, params),
+        "set_outputs" | "set_output" => handle_set_outputs(handle, params),
         other => Err(format!("Unknown IPC method '{other}'.")),
     }
 }
@@ -576,13 +570,11 @@ fn status_json(s: &AppState) -> Value {
         "theme_name": theme::theme_name(&s.theme_id),
         "theme_mode": theme_mode_str(s.theme_mode),
         "audio_quality": s.audio_quality.id(),
-        "youtube_backend": s.youtube_backend.id(),
         "eq": {
             "enabled": s.eq.enabled,
             "preset": s.eq.preset.id(),
         },
         "active_outputs": active_outputs,
-        "sync_offset_ms": outputs_snap.sync_offset_ms,
     })
 }
 
@@ -2792,154 +2784,68 @@ fn handle_set_audio_quality(handle: &AppHandle<AppState>, params: &Value) -> Res
     })
 }
 
-fn parse_set_youtube_backend_params(params: &Value) -> Result<YouTubePlaybackBackend, String> {
-    let raw = required_str(params, "backend")?;
-    let backend = YouTubePlaybackBackend::parse(raw).ok_or_else(|| {
-        format!("Unknown YouTube backend '{raw}'. Expected one of: webkit, direct.")
-    })?;
-    #[cfg(not(target_os = "macos"))]
-    if backend == YouTubePlaybackBackend::WebKit {
-        return Err("WebKit playback backend is only supported on macOS.".to_string());
-    }
-    Ok(backend)
-}
-
-fn apply_set_youtube_backend(
-    s: &mut AppState,
-    backend: YouTubePlaybackBackend,
-    tx: &mut Tx,
-) -> Value {
-    s.set_youtube_backend(backend, tx);
-    json!({
-        "youtube_backend": s.youtube_backend.id(),
-        "label": s.youtube_backend.label(),
-        "detail": s.youtube_backend.detail_label(),
-    })
-}
-
-fn handle_set_youtube_backend(
-    handle: &AppHandle<AppState>,
-    params: &Value,
-) -> Result<Value, String> {
-    let backend = parse_set_youtube_backend_params(params)?;
-    with_state(handle, true, move |s, tx| {
-        apply_set_youtube_backend(s, backend, tx)
-    })
-}
-
 fn audio_output_device_json(dev: &AudioOutputDevice) -> Value {
     json!({
         "id": dev.id,
         "name": dev.name,
         "kind": dev.kind.id(),
         "is_active": dev.is_active,
-        "volume": dev.volume,
         "is_default": dev.is_default,
-        "is_stereo_pair": dev.is_stereo_pair,
-        "requires_home_access": dev.requires_home_access,
-        "model": dev.model,
-        "host": dev.host,
-        "port": dev.port,
-        "status_error": dev.status_error,
+        // AirPlay speakers are only listed while macOS plays to them and are
+        // chosen in Control Center, not here.
+        "selectable": dev.kind.is_local(),
     })
 }
 
 fn outputs_snapshot_json(snap: &AudioOutputsSnapshot) -> Value {
     let outputs: Vec<Value> = snap.devices.iter().map(audio_output_device_json).collect();
-    let active_count = snap.devices.iter().filter(|d| d.is_active).count();
+    let active = snap.devices.iter().find(|d| d.is_active).map(|d| d.name.as_str());
     json!({
         "outputs": outputs,
-        "active_count": active_count,
-        "sync_offset_ms": snap.sync_offset_ms,
-        "is_discovering": snap.is_discovering,
+        "active_output": active,
         "last_error": snap.last_error,
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SetOutputsRequest {
-    Toggle(String),
-    Select {
-        outputs: Vec<String>,
-        all_home: Option<bool>,
-    },
-}
+const ONE_OUTPUT_ONLY: &str =
+    "Muzak plays to one output at a time. Use the Control Center sound menu for AirPlay or multi-room.";
 
-fn parse_set_outputs_params(params: &Value) -> Result<SetOutputsRequest, String> {
+/// `set_outputs` / `set_output` take one output (`output`, or a one-element
+/// `outputs` array for older callers). Muzak plays to a single local device;
+/// AirPlay and multi-room are chosen in macOS Control Center.
+fn parse_set_outputs_params(params: &Value) -> Result<String, String> {
     if !params.is_object() {
         return Err("Parameter payload for 'set_outputs' must be a JSON object.".to_string());
     }
-
-    let outputs = match params.get("outputs") {
+    if params.get("all_home").is_some_and(|v| !v.is_null())
+        || params.get("toggle").is_some_and(|v| !v.is_null())
+    {
+        return Err(ONE_OUTPUT_ONLY.to_string());
+    }
+    let single = optional_str(params, "output")?;
+    let list = match params.get("outputs") {
         None | Some(Value::Null) => None,
         Some(_) => Some(optional_string_array(params, "outputs")?),
     };
-    let all_home = optional_bool_opt(params, "all_home")?;
-    let toggle = match params.get("toggle") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err("Parameter 'toggle' must not be empty.".to_string());
-            }
-            Some(trimmed.to_string())
+    let selector = match (single, list) {
+        (Some(one), None) => one.to_string(),
+        (None, Some(list)) => match list.as_slice() {
+            [one] => one.clone(),
+            [] => return Err("Parameter 'outputs' must name one output.".to_string()),
+            _ => return Err(ONE_OUTPUT_ONLY.to_string()),
+        },
+        (Some(_), Some(_)) => {
+            return Err("Pass either 'output' or 'outputs', not both.".to_string());
         }
-        Some(_) => return Err("Parameter 'toggle' must be a string.".to_string()),
-    };
-
-    if outputs.is_none() && all_home.is_none() && toggle.is_none() {
-        return Err("Provide at least one of 'outputs', 'all_home', or 'toggle'.".to_string());
-    }
-
-    if let Some(target) = toggle {
-        if outputs.is_some() || all_home.is_some() {
-            return Err(
-                "Parameter 'toggle' cannot be combined with 'outputs' or 'all_home'.".to_string(),
-            );
+        (None, None) => {
+            return Err("Provide 'output' (an id or name from list_outputs).".to_string());
         }
-        return Ok(SetOutputsRequest::Toggle(target));
-    }
-
-    Ok(SetOutputsRequest::Select {
-        outputs: outputs.unwrap_or_default(),
-        all_home,
-    })
-}
-
-fn parse_set_output_volume_params(params: &Value) -> Result<(String, f32), String> {
-    if !params.is_object() {
-        return Err("Parameter payload for 'set_output_volume' must be a JSON object.".to_string());
-    }
-    let output = required_str(params, "output")?.to_string();
-    let volume = required_f64(params, "volume")?;
-    if !(0.0..=1.0).contains(&volume) {
-        return Err("Parameter 'volume' must be between 0.0 and 1.0.".to_string());
-    }
-    Ok((output, volume as f32))
-}
-
-fn parse_set_sync_offset_params(params: &Value) -> Result<i32, String> {
-    if !params.is_object() {
-        return Err("Parameter payload for 'set_sync_offset' must be a JSON object.".to_string());
-    }
-    let Some(value) = params.get("offset_ms") else {
-        return Err("Missing required integer parameter 'offset_ms'.".to_string());
     };
-    let raw = if let Some(n) = value.as_i64() {
-        n
-    } else if value.as_u64().is_some() {
-        return Err(format!(
-            "Parameter 'offset_ms' must be between {SYNC_OFFSET_MIN_MS} and {SYNC_OFFSET_MAX_MS} ms."
-        ));
-    } else {
-        return Err("Parameter 'offset_ms' must be an integer.".to_string());
-    };
-    if !(i64::from(SYNC_OFFSET_MIN_MS)..=i64::from(SYNC_OFFSET_MAX_MS)).contains(&raw) {
-        return Err(format!(
-            "Parameter 'offset_ms' ({raw}) must be between {SYNC_OFFSET_MIN_MS} and {SYNC_OFFSET_MAX_MS} ms."
-        ));
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err("Parameter 'output' must not be empty.".to_string());
     }
-    Ok(raw as i32)
+    Ok(trimmed.to_string())
 }
 
 fn handle_list_outputs(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
@@ -2947,92 +2853,25 @@ fn handle_list_outputs(handle: &AppHandle<AppState>, params: &Value) -> Result<V
         return Err("Parameter payload for 'list_outputs' must be a JSON object.".to_string());
     }
     let refresh = optional_bool(params, "refresh", false)?;
-
-    let (is_demo, mut snap, should_wait, start_gen, needs_sync) =
-        with_state(handle, false, move |s, _| {
-            if s.is_demo_scene {
-                return (true, s.outputs.clone(), false, 0u64, false);
-            }
-            let mut start_gen = s.audio.output_scan_generation();
-            let has_completed_initial = s.audio.has_completed_initial_output_scan();
-            let initial_snap = s.audio.outputs_snapshot();
-            let needs_refresh = refresh || !has_completed_initial;
-            if needs_refresh && !initial_snap.is_discovering {
-                start_gen = s.audio.output_scan_generation();
+    let snap = with_state(handle, true, move |s, _| {
+        if !s.is_demo_scene {
+            if refresh {
                 s.audio.refresh_outputs();
             }
-            let current_gen = s.audio.output_scan_generation();
-            let updated = if needs_refresh || current_gen > start_gen {
-                s.audio.outputs_snapshot()
-            } else {
-                initial_snap
-            };
-            let wait = (needs_refresh || updated.is_discovering) && current_gen <= start_gen;
-            let sync = s.outputs != updated;
-            (false, updated, wait, start_gen, sync)
-        })?;
-
-    if !is_demo && should_wait {
-        let started = Instant::now();
-        while started.elapsed() < OUTPUT_REFRESH_WAIT_TIMEOUT {
-            thread::sleep(OUTPUT_REFRESH_POLL_INTERVAL);
-            let (next_snap, current_gen) = with_state(handle, false, |s, _| {
-                (s.audio.outputs_snapshot(), s.audio.output_scan_generation())
-            })?;
-            snap = next_snap;
-            if current_gen > start_gen {
-                break;
-            }
+            s.outputs = s.audio.outputs_snapshot();
         }
-    }
-
-    if !is_demo && (should_wait || needs_sync) {
-        let snap_for_ui = snap.clone();
-        with_state(handle, true, move |s, _| {
-            s.outputs = snap_for_ui;
-        })?;
-    }
-
+        s.outputs.clone()
+    })?;
     Ok(outputs_snapshot_json(&snap))
 }
 
 fn handle_set_outputs(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
-    let request = parse_set_outputs_params(params)?;
+    let selector = parse_set_outputs_params(params)?;
     with_state(handle, true, move |s, tx| {
         tx.instant();
-        let snap = match request {
-            SetOutputsRequest::Toggle(selector) => s.audio.toggle_output(&selector)?,
-            SetOutputsRequest::Select { outputs, all_home } => {
-                s.audio.set_outputs(&outputs, all_home)?
-            }
-        };
-        s.outputs = snap.clone();
-        Ok(outputs_snapshot_json(&snap))
+        s.try_select_output(&selector)?;
+        Ok(outputs_snapshot_json(&s.outputs))
     })?
-}
-
-fn handle_set_output_volume(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
-    let (selector, volume) = parse_set_output_volume_params(params)?;
-    with_state(handle, true, move |s, tx| {
-        tx.instant();
-        let snap = s.audio.set_output_volume(&selector, volume)?;
-        s.outputs = snap.clone();
-        let mut payload = outputs_snapshot_json(&snap);
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("target".to_string(), json!(selector));
-            obj.insert("volume".to_string(), json!(volume));
-        }
-        Ok(payload)
-    })?
-}
-
-fn handle_set_sync_offset(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
-    let offset_ms = parse_set_sync_offset_params(params)?;
-    with_state(handle, true, move |s, tx| {
-        tx.instant();
-        s.set_sync_offset_ms(offset_ms, true);
-        outputs_snapshot_json(&s.outputs)
-    })
 }
 
 fn parse_provider(raw: &str) -> Result<MusicProvider, String> {
@@ -4767,7 +4606,7 @@ mod tests {
     }
 
     #[test]
-    fn outputs_snapshot_json_serializes_devices_and_counts() {
+    fn outputs_snapshot_json_reports_active_output_and_selectability() {
         let snap = AudioOutputsSnapshot {
             devices: vec![
                 AudioOutputDevice {
@@ -4775,184 +4614,57 @@ mod tests {
                     name: "MacBook Pro Speakers".to_string(),
                     kind: crate::models::AudioOutputKind::BuiltIn,
                     is_active: false,
-                    volume: 1.0,
-                    is_default: true,
-                    is_stereo_pair: false,
-                    requires_home_access: false,
-                    model: None,
-                    host: None,
-                    port: None,
+                    is_default: false,
                     device_uid: Some("BuiltInSpeakerDevice".to_string()),
-                    group_id: None,
-                    status_error: None,
                 },
                 AudioOutputDevice {
-                    id: "airplay:AA:BB:CC:DD:EE:FF".to_string(),
+                    id: "airplay:AirPlay".to_string(),
                     name: "Living Room".to_string(),
-                    kind: crate::models::AudioOutputKind::HomePod,
+                    kind: crate::models::AudioOutputKind::AirPlay,
                     is_active: true,
-                    volume: 0.85,
-                    is_default: false,
-                    is_stereo_pair: true,
-                    requires_home_access: true,
-                    model: Some("AudioAccessory5,1".to_string()),
-                    host: Some("192.0.2.10".to_string()),
-                    port: Some(7000),
-                    device_uid: None,
-                    group_id: Some("group-1".to_string()),
-                    status_error: None,
+                    is_default: true,
+                    device_uid: Some("AirPlay".to_string()),
                 },
             ],
-            sync_offset_ms: -40,
-            is_discovering: false,
             last_error: None,
         };
 
         let encoded = outputs_snapshot_json(&snap);
-        assert_eq!(encoded["active_count"], json!(1));
-        assert_eq!(encoded["sync_offset_ms"], json!(-40));
-        assert_eq!(encoded["is_discovering"], json!(false));
+        assert_eq!(encoded["active_output"], json!("Living Room"));
         assert_eq!(encoded["last_error"], Value::Null);
+        assert!(encoded.get("sync_offset_ms").is_none());
 
         let outputs = encoded["outputs"].as_array().expect("outputs array");
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0]["kind"], json!("built_in"));
-        assert_eq!(outputs[0]["is_default"], json!(true));
-        assert_eq!(outputs[0]["is_active"], json!(false));
-        assert_eq!(outputs[0]["host"], Value::Null);
-        assert_eq!(outputs[0]["port"], Value::Null);
-
-        assert_eq!(outputs[1]["id"], json!("airplay:AA:BB:CC:DD:EE:FF"));
-        assert_eq!(outputs[1]["name"], json!("Living Room"));
-        assert_eq!(outputs[1]["kind"], json!("home_pod"));
+        assert_eq!(outputs[0]["selectable"], json!(true));
+        assert_eq!(outputs[1]["kind"], json!("air_play"));
         assert_eq!(outputs[1]["is_active"], json!(true));
-        assert!((outputs[1]["volume"].as_f64().unwrap() - 0.85).abs() < 1e-5);
-        assert_eq!(outputs[1]["is_stereo_pair"], json!(true));
-        assert_eq!(outputs[1]["requires_home_access"], json!(true));
-        assert_eq!(outputs[1]["model"], json!("AudioAccessory5,1"));
-        assert_eq!(outputs[1]["host"], json!("192.0.2.10"));
-        assert_eq!(outputs[1]["port"], json!(7000));
-        assert_eq!(outputs[1]["status_error"], Value::Null);
+        assert_eq!(outputs[1]["selectable"], json!(false));
+        assert!(outputs[1].get("volume").is_none());
     }
 
     #[test]
-    fn parse_set_outputs_params_validates_inputs() {
+    fn parse_set_outputs_params_takes_exactly_one_output() {
         assert!(parse_set_outputs_params(&json!({})).is_err());
-        assert!(parse_set_outputs_params(&json!("Living Room")).is_err());
-        assert!(parse_set_outputs_params(&json!({ "outputs": "Living Room" })).is_err());
+        assert!(parse_set_outputs_params(&json!("Speakers")).is_err());
+        assert!(parse_set_outputs_params(&json!({ "output": "   " })).is_err());
+        assert!(parse_set_outputs_params(&json!({ "outputs": [] })).is_err());
         assert!(parse_set_outputs_params(&json!({ "outputs": [42] })).is_err());
-        assert!(parse_set_outputs_params(&json!({ "outputs": ["   "] })).is_err());
-        assert!(parse_set_outputs_params(&json!({ "all_home": "yes" })).is_err());
-        assert!(parse_set_outputs_params(&json!({ "toggle": 123 })).is_err());
-        assert!(parse_set_outputs_params(&json!({ "toggle": "   " })).is_err());
-        assert!(
-            parse_set_outputs_params(&json!({
-                "toggle": "Living Room",
-                "all_home": true
-            }))
-            .is_err()
-        );
-        assert!(
-            parse_set_outputs_params(&json!({
-                "toggle": "Living Room",
-                "outputs": ["Office"]
-            }))
-            .is_err()
-        );
+        assert!(parse_set_outputs_params(&json!({ "output": "a", "outputs": ["b"] })).is_err());
+        let multi = parse_set_outputs_params(&json!({ "outputs": ["Speakers", "Kitchen"] }))
+            .expect_err("multi-select must fail");
+        assert!(multi.contains("Control Center"));
+        assert!(parse_set_outputs_params(&json!({ "all_home": true })).is_err());
+        assert!(parse_set_outputs_params(&json!({ "toggle": "Kitchen" })).is_err());
 
         assert_eq!(
-            parse_set_outputs_params(&json!({
-                "outputs": [" Living Room ", "Office", "Kitchen"]
-            })),
-            Ok(SetOutputsRequest::Select {
-                outputs: vec![
-                    "Living Room".to_string(),
-                    "Office".to_string(),
-                    "Kitchen".to_string(),
-                ],
-                all_home: None,
-            })
+            parse_set_outputs_params(&json!({ "output": "  AirPods  " })),
+            Ok("AirPods".to_string())
         );
         assert_eq!(
-            parse_set_outputs_params(&json!({ "all_home": true })),
-            Ok(SetOutputsRequest::Select {
-                outputs: Vec::new(),
-                all_home: Some(true),
-            })
-        );
-        assert_eq!(
-            parse_set_outputs_params(&json!({
-                "outputs": ["MacBook Pro Speakers"],
-                "all_home": false
-            })),
-            Ok(SetOutputsRequest::Select {
-                outputs: vec!["MacBook Pro Speakers".to_string()],
-                all_home: Some(false),
-            })
-        );
-        assert_eq!(
-            parse_set_outputs_params(&json!({ "toggle": "  Living Room  " })),
-            Ok(SetOutputsRequest::Toggle("Living Room".to_string()))
-        );
-    }
-
-    #[test]
-    fn parse_set_output_volume_params_validates_target_and_range() {
-        assert!(parse_set_output_volume_params(&json!({})).is_err());
-        assert!(parse_set_output_volume_params(&json!({ "volume": 0.5 })).is_err());
-        assert!(
-            parse_set_output_volume_params(&json!({ "output": "   ", "volume": 0.5 })).is_err()
-        );
-        assert!(parse_set_output_volume_params(&json!({ "output": "Living Room" })).is_err());
-        assert!(
-            parse_set_output_volume_params(&json!({ "output": "Living Room", "volume": -0.01 }))
-                .is_err()
-        );
-        assert!(
-            parse_set_output_volume_params(&json!({ "output": "Living Room", "volume": 1.01 }))
-                .is_err()
-        );
-        assert!(
-            parse_set_output_volume_params(&json!({ "output": "Living Room", "volume": "loud" }))
-                .is_err()
-        );
-
-        let (target, vol) =
-            parse_set_output_volume_params(&json!({ "output": " Living Room ", "volume": 0.75 }))
-                .expect("valid volume");
-        assert_eq!(target, "Living Room");
-        assert!((vol - 0.75).abs() < 1e-6);
-
-        let (_, zero) =
-            parse_set_output_volume_params(&json!({ "output": "airplay:1", "volume": 0.0 }))
-                .expect("min volume");
-        assert_eq!(zero, 0.0);
-
-        let (_, full) =
-            parse_set_output_volume_params(&json!({ "output": "airplay:1", "volume": 1.0 }))
-                .expect("max volume");
-        assert_eq!(full, 1.0);
-    }
-
-    #[test]
-    fn parse_set_sync_offset_params_validates_bounds() {
-        assert!(parse_set_sync_offset_params(&json!({})).is_err());
-        assert!(parse_set_sync_offset_params(&json!({ "offset_ms": "100" })).is_err());
-        assert!(parse_set_sync_offset_params(&json!({ "offset_ms": 12.5 })).is_err());
-        assert!(parse_set_sync_offset_params(&json!({ "offset_ms": -501 })).is_err());
-        assert!(parse_set_sync_offset_params(&json!({ "offset_ms": 501 })).is_err());
-
-        assert_eq!(
-            parse_set_sync_offset_params(&json!({ "offset_ms": SYNC_OFFSET_MIN_MS })),
-            Ok(SYNC_OFFSET_MIN_MS)
-        );
-        assert_eq!(
-            parse_set_sync_offset_params(&json!({ "offset_ms": 0 })),
-            Ok(0)
-        );
-        assert_eq!(
-            parse_set_sync_offset_params(&json!({ "offset_ms": SYNC_OFFSET_MAX_MS })),
-            Ok(SYNC_OFFSET_MAX_MS)
+            parse_set_outputs_params(&json!({ "outputs": ["local:BuiltInSpeakerDevice"] })),
+            Ok("local:BuiltInSpeakerDevice".to_string())
         );
     }
 
@@ -5766,54 +5478,12 @@ mod tests {
     }
 
     #[test]
-    fn get_status_includes_youtube_backend_and_set_youtube_backend_switches() {
+    fn get_status_has_no_removed_settings() {
         let mut state = AppState::new_with_theme_overrides(None, None);
         state.is_demo_scene = true;
-        state.youtube_backend = YouTubePlaybackBackend::WebKit;
-
-        let initial_status = status_json(&state);
-        assert_eq!(initial_status["youtube_backend"], json!("webkit"));
-
-        let mut tx = Tx::default();
-        let direct = parse_set_youtube_backend_params(&json!({ "backend": "direct" }))
-            .expect("direct backend should parse");
-        let direct_resp = apply_set_youtube_backend(&mut state, direct, &mut tx);
-        assert_eq!(direct_resp["youtube_backend"], json!("direct"));
-        assert_eq!(direct_resp["label"], json!(YouTubePlaybackBackend::Direct.label()));
-        assert_eq!(
-            direct_resp["detail"],
-            json!(YouTubePlaybackBackend::Direct.detail_label())
-        );
-        assert_eq!(status_json(&state)["youtube_backend"], json!("direct"));
-
-        #[cfg(target_os = "macos")]
-        {
-            let webkit = parse_set_youtube_backend_params(&json!({ "backend": "webkit" }))
-                .expect("webkit backend should parse");
-            let webkit_resp = apply_set_youtube_backend(&mut state, webkit, &mut tx);
-            assert_eq!(webkit_resp["youtube_backend"], json!("webkit"));
-            assert_eq!(webkit_resp["label"], json!(YouTubePlaybackBackend::WebKit.label()));
-            assert_eq!(
-                webkit_resp["detail"],
-                json!(YouTubePlaybackBackend::WebKit.detail_label())
-            );
-            assert_eq!(status_json(&state)["youtube_backend"], json!("webkit"));
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let webkit_err = parse_set_youtube_backend_params(&json!({ "backend": "webkit" }))
-                .expect_err("webkit backend should fail on non-macOS");
-            assert_eq!(
-                webkit_err,
-                "WebKit playback backend is only supported on macOS."
-            );
-        }
-
-        let err = parse_set_youtube_backend_params(&json!({ "backend": "invalid" }))
-            .expect_err("unknown backend should fail");
-        assert_eq!(
-            err,
-            "Unknown YouTube backend 'invalid'. Expected one of: webkit, direct."
-        );
+        let status = status_json(&state);
+        assert!(status.get("youtube_backend").is_none());
+        assert!(status.get("sync_offset_ms").is_none());
+        assert!(status["active_outputs"].is_array());
     }
 }

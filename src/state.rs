@@ -26,7 +26,7 @@ use crate::models::{
     BrowseKind, BrowseSummary, CollectionDetail, ContextMenuState, ContextMenuTarget,
     HistorySection, HomeShelf, LibraryData, MusicProvider, NavTab, PlaybackSnapshot,
     PlaybackStatus, PlaylistPrivacy, SearchFilter, SearchResults, ShareTarget, ShelfItem,
-    ShelfLayout, ToastMessage, ToastTone, Track, clamp_sync_offset_ms,
+    ShelfLayout, ToastMessage, ToastTone, Track,
 };
 use crate::now_playing::{
     NowPlayingController, NowPlayingMetadata, NowPlayingPlayback, NowPlayingSnapshot,
@@ -35,7 +35,7 @@ use crate::session_signals::{
     QueueSource, REPLAY_COOLDOWN, REPLAY_RESTART_THRESHOLD_SECS, REPLAY_SEEK_BACK_THRESHOLD_SECS,
     SessionSignalKind, SessionSignalsLog, classify_track_departure,
 };
-use crate::settings::{self, AppSettings, YouTubePlaybackBackend};
+use crate::settings::{self, AppSettings};
 use crate::spotify::{SpotifyAuthSummary, SpotifyClient};
 use crate::theme::{self, ThemeMode};
 use crate::ui;
@@ -49,7 +49,6 @@ const NAV_HISTORY_CAPACITY: usize = 32;
 pub const INLINE_NAV_HOVER_ARM_DELAY: Duration = Duration::from_millis(320);
 const INLINE_NAV_HOVER_WAKE_KEY: WakeKey = WakeKey::new(0x494E_4C49_4E45_4E41);
 pub const TRACK_HOVER_PREBUFFER_DELAY: Duration = Duration::from_millis(150);
-pub const TRACK_HOVER_DIRECT_PREWARM_DELAY: Duration = Duration::from_millis(50);
 pub const WEBKIT_PREBUFFER_COOLDOWN: Duration = Duration::from_millis(300);
 pub const WEBKIT_QUEUE_NEXT_DELAY: Duration = Duration::from_millis(1500);
 pub const WEBKIT_QUEUE_REARM_REMAINING_SECS: f64 = 15.0;
@@ -310,7 +309,6 @@ pub struct AppState {
     pub scrub_preview_secs: Option<f64>,
     pub audio: AudioEngine,
     pub audio_quality: AudioQuality,
-    pub youtube_backend: YouTubePlaybackBackend,
     pub eq: EqSettings,
     pub eq_panel_open: bool,
     pub outputs: AudioOutputsSnapshot,
@@ -429,22 +427,17 @@ impl AppState {
         let saved = settings::load_settings();
         let eq = saved.eq.normalized();
         let audio_quality = saved.audio_quality;
-        let youtube_backend = saved.youtube_backend;
-        let sync_offset_ms = clamp_sync_offset_ms(saved.sync_offset_ms);
         let allow_webkit = !cfg!(test) && CLI_ALLOW_WEBKIT.get().copied().unwrap_or(false);
         audio.set_allow_webkit(allow_webkit);
-        audio.set_youtube_backend(youtube_backend);
         audio.set_eq(eq.clone());
         audio.set_audio_quality(audio_quality);
-        let outputs = audio.set_sync_offset_ms(sync_offset_ms);
+        let outputs = AudioOutputsSnapshot::default();
         let saved_settings = AppSettings {
             theme_id: theme::normalize_theme_id(&saved.theme_id).to_string(),
             mode: saved.mode,
             eq: eq.clone(),
             active_provider: saved.active_provider,
             audio_quality,
-            sync_offset_ms,
-            youtube_backend,
         };
         let mut theme_id = saved_settings.theme_id.clone();
         let mut theme_mode = saved_settings.mode;
@@ -522,7 +515,6 @@ impl AppState {
             scrub_preview_secs: None,
             audio,
             audio_quality,
-            youtube_backend,
             eq,
             eq_panel_open: false,
             outputs,
@@ -936,17 +928,12 @@ impl AppState {
         let eq = self.eq.normalized();
         self.saved_settings.eq = eq.clone();
         self.saved_settings.audio_quality = self.audio_quality;
-        self.saved_settings.youtube_backend = self.youtube_backend;
-        let sync_offset_ms = clamp_sync_offset_ms(self.outputs.sync_offset_ms);
-        self.saved_settings.sync_offset_ms = sync_offset_ms;
         let settings = AppSettings {
             theme_id: self.saved_settings.theme_id.clone(),
             mode: self.saved_settings.mode,
             eq,
             active_provider: self.saved_settings.active_provider,
             audio_quality: self.saved_settings.audio_quality,
-            sync_offset_ms,
-            youtube_backend: self.saved_settings.youtube_backend,
         };
         let _ = settings::save_settings(&settings);
     }
@@ -994,41 +981,6 @@ impl AppState {
         if !self.is_demo_scene {
             self.saved_settings.audio_quality = quality;
             self.persist_settings();
-        }
-    }
-
-    pub fn set_youtube_backend(&mut self, backend: YouTubePlaybackBackend, tx: &mut Tx) {
-        tx.instant();
-        if self.youtube_backend == backend {
-            return;
-        }
-        self.youtube_backend = backend;
-        self.audio.set_youtube_backend(backend);
-        self.pending_hover_prebuffer = None;
-        self.pending_queue_prebuffer = None;
-        self.last_webkit_prebuffer_at = None;
-        self.last_webkit_prebuffer_video_id = None;
-        self.queue_end_rearm_done_for_track = None;
-        tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
-        tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
-        if !self.is_demo_scene {
-            self.saved_settings.youtube_backend = backend;
-            self.persist_settings();
-            let live = self.audio.snapshot();
-            if live.provider == MusicProvider::YouTubeMusic
-                && matches!(
-                    live.status,
-                    PlaybackStatus::Playing
-                        | PlaybackStatus::Buffering
-                        | PlaybackStatus::Paused
-                        | PlaybackStatus::Ended
-                )
-            {
-                self.audio.stop();
-                self.playback = self.audio.snapshot();
-                self.sync_now_playing();
-            }
-            self.audio.prewarm();
         }
     }
 
@@ -1090,9 +1042,6 @@ impl AppState {
             if !self.is_demo_scene {
                 self.audio.refresh_outputs();
                 self.outputs = self.audio.outputs_snapshot();
-                if self.outputs.is_discovering {
-                    tx.wake_after(Duration::from_millis(120));
-                }
             }
         } else {
             tx.blur();
@@ -1111,181 +1060,56 @@ impl AppState {
         self.outputs = self.audio.outputs_snapshot();
     }
 
-    pub fn toggle_output(&mut self, id: &str) {
-        if self.is_demo_scene {
-            if let Some(dev) = self.outputs.devices.iter_mut().find(|d| d.id == id) {
-                dev.is_active = !dev.is_active;
+    /// Plays through output `id` by making it the macOS default output.
+    pub fn select_output(&mut self, id: &str) {
+        if let Err(err) = self.try_select_output(id) {
+            if !self.is_demo_scene {
+                self.outputs = self.audio.outputs_snapshot();
             }
-            return;
-        }
-        if let Ok(snap) = self.audio.toggle_output(id) {
-            self.outputs = snap;
+            self.outputs.last_error = Some(err);
         }
     }
 
-    pub fn set_all_home_outputs(&mut self, enabled: bool) {
+    /// Like [`select_output`](Self::select_output) but reports failures.
+    /// `selector` is an id, CoreAudio UID or device name.
+    pub fn try_select_output(&mut self, selector: &str) -> Result<(), String> {
         if self.is_demo_scene {
+            let id = crate::audio::outputs::find_output(&self.outputs.devices, selector)?
+                .id
+                .clone();
             for dev in &mut self.outputs.devices {
-                if dev.kind.is_airplay() {
-                    dev.is_active = enabled;
-                }
+                dev.is_active = dev.id == id;
+                dev.is_default = dev.is_active;
             }
-            return;
+            self.outputs.last_error = None;
+            return Ok(());
         }
-        self.outputs = self.audio.set_all_home_outputs(enabled);
+        self.outputs = self.audio.select_output(selector)?;
+        Ok(())
     }
 
-    pub fn set_output_volume(&mut self, id: &str, volume: f32) {
-        let clamped = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            return;
-        };
-        if self.is_demo_scene {
-            if let Some(dev) = self.outputs.devices.iter_mut().find(|d| d.id == id) {
-                dev.volume = clamped;
-            }
-            return;
-        }
-        if let Ok(snap) = self.audio.set_output_volume(id, clamped) {
-            self.outputs = snap;
-        }
+    /// The output macOS is currently playing to.
+    pub fn active_output(&self) -> Option<&AudioOutputDevice> {
+        self.outputs.devices.iter().find(|d| d.is_active)
     }
 
-    pub fn set_sync_offset_ms(&mut self, offset_ms: i32, persist: bool) {
-        let clamped = clamp_sync_offset_ms(offset_ms);
-        if self.is_demo_scene {
-            self.outputs.sync_offset_ms = clamped;
-            return;
-        }
-        self.outputs = self.audio.set_sync_offset_ms(clamped);
-        if persist {
-            self.persist_settings();
-        }
-    }
-
-    pub fn active_output_count(&self) -> usize {
-        self.outputs.devices.iter().filter(|d| d.is_active).count()
-    }
-
-    pub fn has_active_airplay_output(&self) -> bool {
-        self.outputs
-            .devices
-            .iter()
-            .any(|d| d.is_active && d.kind.is_airplay())
-    }
-
-    pub fn has_mixed_local_and_airplay(&self) -> bool {
-        let has_local = self
-            .outputs
-            .devices
-            .iter()
-            .any(|d| d.is_active && d.kind.is_local());
-        has_local && self.has_active_airplay_output()
-    }
-
-    pub fn all_home_outputs_active(&self) -> bool {
-        let mut any_home = false;
-        for dev in &self.outputs.devices {
-            if dev.kind.is_airplay() {
-                any_home = true;
-                if !dev.is_active {
-                    return false;
-                }
-            }
-        }
-        any_home
-    }
-
-    #[allow(dead_code)]
     pub fn open_speaker_picker_demo(&mut self) {
-        self.load_demo_home();
-        self.clear_inline_nav_hover();
+        let local = |id: &str, name: &str, kind: AudioOutputKind, is_active: bool| {
+            AudioOutputDevice {
+                id: format!("local:{id}"),
+                name: name.to_string(),
+                kind,
+                is_active,
+                is_default: is_active,
+                device_uid: Some(id.to_string()),
+            }
+        };
         self.outputs = AudioOutputsSnapshot {
             devices: vec![
-                AudioOutputDevice {
-                    id: "local:BuiltInSpeakerDevice".to_string(),
-                    name: "MacBook Pro Speakers".to_string(),
-                    kind: AudioOutputKind::BuiltIn,
-                    is_active: true,
-                    volume: 0.85,
-                    is_default: true,
-                    is_stereo_pair: false,
-                    requires_home_access: false,
-                    model: None,
-                    host: None,
-                    port: None,
-                    device_uid: Some("BuiltInSpeakerDevice".to_string()),
-                    group_id: None,
-                    status_error: None,
-                },
-                AudioOutputDevice {
-                    id: "local:AirPodsPro".to_string(),
-                    name: "AirPods Pro".to_string(),
-                    kind: AudioOutputKind::AirPods,
-                    is_active: false,
-                    volume: 1.0,
-                    is_default: false,
-                    is_stereo_pair: false,
-                    requires_home_access: false,
-                    model: None,
-                    host: None,
-                    port: None,
-                    device_uid: Some("AirPodsPro".to_string()),
-                    group_id: None,
-                    status_error: None,
-                },
-                AudioOutputDevice {
-                    id: "airplay:living-room".to_string(),
-                    name: "Living Room".to_string(),
-                    kind: AudioOutputKind::HomePod,
-                    is_active: true,
-                    volume: 0.72,
-                    is_default: false,
-                    is_stereo_pair: false,
-                    requires_home_access: false,
-                    model: Some("AudioAccessory5,1".to_string()),
-                    host: Some("192.0.2.10".to_string()),
-                    port: Some(7000),
-                    device_uid: Some("AA:BB:CC:DD:EE:01".to_string()),
-                    group_id: None,
-                    status_error: None,
-                },
-                AudioOutputDevice {
-                    id: "airplay:kitchen".to_string(),
-                    name: "Kitchen".to_string(),
-                    kind: AudioOutputKind::HomePod,
-                    is_active: true,
-                    volume: 0.68,
-                    is_default: false,
-                    is_stereo_pair: true,
-                    requires_home_access: false,
-                    model: Some("AudioAccessory5,1".to_string()),
-                    host: Some("192.0.2.12".to_string()),
-                    port: Some(7000),
-                    device_uid: Some("AA:BB:CC:DD:EE:03".to_string()),
-                    group_id: None,
-                    status_error: None,
-                },
-                AudioOutputDevice {
-                    id: "airplay:office".to_string(),
-                    name: "Office".to_string(),
-                    kind: AudioOutputKind::HomePod,
-                    is_active: false,
-                    volume: 0.80,
-                    is_default: false,
-                    is_stereo_pair: false,
-                    requires_home_access: false,
-                    model: Some("AudioAccessory5,1".to_string()),
-                    host: Some("192.0.2.11".to_string()),
-                    port: Some(7000),
-                    device_uid: Some("AA:BB:CC:DD:EE:02".to_string()),
-                    group_id: None,
-                    status_error: None,
-                },
+                local("demo-airpods", "AirPods Pro", AudioOutputKind::AirPods, false),
+                local("BuiltInSpeakerDevice", "MacBook Pro Speakers", AudioOutputKind::BuiltIn, true),
+                local("demo-headphones", "External Headphones", AudioOutputKind::External, false),
             ],
-            sync_offset_ms: 0,
-            is_discovering: false,
             last_error: None,
         };
         self.speaker_picker_open = true;
@@ -1418,7 +1242,7 @@ impl AppState {
     pub fn enable_audio_route_monitor(&mut self) {
         if !self.is_demo_scene {
             self.audio.enable_route_monitor();
-            self.audio.enable_output_discovery();
+            self.audio.enable_output_watch();
             self.outputs = self.audio.outputs_snapshot();
         }
     }
@@ -2341,8 +2165,6 @@ impl AppState {
                 PlaybackStatus::Playing | PlaybackStatus::Buffering
             ) {
                 tx.wake_after(Duration::from_millis(100));
-            } else if self.outputs.is_discovering {
-                tx.wake_after(Duration::from_millis(120));
             }
         }
 
@@ -7488,7 +7310,6 @@ impl AppState {
         self.accounts_modal_open = true;
         self.ytm_cookie_editor_open = false;
         self.audio_quality = AudioQuality::Best;
-        self.youtube_backend = YouTubePlaybackBackend::default();
         self.auth = Some(AuthCredentials {
             cookie: "demo".to_string(),
             account_label: Some("YouTube Music".to_string()),
@@ -8521,20 +8342,10 @@ impl AppState {
         self.audio
             .play_track_for_provider(track.video_id, track.provider, track.duration_secs);
         self.sync_now_playing();
-        if self.audio.is_webkit_preferred() {
-            if self.has_next_track() {
-                self.prefetch_next_track();
-            } else {
-                self.pending_queue_prebuffer = None;
-            }
-        }
-    }
-
-    fn track_hover_prebuffer_delay(&self) -> Duration {
-        if self.audio.is_webkit_preferred() {
-            TRACK_HOVER_PREBUFFER_DELAY
+        if self.has_next_track() {
+            self.prefetch_next_track();
         } else {
-            TRACK_HOVER_DIRECT_PREWARM_DELAY
+            self.pending_queue_prebuffer = None;
         }
     }
 
@@ -8563,7 +8374,7 @@ impl AppState {
         now: Instant,
         tx: Option<&mut Tx>,
     ) {
-        let delay = self.track_hover_prebuffer_delay();
+        let delay = TRACK_HOVER_PREBUFFER_DELAY;
         if inside {
             if self.is_track_current_for(provider, video_id) {
                 self.pending_hover_prebuffer = None;
@@ -8627,18 +8438,14 @@ impl AppState {
         {
             return;
         }
-        if self.audio.is_webkit_preferred() {
-            if self.last_webkit_prebuffer_video_id.as_deref() != Some(trimmed) {
-                self.audio.prewarm_head(trimmed.to_string(), true);
-                self.last_webkit_prebuffer_at = Some(now);
-                self.last_webkit_prebuffer_video_id = Some(trimmed.to_string());
-            }
-            self.pending_queue_prebuffer = None;
-            if let Some(tx) = tx {
-                tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
-            }
-        } else {
+        if self.last_webkit_prebuffer_video_id.as_deref() != Some(trimmed) {
             self.audio.prewarm_head(trimmed.to_string(), true);
+            self.last_webkit_prebuffer_at = Some(now);
+            self.last_webkit_prebuffer_video_id = Some(trimmed.to_string());
+        }
+        self.pending_queue_prebuffer = None;
+        if let Some(tx) = tx {
+            tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
         }
     }
 
@@ -8660,8 +8467,6 @@ impl AppState {
             return;
         }
 
-        let is_webkit = self.audio.is_webkit_preferred();
-
         if let Some(pending) = self.pending_hover_prebuffer.as_ref()
             && !pending.triggered
         {
@@ -8671,25 +8476,12 @@ impl AppState {
                     tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
                 }
             } else {
-                let delay = if is_webkit {
-                    TRACK_HOVER_PREBUFFER_DELAY
-                } else {
-                    TRACK_HOVER_DIRECT_PREWARM_DELAY
-                };
+                let delay = TRACK_HOVER_PREBUFFER_DELAY;
                 let elapsed = now.saturating_duration_since(pending.started_at);
                 if elapsed < delay {
                     let remaining = (delay - elapsed).max(Duration::from_millis(1));
                     if let Some(tx) = tx.as_deref_mut() {
                         tx.wake_after_key(TRACK_HOVER_PREBUFFER_WAKE_KEY, remaining);
-                    }
-                } else if !is_webkit {
-                    let vid = pending.video_id.clone();
-                    if let Some(p) = self.pending_hover_prebuffer.as_mut() {
-                        p.triggered = true;
-                    }
-                    self.audio.prewarm_head(vid, true);
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.cancel_wake(TRACK_HOVER_PREBUFFER_WAKE_KEY);
                     }
                 } else if self.last_webkit_prebuffer_video_id.as_deref()
                     == Some(pending.video_id.as_str())
@@ -8727,12 +8519,7 @@ impl AppState {
         }
 
         if let Some(pending) = self.pending_queue_prebuffer.as_ref() {
-            if !is_webkit {
-                self.pending_queue_prebuffer = None;
-                if let Some(tx) = tx.as_deref_mut() {
-                    tx.cancel_wake(WEBKIT_QUEUE_NEXT_WAKE_KEY);
-                }
-            } else if now < pending.ready_at {
+            if now < pending.ready_at {
                 let remaining = pending
                     .ready_at
                     .saturating_duration_since(now)
@@ -8770,8 +8557,7 @@ impl AppState {
             }
         }
 
-        if is_webkit
-            && self.playback.status == PlaybackStatus::Playing
+        if self.playback.status == PlaybackStatus::Playing
             && self.playback.duration_secs > 0.0
         {
             let remaining = self.playback.duration_secs - self.playback.position_secs;
@@ -8844,16 +8630,6 @@ impl AppState {
 
     fn prefetch_next_track_at(&mut self, now: Instant) {
         if self.is_demo_scene {
-            return;
-        }
-        if !self.audio.is_webkit_preferred() {
-            self.pending_queue_prebuffer = None;
-            if let Some(cur) = self.queue_index
-                && let Some(next) = self.queue.get(cur + 1)
-            {
-                self.audio
-                    .prefetch_for_provider(next.video_id.clone(), next.provider);
-            }
             return;
         }
         if let Some(next_id) = self.next_queue_youtube_video_id()
@@ -10900,13 +10676,29 @@ fn demo_collection(
 mod tests {
     use super::*;
 
+    #[test]
+    fn demo_output_selection_matches_names_like_the_live_engine() {
+        let mut state = test_state();
+        state.open_speaker_picker_demo();
+        assert_eq!(state.active_output().map(|d| d.name.as_str()), Some("MacBook Pro Speakers"));
+
+        state.try_select_output("airpods").expect("name match");
+        assert_eq!(state.active_output().map(|d| d.name.as_str()), Some("AirPods Pro"));
+        state.try_select_output("local:demo-headphones").expect("id match");
+        assert_eq!(state.active_output().map(|d| d.name.as_str()), Some("External Headphones"));
+        assert_eq!(state.outputs.devices.iter().filter(|d| d.is_active).count(), 1);
+
+        assert!(state.try_select_output("Kitchen HomePod").is_err());
+        state.select_output("Kitchen HomePod");
+        assert!(state.outputs.last_error.is_some());
+        assert_eq!(state.active_output().map(|d| d.name.as_str()), Some("External Headphones"));
+    }
+
     fn test_state() -> AppState {
         let mut state = AppState::new_with_theme_overrides(None, None);
-        state.artwork.settle_brand_icon_for_test();
         state.is_demo_scene = true;
         state.active_provider = MusicProvider::YouTubeMusic;
         state.audio_quality = AudioQuality::Best;
-        state.youtube_backend = YouTubePlaybackBackend::default();
         state.auth = None;
         state.spotify_authenticated = false;
         state.spotify_account_label = None;
@@ -15430,9 +15222,6 @@ mod tests {
     fn webkit_prebuffer_test_state() -> AppState {
         let mut state = test_state();
         state.is_demo_scene = false;
-        state.youtube_backend = YouTubePlaybackBackend::WebKit;
-        state.audio.set_youtube_backend(YouTubePlaybackBackend::WebKit);
-        assert!(state.audio.is_webkit_preferred());
         state
     }
 
@@ -15464,7 +15253,6 @@ mod tests {
 
         state.poll_webkit_prebuffers(t0 + Duration::from_millis(500), Some(&mut tx));
         assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
     }
 
     #[cfg(target_os = "macos")]
@@ -15492,7 +15280,6 @@ mod tests {
             state.audio.take_webkit_prebuffer_requests(),
             vec!["hoverLong01".to_string()]
         );
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
 
         // Subsequent polls while still hovered must not re-trigger.
         state.poll_webkit_prebuffers(t0 + Duration::from_millis(600), Some(&mut tx));
@@ -15515,7 +15302,6 @@ mod tests {
         );
         state.poll_webkit_prebuffers(t0 + Duration::from_millis(1200), Some(&mut tx));
         assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
     }
 
     #[cfg(target_os = "macos")]
@@ -15540,7 +15326,6 @@ mod tests {
 
         state.poll_webkit_prebuffers(t0 + Duration::from_millis(500), Some(&mut tx));
         assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
     }
 
     #[cfg(target_os = "macos")]
@@ -15591,7 +15376,6 @@ mod tests {
             state.audio.take_webkit_prebuffer_requests(),
             vec!["hoverTrackB".to_string()]
         );
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
     }
 
     #[cfg(target_os = "macos")]
@@ -15676,87 +15460,6 @@ mod tests {
         state.last_webkit_prebuffer_video_id = Some("hovered0004".to_string());
         state.poll_webkit_prebuffers(t_rearm + Duration::from_millis(500), Some(&mut tx));
         assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
-    }
-
-    #[test]
-    fn webkit_direct_mode_hover_debounces_at_50ms_without_webkit_prebuffer() {
-        let mut state = test_state();
-        state.is_demo_scene = false;
-        state.youtube_backend = YouTubePlaybackBackend::Direct;
-        state.audio.set_youtube_backend(YouTubePlaybackBackend::Direct);
-        assert!(!state.audio.is_webkit_preferred());
-
-        let mut tx = Tx::default();
-        let t0 = Instant::now();
-
-        // Short <50ms hover cancelled on pointer exit must not enqueue Direct prewarm.
-        state.set_hover_prebuffer_state(
-            MusicProvider::YouTubeMusic,
-            "directShort",
-            true,
-            t0,
-            Some(&mut tx),
-        );
-        state.poll_webkit_prebuffers(
-            t0 + TRACK_HOVER_DIRECT_PREWARM_DELAY - Duration::from_millis(1),
-            Some(&mut tx),
-        );
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
-        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-
-        state.set_hover_prebuffer_state(
-            MusicProvider::YouTubeMusic,
-            "directShort",
-            false,
-            t0 + TRACK_HOVER_DIRECT_PREWARM_DELAY - Duration::from_millis(1),
-            Some(&mut tx),
-        );
-        assert!(state.pending_hover_prebuffer.is_none());
-
-        state.poll_webkit_prebuffers(t0 + Duration::from_millis(200), Some(&mut tx));
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
-        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-
-        // Sustained >=50ms hover triggers Direct prewarm once without WebKit tracking/cooldown.
-        let t1 = t0 + Duration::from_millis(250);
-        state.set_hover_prebuffer_state(
-            MusicProvider::YouTubeMusic,
-            "directLong1",
-            true,
-            t1,
-            Some(&mut tx),
-        );
-        state.poll_webkit_prebuffers(
-            t1 + TRACK_HOVER_DIRECT_PREWARM_DELAY - Duration::from_millis(1),
-            Some(&mut tx),
-        );
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
-
-        state.poll_webkit_prebuffers(t1 + TRACK_HOVER_DIRECT_PREWARM_DELAY, Some(&mut tx));
-        assert_eq!(state.audio.direct_head_prewarm_count(), 1);
-        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-        assert!(state.last_webkit_prebuffer_at.is_none());
-        assert!(state.last_webkit_prebuffer_video_id.is_none());
-
-        // Staying hovered must not re-trigger.
-        state.poll_webkit_prebuffers(t1 + Duration::from_millis(200), Some(&mut tx));
-        assert_eq!(state.audio.direct_head_prewarm_count(), 1);
-
-        // Moving to a second track within WebKit's 300ms cooldown still fires after 50ms.
-        let t2 = t1 + TRACK_HOVER_DIRECT_PREWARM_DELAY + Duration::from_millis(10);
-        state.set_hover_prebuffer_state(
-            MusicProvider::YouTubeMusic,
-            "directLong2",
-            true,
-            t2,
-            Some(&mut tx),
-        );
-        state.poll_webkit_prebuffers(t2 + TRACK_HOVER_DIRECT_PREWARM_DELAY, Some(&mut tx));
-        assert_eq!(state.audio.direct_head_prewarm_count(), 2);
-        assert!(state.audio.take_webkit_prebuffer_requests().is_empty());
-        assert!(state.last_webkit_prebuffer_at.is_none());
-        assert!(state.last_webkit_prebuffer_video_id.is_none());
     }
 
     #[cfg(target_os = "macos")]
@@ -15844,7 +15547,6 @@ mod tests {
             state.queue_end_rearm_done_for_track,
             Some(("curTrack001".to_string(), "nextTrack02".to_string()))
         );
-        assert_eq!(state.audio.direct_head_prewarm_count(), 0);
     }
 
     #[cfg(target_os = "macos")]

@@ -945,12 +945,6 @@ pub mod icons {
         body: r#"<path d="M4.25 11.5V10A5.75 5.75 0 0 1 15.75 10V11.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/><rect x="3.25" y="11" width="2.75" height="5" rx="1.25" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="14" y="11" width="2.75" height="5" rx="1.25" fill="none" stroke="currentColor" stroke-width="1.5"/>"#,
     };
 
-    pub static HOMEPOD: Icon = Icon {
-        name: "homepod",
-        view: 20.0,
-        body: r#"<rect x="4.5" y="3.5" width="11" height="13" rx="4.25" fill="none" stroke="currentColor" stroke-width="1.55"/><ellipse cx="10" cy="6.25" rx="3.25" ry="1.15" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M6.5 13.75H13.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
-    };
-
     pub static SPEAKERS: Icon = Icon {
         name: "speakers",
         view: 20.0,

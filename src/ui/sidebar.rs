@@ -175,13 +175,7 @@ pub fn sidebar(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, in_drawer: bool) ->
             .w_full()
             .px(sp::SM)
             .center_y()
-            .justify_between()
-            .child(
-                text("Muzak")
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .single_line(),
-            )
+            .justify_end()
             .child(close_btn);
 
         nav_builder = nav_builder

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, multi-room AirPlay 2 / HomePod and multi-AirPods audio output routing via list_outputs/set_outputs/set_output_volume/set_sync_offset, 10-band equalizer, search, single and batch queue management via queue_modify set/add_many/play_next_many, library, creating and managing playlists, listening history, persistent listening signals (get_session_signals), pre-aggregated DJ taste profiles (get_taste_profile), collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
+const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, choosing the Mac's audio output (speakers, headphones, AirPods) via list_outputs/set_outputs, 10-band equalizer, search, single and batch queue management via queue_modify set/add_many/play_next_many, library, creating and managing playlists, listening history, persistent listening signals (get_session_signals), pre-aggregated DJ taste profiles (get_taste_profile), collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
 
 const KNOWN_TOOLS: &[&str] = &[
     "get_status",
@@ -34,8 +34,6 @@ const KNOWN_TOOLS: &[&str] = &[
     "set_audio_quality",
     "list_outputs",
     "set_outputs",
-    "set_output_volume",
-    "set_sync_offset",
 ];
 
 pub fn run_stdio_server() -> ExitCode {
@@ -289,7 +287,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "get_status",
-            "description": "Get live Muzak app status snapshot (is_authenticated, youtube_music_authenticated, active_provider, spotify_authenticated, connected_providers, now_playing including now_playing.provider, playback including playback.codec and playback.bitrate_kbps, queue_len, queue_index, active_tab, theme_id, theme_name, theme_mode, audio_quality, eq, active_outputs, sync_offset_ms).",
+            "description": "Get live Muzak app status snapshot (is_authenticated, youtube_music_authenticated, active_provider, spotify_authenticated, connected_providers, now_playing including now_playing.provider, playback including playback.codec and playback.bitrate_kbps, queue_len, queue_index, active_tab, theme_id, theme_name, theme_mode, audio_quality, eq, active_outputs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -939,76 +937,30 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_outputs",
-            "description": "List available audio outputs (local speakers, AirPods, Bluetooth, external devices, and AirPlay 2 / HomePod speakers) with active state, per-speaker volume, sync_offset_ms, and discovery status.",
+            "description": "List the Mac's audio outputs (built-in speakers, wired headphones, AirPods, Bluetooth and USB devices) and which one macOS is playing to. If macOS is playing to an AirPlay/HomePod speaker chosen in Control Center it is listed as active but not selectable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "refresh": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Force a fresh mDNS and CoreAudio output discovery scan before returning results."
+                        "description": "Re-read the device list from CoreAudio before returning results."
                     }
                 }
             }
         }),
         json!({
             "name": "set_outputs",
-            "description": "Route audio playback to one or more outputs simultaneously (including multi-room AirPlay 2 / HomePod speakers and multiple AirPods or local outputs). Provide at least one of outputs, all_home, or toggle.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "outputs": {
-                        "type": "array",
-                        "items": {
-                            "type": "string"
-                        },
-                        "description": "Output IDs or case-insensitive speaker names to activate (for example [\"Living Room\", \"Office\", \"Kitchen\"]). Pass an empty array to reset to the system default output."
-                    },
-                    "all_home": {
-                        "type": "boolean",
-                        "description": "True to activate all discovered HomePod/AirPlay speakers, or false to deactivate all HomePod/AirPlay speakers."
-                    },
-                    "toggle": {
-                        "type": "string",
-                        "description": "Single output ID or case-insensitive speaker name to toggle on or off (cannot be combined with outputs or all_home)."
-                    }
-                }
-            }
-        }),
-        json!({
-            "name": "set_output_volume",
-            "description": "Set the independent volume (0.0 to 1.0) for a specific audio output by ID or case-insensitive speaker name.",
+            "description": "Play through one local output by making it the macOS default output (YouTube and Spotify both follow it). AirPlay, HomePod and multi-room are chosen in the macOS Control Center sound menu instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "output": {
                         "type": "string",
-                        "description": "Target output ID or case-insensitive speaker name (for example \"Living Room\" or \"airplay:...\")."
-                    },
-                    "volume": {
-                        "type": "number",
-                        "minimum": 0.0,
-                        "maximum": 1.0,
-                        "description": "Output volume from 0.0 (silent) to 1.0 (full)."
+                        "description": "Output ID from list_outputs or a case-insensitive device name (for example \"AirPods\" or \"MacBook Pro Speakers\")."
                     }
                 },
-                "required": ["output", "volume"]
-            }
-        }),
-        json!({
-            "name": "set_sync_offset",
-            "description": "Set the local-to-AirPlay audio sync offset in milliseconds (-500 to +500 ms) for fine-tuning multi-room alignment when playing to both local and AirPlay 2 / HomePod outputs.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "offset_ms": {
-                        "type": "integer",
-                        "minimum": -500,
-                        "maximum": 500,
-                        "description": "Sync offset in milliseconds (-500 to +500)."
-                    }
-                },
-                "required": ["offset_ms"]
+                "required": ["output"]
             }
         }),
     ]
@@ -1200,11 +1152,10 @@ mod tests {
             json!(["quality"])
         );
 
-        assert!(SERVER_INSTRUCTIONS.contains("AirPlay 2"));
-        assert!(SERVER_INSTRUCTIONS.contains("HomePod"));
         assert!(SERVER_INSTRUCTIONS.contains("list_outputs"));
+        assert!(!SERVER_INSTRUCTIONS.contains("set_sync_offset"));
         assert!(status_desc.contains("active_outputs"));
-        assert!(status_desc.contains("sync_offset_ms"));
+        assert!(!status_desc.contains("sync_offset_ms"));
 
         let list_outputs = defs.iter().find(|d| d["name"] == "list_outputs").unwrap();
         assert_eq!(
@@ -1218,67 +1169,11 @@ mod tests {
 
         let set_outputs = defs.iter().find(|d| d["name"] == "set_outputs").unwrap();
         assert_eq!(
-            set_outputs["inputSchema"]["properties"]["outputs"]["type"],
-            json!("array")
-        );
-        assert_eq!(
-            set_outputs["inputSchema"]["properties"]["outputs"]["items"]["type"],
+            set_outputs["inputSchema"]["properties"]["output"]["type"],
             json!("string")
         );
-        assert_eq!(
-            set_outputs["inputSchema"]["properties"]["all_home"]["type"],
-            json!("boolean")
-        );
-        assert_eq!(
-            set_outputs["inputSchema"]["properties"]["toggle"]["type"],
-            json!("string")
-        );
-
-        let set_output_volume = defs
-            .iter()
-            .find(|d| d["name"] == "set_output_volume")
-            .unwrap();
-        assert_eq!(
-            set_output_volume["inputSchema"]["properties"]["output"]["type"],
-            json!("string")
-        );
-        assert_eq!(
-            set_output_volume["inputSchema"]["properties"]["volume"]["type"],
-            json!("number")
-        );
-        assert_eq!(
-            set_output_volume["inputSchema"]["properties"]["volume"]["minimum"],
-            json!(0.0)
-        );
-        assert_eq!(
-            set_output_volume["inputSchema"]["properties"]["volume"]["maximum"],
-            json!(1.0)
-        );
-        assert_eq!(
-            set_output_volume["inputSchema"]["required"],
-            json!(["output", "volume"])
-        );
-
-        let set_sync_offset = defs
-            .iter()
-            .find(|d| d["name"] == "set_sync_offset")
-            .unwrap();
-        assert_eq!(
-            set_sync_offset["inputSchema"]["properties"]["offset_ms"]["type"],
-            json!("integer")
-        );
-        assert_eq!(
-            set_sync_offset["inputSchema"]["properties"]["offset_ms"]["minimum"],
-            json!(-500)
-        );
-        assert_eq!(
-            set_sync_offset["inputSchema"]["properties"]["offset_ms"]["maximum"],
-            json!(500)
-        );
-        assert_eq!(
-            set_sync_offset["inputSchema"]["required"],
-            json!(["offset_ms"])
-        );
+        assert_eq!(set_outputs["inputSchema"]["required"], json!(["output"]));
+        assert!(set_outputs["inputSchema"]["properties"]["all_home"].is_null());
 
         let queue_modify = defs.iter().find(|d| d["name"] == "queue_modify").unwrap();
         assert_eq!(
@@ -1490,8 +1385,8 @@ mod tests {
         assert!(names.contains(&"remove_from_playlist"));
         assert!(names.contains(&"list_outputs"));
         assert!(names.contains(&"set_outputs"));
-        assert!(names.contains(&"set_output_volume"));
-        assert!(names.contains(&"set_sync_offset"));
+        assert!(!names.contains(&"set_output_volume"));
+        assert!(!names.contains(&"set_sync_offset"));
     }
 
     #[test]

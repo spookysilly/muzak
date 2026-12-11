@@ -99,14 +99,6 @@ impl AudioQuality {
         }
     }
 
-    pub fn ytdlp_format(self) -> &'static str {
-        match self {
-            Self::Best => "774/141/251/140/bestaudio",
-            Self::High => "141/251/140/bestaudio",
-            Self::Standard => "140/bestaudio[ext=m4a]/bestaudio",
-        }
-    }
-
     pub fn index(self) -> usize {
         match self {
             Self::Best => 0,
@@ -722,14 +714,9 @@ pub struct ToastMessage {
     pub tone: ToastTone,
 }
 
-pub const SYNC_OFFSET_MIN_MS: i32 = -500;
-pub const SYNC_OFFSET_MAX_MS: i32 = 500;
-pub const DEFAULT_AIRPLAY_SYNC_DELAY_MS: u32 = 1900;
-
-pub fn clamp_sync_offset_ms(offset_ms: i32) -> i32 {
-    offset_ms.clamp(SYNC_OFFSET_MIN_MS, SYNC_OFFSET_MAX_MS)
-}
-
+/// What kind of device an audio output is. AirPlay outputs are never
+/// selected from Muzak (use Control Center); one only appears when macOS is
+/// currently playing to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioOutputKind {
@@ -737,7 +724,8 @@ pub enum AudioOutputKind {
     AirPods,
     Bluetooth,
     External,
-    HomePod,
+    // Older builds also reported "home_pod"; they are AirPlay speakers.
+    #[serde(alias = "home_pod")]
     AirPlay,
 }
 
@@ -749,7 +737,6 @@ impl AudioOutputKind {
             Self::AirPods => "air_pods",
             Self::Bluetooth => "bluetooth",
             Self::External => "external",
-            Self::HomePod => "home_pod",
             Self::AirPlay => "air_play",
         }
     }
@@ -760,20 +747,16 @@ impl AudioOutputKind {
             Self::AirPods => "AirPods",
             Self::Bluetooth => "Bluetooth",
             Self::External => "External",
-            Self::HomePod => "HomePod",
             Self::AirPlay => "AirPlay",
         }
     }
 
     pub fn is_local(self) -> bool {
-        matches!(
-            self,
-            Self::BuiltIn | Self::AirPods | Self::Bluetooth | Self::External
-        )
+        !self.is_airplay()
     }
 
     pub fn is_airplay(self) -> bool {
-        matches!(self, Self::HomePod | Self::AirPlay)
+        matches!(self, Self::AirPlay)
     }
 }
 
@@ -782,42 +765,19 @@ pub struct AudioOutputDevice {
     pub id: String,
     pub name: String,
     pub kind: AudioOutputKind,
+    /// This is the macOS default output, i.e. where Muzak's audio goes.
     #[serde(default)]
     pub is_active: bool,
-    #[serde(default = "default_output_volume")]
-    pub volume: f32,
     #[serde(default)]
     pub is_default: bool,
-    #[serde(default)]
-    pub is_stereo_pair: bool,
-    #[serde(default)]
-    pub requires_home_access: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_uid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_error: Option<String>,
-}
-
-fn default_output_volume() -> f32 {
-    1.0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioOutputsSnapshot {
     #[serde(default)]
     pub devices: Vec<AudioOutputDevice>,
-    #[serde(default)]
-    pub sync_offset_ms: i32,
-    #[serde(default)]
-    pub is_discovering: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }

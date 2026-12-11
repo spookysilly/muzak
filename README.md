@@ -6,7 +6,7 @@ A fast, bring-your-own-subscription native music player for **YouTube Music** an
 
 - **High-Bitrate Playback** — Up to **266 kbps Opus / 258 kbps AAC** on YouTube Music Premium and **320 kbps** on Spotify (via `librespot`).
 - **Native Apple Spatial Audio** — Hardware-accelerated spatial rendering on both macOS (`AVSampleBufferAudioRenderer`) and iOS.
-- **Multi-Room AirPlay 2 & Multi-AirPods** — Synchronized multi-room playback across HomePods, HomePod Stereo Pairs, Apple TVs, and multi-AirPods output routing.
+- **Simple Output Switching** — Pick the Mac's speakers, headphones or AirPods from the player bar. For AirPlay and HomePod, use the macOS Control Center sound menu as with any app.
 - **10-Band Parametric Equalizer** — Real-time per-band tuning with built-in presets.
 - **Instant Viewport-Prewarmed Playback** — Stream resolution warms ahead of time for near-zero start latency.
 - **Unified Library & Liked-First Artist Search** — Browse YouTube Music and Spotify together with liked tracks prioritized on artist pages and in search.
@@ -44,7 +44,6 @@ A fast, bring-your-own-subscription native music player for **YouTube Music** an
 ### Prerequisites
 
 - Rust toolchain via [rustup](https://rustup.rs/)
-- `yt-dlp`: `brew install yt-dlp`
 - macOS Xcode Command Line Tools: `xcode-select --install`
 
 ### Build & Install `Muzak.app`

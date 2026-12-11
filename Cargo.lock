@@ -6872,7 +6872,6 @@ dependencies = [
  "librespot-core",
  "librespot-playback",
  "muzak-core",
- "opuscule",
  "reqwest",
  "rune",
  "rune-kit",
@@ -6881,7 +6880,6 @@ dependencies = [
  "serde",
  "serde_json",
  "souvlaki",
- "symphonia",
  "tokio",
  "url",
 ]

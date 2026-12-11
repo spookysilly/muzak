@@ -17,12 +17,21 @@ use crate::models::{
 const YTM_ORIGIN: &str = "https://music.youtube.com";
 const YTM_REFERER: &str = "https://music.youtube.com/";
 const YTM_CLIENT_NAME: &str = "WEB_REMIX";
-const YTM_CLIENT_VERSION: &str = "1.20250101.01.00";
-const YTM_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-pub const WEB_REMIX_PLAYER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
-const WEB_REMIX_PLAYER_CLIENT_NAME: &str = "WEB_REMIX";
-const WEB_REMIX_PLAYER_CLIENT_VERSION: &str = "1.20260708.01.00";
+/// Safari version token shared by every request that carries the user's
+/// YouTube account cookies. Keep in sync with `kMuzakSafariUserAgentSuffix`
+/// in `src/audio/webkit_player_macos.m` and `WebIdentity.safariUserAgent` in
+/// `ios/Muzak/Sources/Playback/WebIdentity.swift` (checked by
+/// `web_identity_matches_webkit_and_ios_sources`).
+pub const WEB_SAFARI_UA_SUFFIX: &str = "Version/27.2 Safari/605.1.15";
+
+/// Canonical desktop Safari identity. The OS token is frozen at 10_15_7, as
+/// in real Safari; WKWebView on macOS produces this exact string when its
+/// `applicationNameForUserAgent` is `WEB_SAFARI_UA_SUFFIX`.
+pub const WEB_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+
+/// WEB_REMIX client version used for browse/search and player requests.
+pub const WEB_REMIX_CLIENT_VERSION: &str = "1.20261208.11.00";
 const WEB_REMIX_CLIENT_NAME_ID: &str = "67";
 
 const MAX_LIKED_PAGES: usize = 50;
@@ -685,19 +694,7 @@ impl InnerTubeClient {
             return Err("Invalid YouTube Music video ID.".to_string());
         }
 
-        let mut headers = self.build_headers_with_auth_user(None)?;
-        headers.insert(
-            USER_AGENT,
-            HeaderValue::from_static(WEB_REMIX_PLAYER_USER_AGENT),
-        );
-        headers.insert(
-            "X-YouTube-Client-Name",
-            HeaderValue::from_static(WEB_REMIX_CLIENT_NAME_ID),
-        );
-        headers.insert(
-            "X-YouTube-Client-Version",
-            HeaderValue::from_static(WEB_REMIX_PLAYER_CLIENT_VERSION),
-        );
+        let headers = self.build_headers_with_auth_user(None)?;
 
         let url = format!("{YTM_ORIGIN}/youtubei/v1/player?prettyPrint=false");
         let payload = build_web_remix_player_body(trimmed, signature_timestamp);
@@ -756,7 +753,7 @@ impl InnerTubeClient {
             json!({
                 "client": {
                     "clientName": YTM_CLIENT_NAME,
-                    "clientVersion": YTM_CLIENT_VERSION,
+                    "clientVersion": WEB_REMIX_CLIENT_VERSION,
                     "hl": "en",
                     "gl": "US",
                 }
@@ -804,7 +801,15 @@ impl InnerTubeClient {
         headers.insert(ORIGIN, HeaderValue::from_static(YTM_ORIGIN));
         headers.insert(REFERER, HeaderValue::from_static(YTM_REFERER));
         headers.insert("X-Origin", HeaderValue::from_static(YTM_ORIGIN));
-        headers.insert(USER_AGENT, HeaderValue::from_static(YTM_USER_AGENT));
+        headers.insert(USER_AGENT, HeaderValue::from_static(WEB_SAFARI_USER_AGENT));
+        headers.insert(
+            "X-YouTube-Client-Name",
+            HeaderValue::from_static(WEB_REMIX_CLIENT_NAME_ID),
+        );
+        headers.insert(
+            "X-YouTube-Client-Version",
+            HeaderValue::from_static(WEB_REMIX_CLIENT_VERSION),
+        );
 
         if let Some(ref creds) = self.creds
             && let Some(auth_header) = build_authorization_header(&creds.cookie, YTM_ORIGIN)
@@ -875,8 +880,8 @@ fn build_web_remix_player_body(video_id: &str, signature_timestamp: Option<u64>)
         "videoId": video_id,
         "context": {
             "client": {
-                "clientName": WEB_REMIX_PLAYER_CLIENT_NAME,
-                "clientVersion": WEB_REMIX_PLAYER_CLIENT_VERSION,
+                "clientName": YTM_CLIENT_NAME,
+                "clientVersion": WEB_REMIX_CLIENT_VERSION,
                 "hl": "en",
                 "gl": "US",
             }
@@ -1085,7 +1090,7 @@ pub(crate) fn select_web_remix_audio_format(
         duration_secs: selected.duration_secs,
         init_range: selected.init_range,
         index_range: selected.index_range,
-        user_agent: WEB_REMIX_PLAYER_USER_AGENT.to_string(),
+        user_agent: WEB_SAFARI_USER_AGENT.to_string(),
     })
 }
 
@@ -6153,7 +6158,7 @@ mod tests {
         assert_eq!(fmt.bitrate_kbps, Some(256));
         assert_eq!(fmt.content_length, Some(8_123_456));
         assert_eq!(fmt.duration_secs, Some(250.0));
-        assert_eq!(fmt.user_agent, WEB_REMIX_PLAYER_USER_AGENT);
+        assert_eq!(fmt.user_agent, WEB_SAFARI_USER_AGENT);
 
         let resp_default_sp = json!({
             "playabilityStatus": { "status": "OK" },
@@ -6607,6 +6612,43 @@ mod tests {
             .fetch_web_remix_audio_format("abc def", AudioQuality::Best, None)
             .expect_err("whitespace video_id must fail");
         assert!(err_ws.contains("Invalid YouTube Music video ID"));
+    }
+
+    #[test]
+    fn innertube_headers_present_one_safari_web_remix_identity() {
+        assert!(WEB_SAFARI_USER_AGENT.ends_with(WEB_SAFARI_UA_SUFFIX));
+
+        let client = InnerTubeClient::new(None);
+        let headers = client
+            .build_headers_with_auth_user(None)
+            .expect("headers");
+        assert_eq!(headers[USER_AGENT], WEB_SAFARI_USER_AGENT);
+        assert_eq!(headers[ORIGIN], YTM_ORIGIN);
+        assert_eq!(headers[REFERER], YTM_REFERER);
+        assert_eq!(headers["X-Origin"], YTM_ORIGIN);
+        assert_eq!(headers["X-YouTube-Client-Name"], WEB_REMIX_CLIENT_NAME_ID);
+        assert_eq!(headers["X-YouTube-Client-Version"], WEB_REMIX_CLIENT_VERSION);
+
+        let body = build_web_remix_player_body("dQw4w9WgXcQ", None);
+        assert_eq!(body["context"]["client"]["clientName"], YTM_CLIENT_NAME);
+        assert_eq!(body["context"]["client"]["clientVersion"], WEB_REMIX_CLIENT_VERSION);
+    }
+
+    #[test]
+    fn web_identity_matches_webkit_and_ios_sources() {
+        let webkit = include_str!("../../../src/audio/webkit_player_macos.m");
+        assert!(
+            webkit.contains(&format!(
+                "kMuzakSafariUserAgentSuffix = @\"{WEB_SAFARI_UA_SUFFIX}\";"
+            )),
+            "macOS WKWebView UA suffix must equal WEB_SAFARI_UA_SUFFIX"
+        );
+
+        let ios = include_str!("../../../ios/Muzak/Sources/Playback/WebIdentity.swift");
+        assert!(
+            ios.contains(&format!("\"{WEB_SAFARI_USER_AGENT}\"")),
+            "WebIdentity.safariUserAgent must equal WEB_SAFARI_USER_AGENT"
+        );
     }
 
     #[test]

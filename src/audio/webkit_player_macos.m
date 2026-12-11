@@ -40,7 +40,10 @@ void muzak_webkit_prewarm(void *handle);
 void muzak_webkit_prebuffer(void *handle, const char *video_id_utf8);
 
 static NSString *const kMuzakScriptHandlerName = @"muzakPlayer";
-static NSString *const kMuzakSafariUserAgentSuffix = @"Version/17.6 Safari/605.1.15";
+// Must equal WEB_SAFARI_UA_SUFFIX in crates/muzak-core/src/innertube.rs so the
+// WebView and Rust's cookie-bearing requests share one Safari identity
+// (checked by a muzak-core test).
+static NSString *const kMuzakSafariUserAgentSuffix = @"Version/27.2 Safari/605.1.15";
 static NSString *const kMuzakYtmHost = @"music.youtube.com";
 
 static inline void muzak_run_on_main(dispatch_block_t block) {

@@ -696,39 +696,18 @@ fn maybe_run_smoke_cli(args: &[String]) -> Option<ExitCode> {
     if args.iter().any(|a| a == "--list-outputs") {
         return Some(run_list_outputs_cli());
     }
-    if let Some(pos) = args
-        .iter()
-        .position(|a| a == "--probe-airplay" || a.starts_with("--probe-airplay="))
-    {
-        let target = args[pos]
-            .strip_prefix("--probe-airplay=")
-            .or_else(|| args.get(pos + 1).map(String::as_str).filter(|s| !s.starts_with("--")));
-        return Some(run_probe_airplay_cli(target));
-    }
     if args.iter().any(|a| a == "--smoke-test-innertube") {
         return Some(run_innertube_smoke_test());
     }
     if args.iter().any(|a| a == "--smoke-test-playlists") {
         return Some(run_playlists_smoke_test());
     }
-    if let Some(pos) = args.iter().position(|a| a == "--smoke-test-audio") {
-        let video_id = args[pos + 1..]
-            .iter()
-            .find(|s| !s.starts_with("--"))
-            .map(String::as_str)
-            .unwrap_or("dQw4w9WgXcQ");
-        let prewarm_first = args.iter().any(|a| a == "--prewarm");
-        return Some(run_audio_smoke_test(video_id, prewarm_first));
-    }
     None
 }
 
 fn run_list_outputs_cli() -> ExitCode {
-    let local = audio::outputs::enumerate_local_outputs();
-    let airplay = audio::outputs::discover_airplay_outputs(std::time::Duration::from_secs(4));
     let payload = serde_json::json!({
-        "local": local,
-        "airplay": airplay,
+        "outputs": audio::outputs::enumerate_outputs(),
     });
     match serde_json::to_string_pretty(&payload) {
         Ok(json) => {
@@ -737,97 +716,6 @@ fn run_list_outputs_cli() -> ExitCode {
         }
         Err(err) => {
             eprintln!("Failed to serialize outputs: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn parse_airplay_host_port(raw: &str) -> Result<(&str, u16), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("missing host".to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((host, tail)) = rest.split_once(']') else {
-            return Err(format!("invalid bracketed host '{trimmed}'"));
-        };
-        if host.is_empty() {
-            return Err("empty host".to_string());
-        }
-        if tail.is_empty() {
-            return Ok((host, 7000));
-        }
-        let Some(port_str) = tail.strip_prefix(':') else {
-            return Err(format!("invalid host:port '{trimmed}'"));
-        };
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| format!("invalid port '{port_str}'"))?;
-        return Ok((host, port));
-    }
-    if let Some((host, port_str)) = trimmed.rsplit_once(':')
-        && !host.contains(':')
-    {
-        if host.is_empty() {
-            return Err("empty host".to_string());
-        }
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| format!("invalid port '{port_str}'"))?;
-        return Ok((host, port));
-    }
-    Ok((trimmed, 7000))
-}
-
-fn run_probe_airplay_cli(target: Option<&str>) -> ExitCode {
-    let Some(raw) = target else {
-        let err_json = serde_json::json!({
-            "error": "missing <host[:port]> argument for --probe-airplay",
-        });
-        if let Ok(json) = serde_json::to_string_pretty(&err_json) {
-            println!("{json}");
-        }
-        return ExitCode::FAILURE;
-    };
-
-    let (host, port) = match parse_airplay_host_port(raw) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            let err_json = serde_json::json!({
-                "target": raw,
-                "error": err,
-            });
-            if let Ok(json) = serde_json::to_string_pretty(&err_json) {
-                println!("{json}");
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match audio::airplay_worker::probe_airplay_speaker_silent(
-        host,
-        port,
-        std::time::Duration::from_secs(8),
-    ) {
-        Ok(result) => match serde_json::to_string_pretty(&result) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("Failed to serialize AirPlay probe result: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        Err(err) => {
-            let err_json = serde_json::json!({
-                "host": host,
-                "port": port,
-                "error": err,
-            });
-            if let Ok(json) = serde_json::to_string_pretty(&err_json) {
-                println!("{json}");
-            }
             ExitCode::FAILURE
         }
     }
@@ -1233,55 +1121,6 @@ fn run_innertube_smoke_test() -> ExitCode {
 
     println!("InnerTube smoke test PASSED.");
     ExitCode::SUCCESS
-}
-
-fn run_audio_smoke_test(video_id: &str, prewarm_first: bool) -> ExitCode {
-    println!(
-        "Running live audio stream resolution + decode smoke test for {video_id} (prewarm={prewarm_first})..."
-    );
-    match audio::verify_audio_decode_with_options(video_id, prewarm_first) {
-        Ok(report) => {
-            println!("OK audio decode verified:");
-            println!("  video_id:               {}", report.video_id);
-            println!("  ext / acodec:           {} / {}", report.ext, report.acodec);
-            println!(
-                "  format_id / bitrate:    {:?} / {:?} kbps",
-                report.format_id, report.bitrate_kbps
-            );
-            println!("  was_cached:             {}", report.was_cached);
-            println!("  used_prewarmed_head:    {}", report.used_prewarmed_head);
-            println!("  stage_a_used:           {}", report.stage_a_used);
-            println!("  seamless_continuation:  {}", report.seamless_continuation);
-            println!("  handoff_performed:      {}", report.handoff_performed);
-            println!(
-                "  time_to_first_frame_ms: {} ms",
-                report.time_to_first_frame_ms
-            );
-            println!("  total_decode_ms:        {} ms", report.total_decode_ms);
-            println!("  bytes_downloaded:       {} bytes", report.bytes_downloaded);
-            println!("  cache_path:             {}", report.cache_path.display());
-            println!(
-                "  sample_rate / channels: {} Hz / {}",
-                report.sample_rate, report.channels
-            );
-            println!(
-                "  decoded_frames / secs:  {} frames ({:.2}s)",
-                report.decoded_frames, report.decoded_secs
-            );
-            println!("  peak_abs_sample:        {:.5}", report.peak_abs_sample);
-            println!("  duration_secs:          {:?}", report.duration_secs);
-            println!(
-                "  seek_check:             target={:?}s actual={:?}s decoded_frames={}",
-                report.seek_target_secs, report.seek_actual_secs, report.seek_decoded_frames
-            );
-            println!("Audio smoke test PASSED.");
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("FAIL audio decode smoke test: {err}");
-            ExitCode::FAILURE
-        }
-    }
 }
 
 fn run_playlists_smoke_test() -> ExitCode {
