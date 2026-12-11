@@ -296,8 +296,7 @@ pub fn floating_player(
     overlays: &mut Vec<El>,
 ) -> El {
     let tight = dock_w < FLOATING_TIGHT_W;
-    // Material: exactly OpenCode's floating elevation (top catchlight, hairline ring, soft
-    // 4/8 + 8/16 drops) over one surface step; no extra border or ring.
+    // Material: one surface step with the kit's `raised` elevation (see below); no extra border.
     let bar = row()
         .key("player-bar")
         .w(dock_w)
@@ -314,7 +313,9 @@ pub fn floating_player(
         .child(left_now_playing(s, k, dock_w, true))
         .child(center_transport(s, k, dock_w, true))
         .child(right_controls(s, k, viewport, dock_w, true, overlays));
-    theme::elevate(k, bar, &k.elevation.floating)
+    // The capsule floats over page content with no fade around it, so it keeps a crisp edge
+    // (catchlight and ring) and only the small `raised` drops, never a smudge over artwork.
+    theme::elevate(k, bar, &k.elevation.raised)
 }
 
 /// Below this capsule width the floating player tightens its group gaps.
