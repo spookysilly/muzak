@@ -8,9 +8,7 @@ struct HomeView: View {
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                headerRow
-
+            LazyVStack(alignment: .leading, spacing: 28) {
                 if appState.isLoadingHome && appState.homeShelves.isEmpty {
                     ProgressView()
                         .tint(MuzakTheme.accent)
@@ -24,64 +22,20 @@ struct HomeView: View {
                     }
                 }
             }
-            .padding(.top, 10)
+            .padding(.top, 4)
             .padding(.bottom, MuzakTheme.scrollBottomPadding)
         }
         .background(MuzakTheme.canvas.ignoresSafeArea())
         .refreshable {
             await appState.loadHome()
         }
-        .toolbar(.hidden, for: .navigationBar)
-    }
-
-    private var headerRow: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text("Listen Now")
-                .font(.largeTitle.weight(.bold))
-                .foregroundStyle(MuzakTheme.inkPrimary)
-
-            Spacer(minLength: 8)
-
-            Button {
-                appState.showAccounts = true
-            } label: {
-                ZStack(alignment: .bottomTrailing) {
-                    Group {
-                        if let initial = appState.authStatus.avatarInitial {
-                            Text(initial)
-                                .font(.subheadline.weight(.semibold))
-                        } else {
-                            Image(systemName: "person.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                    }
-                    .foregroundStyle(MuzakTheme.inkPrimary)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle()
-                            .fill(MuzakTheme.surfaceElevated)
-                            .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
-                    )
-
-                    if appState.authStatus.isAnyAuthenticated {
-                        Circle()
-                            .fill(MuzakTheme.connectedGreen)
-                            .frame(width: 9, height: 9)
-                            .overlay(
-                                Circle()
-                                    .stroke(MuzakTheme.canvas, lineWidth: 2)
-                            )
-                            .offset(x: 1, y: 1)
-                    }
-                }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+        .navigationTitle("Listen Now")
+        .toolbarTitleDisplayMode(.inlineLarge)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                AccountToolbarButton()
             }
-            .buttonStyle(MuzakPressableStyle())
-            .accessibilityLabel("Accounts")
         }
-        .padding(.leading, MuzakTheme.horizontalPadding)
-        .padding(.trailing, MuzakTheme.horizontalPadding - 5)
     }
 
     @ViewBuilder
@@ -92,6 +46,7 @@ struct HomeView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(shelf.title)
                     .font(.title3.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
                     .foregroundStyle(MuzakTheme.inkPrimary)
 
                 Spacer()
@@ -132,7 +87,7 @@ struct HomeView: View {
                 }
                 let activeTrack = appState.currentTrack
                 let visibleTracks = isExpanded ? tracks : Array(tracks.prefix(4))
-                LazyVStack(spacing: 4) {
+                LazyVStack(spacing: 2) {
                     ForEach(visibleTracks) { track in
                         TrackRowView(
                             track: track,
@@ -189,7 +144,7 @@ struct HomeView: View {
                         urlString: summary.thumbnailUrl,
                         titleSeed: summary.title,
                         size: cardSize,
-                        cornerRadius: 14,
+                        cornerRadius: 10,
                         isCircular: summary.kind == .artist
                     )
 
@@ -231,7 +186,7 @@ struct HomeView: View {
                         urlString: track.thumbnailUrl,
                         titleSeed: track.title,
                         size: cardSize,
-                        cornerRadius: 14
+                        cornerRadius: 10
                     )
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -288,5 +243,37 @@ struct HomeView: View {
         .frame(maxWidth: .infinity)
         .padding(.top, 84)
         .padding(.horizontal, 32)
+    }
+}
+
+/// Account avatar for the navigation bar. On iOS 26 the toolbar wraps it in a Liquid Glass circle.
+struct AccountToolbarButton: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        Button {
+            appState.showAccounts = true
+        } label: {
+            Group {
+                if let initial = appState.authStatus.avatarInitial {
+                    Text(initial)
+                        .font(.subheadline.weight(.semibold))
+                } else {
+                    Image(systemName: "person")
+                        .font(.body.weight(.semibold))
+                }
+            }
+            .foregroundStyle(MuzakTheme.inkPrimary)
+            .overlay(alignment: .bottomTrailing) {
+                if appState.authStatus.isAnyAuthenticated {
+                    Circle()
+                        .fill(MuzakTheme.connectedGreen)
+                        .frame(width: 7, height: 7)
+                        .offset(x: 5, y: 3)
+                }
+            }
+        }
+        .accessibilityLabel("Accounts")
+        .accessibilityValue(appState.authStatus.isAnyAuthenticated ? "Signed in" : "Signed out")
     }
 }

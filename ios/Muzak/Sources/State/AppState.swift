@@ -362,6 +362,9 @@ final class AppState: ObservableObject {
                 searchQuery = "Daft Punk"
                 searchResponse = DemoData.search(query: "Daft Punk", filter: .all, likedSongs: likedSongs)
                 searchPath.append(DemoData.daftPunkArtist.route)
+            case .liked:
+                selectedTab = .library
+                libraryPath.append(LikedSongsRoute())
             case .nowplaying:
                 selectedTab = .home
                 showNowPlaying = true

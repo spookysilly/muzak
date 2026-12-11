@@ -513,8 +513,7 @@ private struct YtmSignInWebView: UIViewRepresentable {
     private static let signInURL = URL(
         string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
     )
-    private static let desktopSafariUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    private static let desktopSafariUserAgent = WebIdentity.safariUserAgent
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onCookiesCaptured: onCookiesCaptured)

@@ -1,7 +1,6 @@
 import SwiftUI
 
 private enum LibrarySegment: String, CaseIterable, Identifiable {
-    case likedSongs = "Liked Songs"
     case playlists = "Playlists"
     case albums = "Albums"
     case artists = "Artists"
@@ -13,23 +12,21 @@ private enum LibrarySegment: String, CaseIterable, Identifiable {
 struct LibraryView: View {
     @EnvironmentObject private var appState: AppState
     @ScaledMetric(relativeTo: .body) private var rowArtworkSize: CGFloat = 52
-    @State private var segment: LibrarySegment = .likedSongs
+    @State private var segment: LibrarySegment = .playlists
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
-                headerRow
+                likedSongsEntry
                 segmentBar
 
                 if isLoadingCurrentSegment {
                     ProgressView()
-                        .tint(MuzakTheme.accent)
+                        .tint(MuzakTheme.inkMuted)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 64)
                 } else {
                     switch segment {
-                    case .likedSongs:
-                        likedSongsSection
                     case .playlists:
                         playlistsSection
                     case .albums:
@@ -41,14 +38,33 @@ struct LibraryView: View {
                     }
                 }
             }
-            .padding(.top, 10)
+            .padding(.top, 4)
             .padding(.bottom, MuzakTheme.scrollBottomPadding)
         }
         .background(MuzakTheme.canvas.ignoresSafeArea())
         .refreshable {
             await appState.loadLibrary()
         }
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle("Library")
+        .toolbarTitleDisplayMode(.inlineLarge)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    appState.createPlaylistSeedTrack = nil
+                    appState.showCreatePlaylist = true
+                } label: {
+                    Image(systemName: "plus")
+                        .foregroundStyle(MuzakTheme.inkPrimary)
+                }
+                .accessibilityLabel("New Playlist")
+            }
+            if #available(iOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                AccountToolbarButton()
+            }
+        }
         .onAppear {
             syncLibraryViewportSection()
         }
@@ -60,8 +76,6 @@ struct LibraryView: View {
     private var isLoadingCurrentSegment: Bool {
         guard appState.isLoadingLibrary else { return false }
         switch segment {
-        case .likedSongs:
-            return appState.likedSongs.isEmpty
         case .playlists:
             return appState.playlists.isEmpty
         case .albums:
@@ -76,8 +90,6 @@ struct LibraryView: View {
     private func syncLibraryViewportSection() {
         let section: LibraryViewportSection
         switch segment {
-        case .likedSongs:
-            section = .likedSongs
         case .playlists:
             section = .playlists
         case .albums:
@@ -90,73 +102,36 @@ struct LibraryView: View {
         appState.setActiveLibrarySection(section)
     }
 
-    private var headerRow: some View {
-        HStack(spacing: 4) {
-            Text("Library")
-                .font(.largeTitle.weight(.bold))
-                .foregroundStyle(MuzakTheme.inkPrimary)
+    private var likedSongsEntry: some View {
+        let artSize = min(rowArtworkSize, 68)
+        return NavigationLink(value: LikedSongsRoute()) {
+            HStack(spacing: 12) {
+                LikedSongsTile(size: artSize, cornerRadius: 10)
 
-            Spacer()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Liked Songs")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(MuzakTheme.inkPrimary)
+                        .lineLimit(1)
 
-            Button {
-                appState.createPlaylistSeedTrack = nil
-                appState.showCreatePlaylist = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(MuzakTheme.inkPrimary)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle()
-                            .fill(MuzakTheme.surfaceElevated)
-                            .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
-                    )
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(MuzakPressableStyle())
-            .accessibilityLabel("New Playlist")
-
-            Button {
-                appState.showAccounts = true
-            } label: {
-                ZStack(alignment: .bottomTrailing) {
-                    Group {
-                        if let initial = appState.authStatus.avatarInitial {
-                            Text(initial)
-                                .font(.subheadline.weight(.semibold))
-                        } else {
-                            Image(systemName: "person.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                    }
-                    .foregroundStyle(MuzakTheme.inkPrimary)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle()
-                            .fill(MuzakTheme.surfaceElevated)
-                            .overlay(Circle().strokeBorder(MuzakTheme.hairline, lineWidth: 1))
-                    )
-
-                    if appState.authStatus.isAnyAuthenticated {
-                        Circle()
-                            .fill(MuzakTheme.connectedGreen)
-                            .frame(width: 9, height: 9)
-                            .overlay(
-                                Circle()
-                                    .stroke(MuzakTheme.canvas, lineWidth: 2)
-                            )
-                            .offset(x: 1, y: 1)
-                    }
+                    Text("\(appState.likedSongs.count) \(appState.likedSongs.count == 1 ? "song" : "songs")")
+                        .font(.footnote)
+                        .monospacedDigit()
+                        .foregroundStyle(MuzakTheme.inkMuted)
+                        .lineLimit(1)
                 }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(MuzakTheme.inkSubtle)
             }
-            .buttonStyle(MuzakPressableStyle())
-            .accessibilityLabel("Accounts")
+            .padding(.horizontal, MuzakTheme.horizontalPadding)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
         }
-        .padding(.leading, MuzakTheme.horizontalPadding)
-        .padding(.trailing, MuzakTheme.horizontalPadding - 5)
+        .buttonStyle(MuzakPressableStyle())
     }
 
     private var segmentBar: some View {
@@ -167,87 +142,13 @@ struct LibraryView: View {
                     Button {
                         segment = item
                     } label: {
-                        Text(item.rawValue)
-                            .font(.footnote.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? MuzakTheme.canvas : MuzakTheme.inkMuted)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .frame(minHeight: 32)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(isSelected ? MuzakTheme.inkPrimary : MuzakTheme.surface)
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .strokeBorder(isSelected ? Color.clear : MuzakTheme.hairline, lineWidth: 1)
-                                    )
-                            )
+                        MuzakChip(title: item.rawValue, isSelected: isSelected)
                     }
-                    .buttonStyle(MuzakPressableStyle())
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(.horizontal, MuzakTheme.horizontalPadding)
-        }
-    }
-
-    @ViewBuilder
-    private var likedSongsSection: some View {
-        if appState.likedSongs.isEmpty {
-            Text("No liked songs")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(MuzakTheme.inkMuted)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 56)
-        } else {
-            HStack(spacing: 12) {
-                Button {
-                    appState.playTracks(appState.likedSongs, shuffle: false, contextName: "Liked Songs")
-                } label: {
-                    Label("Play", systemImage: "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(MuzakTheme.canvas)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 44)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(MuzakTheme.inkPrimary))
-                }
-                .buttonStyle(MuzakPressableStyle())
-
-                Button {
-                    appState.playTracks(appState.likedSongs, shuffle: true, contextName: "Liked Songs")
-                } label: {
-                    Label("Shuffle", systemImage: "shuffle")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(MuzakTheme.inkPrimary)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(MuzakTheme.surface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(MuzakTheme.hairline, lineWidth: 1)
-                                )
-                        )
-                }
-                .buttonStyle(MuzakPressableStyle())
-            }
-            .padding(.horizontal, MuzakTheme.horizontalPadding)
-
-            let activeTrack = appState.currentTrack
-            LazyVStack(spacing: 4) {
-                ForEach(appState.likedSongs) { track in
-                    TrackRowView(
-                        track: track,
-                        isActive: activeTrack?.isSameTrack(as: track) == true,
-                        isLiked: appState.isTrackLiked(track),
-                        appState: appState,
-                        showDuration: true,
-                        showMoreButton: true,
-                        viewportScope: .library
-                    ) {
-                        appState.playTrack(track, in: appState.likedSongs, contextName: "Liked Songs")
-                    }
-                }
-            }
         }
     }
 
@@ -435,13 +336,10 @@ struct LibraryView: View {
             let activeTrack = appState.currentTrack
             LazyVStack(alignment: .leading, spacing: 20) {
                 ForEach(appState.historySections) { section in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(section.title)
-                            .font(.headline)
-                            .foregroundStyle(MuzakTheme.inkPrimary)
-                            .padding(.horizontal, MuzakTheme.horizontalPadding)
+                    VStack(alignment: .leading, spacing: 6) {
+                        MuzakSectionHeader(title: section.title)
 
-                        LazyVStack(spacing: 4) {
+                        LazyVStack(spacing: 2) {
                             ForEach(section.tracks) { track in
                                 TrackRowView(
                                     track: track,

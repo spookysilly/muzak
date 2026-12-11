@@ -52,8 +52,7 @@ final class YouTubeJsCipherSolver: @unchecked Sendable {
         let task: Task<DecipheredPremiumStream, Error>
     }
 
-    private static let safariUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    private static let safariUserAgent = WebIdentity.safariUserAgent
     private static let streamCacheTTL: TimeInterval = 20 * 60
     private static let maxCachedStreams = 192
     private static let rfc3986Unreserved = CharacterSet(

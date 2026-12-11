@@ -146,8 +146,7 @@ final class LocalHlsProxy: @unchecked Sendable {
     private static let diskCacheLimitBytes: UInt64 = 300 * 1024 * 1024
     private static let diskSweepWriteThresholdBytes: UInt64 = 4 * 1024 * 1024
     private static let maxHeaderRequestBytes = 16 * 1024
-    private static let defaultUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    private static let defaultUserAgent = WebIdentity.safariUserAgent
 
     private let serverLock = NSLock()
     private let sessionLock = NSLock()

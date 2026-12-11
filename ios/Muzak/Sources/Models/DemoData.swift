@@ -4,6 +4,7 @@ enum DemoScreen: String {
     case home
     case search
     case artist
+    case liked
     case nowplaying
 }
 

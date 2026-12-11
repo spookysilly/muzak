@@ -16,7 +16,8 @@ struct QueueSheet: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                     }
-                    .listRowBackground(MuzakTheme.activeRowFill)
+                    .listRowBackground(MuzakTheme.canvas)
+                    .listRowSeparator(.hidden)
                 }
 
                 let upcomingOffset = (appState.currentIndex ?? -1) + 1
@@ -47,10 +48,12 @@ struct QueueSheet: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(MuzakTheme.inkMuted)
                     }
-                    .listRowBackground(MuzakTheme.surfaceElevated)
+                    .listRowBackground(MuzakTheme.canvas)
+                    .listRowSeparator(.hidden)
                 }
             }
-            .listStyle(.insetGrouped)
+            .listStyle(.plain)
+            .listSectionSeparator(.hidden)
             .scrollContentBackground(.hidden)
             .background(MuzakTheme.canvas.ignoresSafeArea())
             .navigationTitle("Queue")
@@ -72,7 +75,7 @@ struct QueueSheet: View {
                             dismiss()
                         }
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(MuzakTheme.accent)
+                        .foregroundStyle(MuzakTheme.inkPrimary)
                     }
                 }
             }
@@ -86,8 +89,13 @@ struct QueueSheet: View {
                 urlString: track.thumbnailUrl,
                 titleSeed: track.title,
                 size: clampedArt,
-                cornerRadius: 8
+                cornerRadius: MuzakTheme.rowArtworkRadius
             )
+            .overlay {
+                if isCurrent {
+                    ActiveQueueBarsView(player: appState.player)
+                }
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
                     .font(.subheadline.weight(.semibold))
@@ -99,12 +107,9 @@ struct QueueSheet: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            if isCurrent {
-                ActiveQueueBarsView(player: appState.player)
-            }
             if !track.displayDuration.isEmpty {
                 Text(track.displayDuration)
-                    .font(.caption.monospacedDigit())
+                    .font(.muzakTime)
                     .foregroundStyle(MuzakTheme.inkSubtle)
             }
         }
@@ -116,6 +121,11 @@ private struct ActiveQueueBarsView: View {
     @ObservedObject var player: AudioPlayerController
 
     var body: some View {
-        NowPlayingBarsView(isPlaying: player.isPlaying, color: MuzakTheme.ember, size: 14)
+        ZStack {
+            Color.black.opacity(0.5)
+            NowPlayingBarsView(isPlaying: player.isPlaying, color: MuzakTheme.ember, size: 14)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: MuzakTheme.rowArtworkRadius, style: .continuous))
+        .allowsHitTesting(false)
     }
 }

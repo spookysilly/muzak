@@ -3,6 +3,7 @@ import SwiftUI
 struct MuzakRootView: View {
     @EnvironmentObject private var appState: AppState
     let player: AudioPlayerController
+    @StateObject private var tabBarGeometry = TabBarGeometry()
 
     private var tabSelection: Binding<AppTab> {
         Binding(
@@ -20,6 +21,7 @@ struct MuzakRootView: View {
     var body: some View {
         tabContent
             .background(MuzakTheme.canvas.ignoresSafeArea())
+            .background(TabBarProbe(geometry: tabBarGeometry).frame(width: 0, height: 0).accessibilityHidden(true))
             .overlay(alignment: .top) {
                 if let toast = appState.toastMessage {
                     Text(toast)
@@ -29,11 +31,7 @@ struct MuzakRootView: View {
                         .padding(.vertical, 10)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(MuzakTheme.surfaceElevated)
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .strokeBorder(MuzakTheme.hairline, lineWidth: 1)
-                                )
+                                .fill(MuzakTheme.raised)
                         )
                         .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
                         .padding(.top, 12)
@@ -45,7 +43,6 @@ struct MuzakRootView: View {
                 NowPlayingSheet(player: player)
                     .environmentObject(appState)
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(32)
             }
             .sheet(isPresented: $appState.showAccounts) {
                 AccountsSheet()
@@ -89,56 +86,43 @@ struct MuzakRootView: View {
     }
 
     @available(iOS 26.0, *)
-    @ViewBuilder
     private var modernTabView: some View {
-        let baseTabView = TabView(selection: tabSelection) {
+        TabView(selection: tabSelection) {
             Tab(AppTab.home.label, systemImage: AppTab.home.iconName, value: AppTab.home) {
                 homeNavigationStack
+                    .modifier(MiniPlayerInset(tabBarGeometry: tabBarGeometry, player: player, fallbackInset: MuzakTheme.floatingChromeHorizontalInset))
             }
             Tab(AppTab.search.label, systemImage: AppTab.search.iconName, value: AppTab.search) {
                 searchNavigationStack
+                    .modifier(MiniPlayerInset(tabBarGeometry: tabBarGeometry, player: player, fallbackInset: MuzakTheme.floatingChromeHorizontalInset))
             }
             Tab(AppTab.library.label, systemImage: AppTab.library.iconName, value: AppTab.library) {
                 libraryNavigationStack
+                    .modifier(MiniPlayerInset(tabBarGeometry: tabBarGeometry, player: player, fallbackInset: MuzakTheme.floatingChromeHorizontalInset))
             }
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
-
-        if #available(iOS 26.1, *) {
-            baseTabView
-                .tabViewBottomAccessory(isEnabled: appState.currentTrack != nil) {
-                    if let track = appState.currentTrack {
-                        MiniPlayerBar(player: player, track: track, isAccessory: true)
-                    }
-                }
-        } else if let track = appState.currentTrack {
-            baseTabView
-                .tabViewBottomAccessory {
-                    MiniPlayerBar(player: player, track: track, isAccessory: true)
-                }
-        } else {
-            baseTabView
-        }
+        // The tab bar always stays expanded so the mini player card keeps its place above it.
+        .tabBarMinimizeBehavior(.never)
     }
 
     private var legacyTabView: some View {
         TabView(selection: tabSelection) {
             homeNavigationStack
-                .modifier(LegacyMiniPlayerInset(player: player))
+                .modifier(MiniPlayerInset(tabBarGeometry: tabBarGeometry, player: player, fallbackInset: 8))
                 .tabItem {
                     Label(AppTab.home.label, systemImage: AppTab.home.iconName)
                 }
                 .tag(AppTab.home)
 
             searchNavigationStack
-                .modifier(LegacyMiniPlayerInset(player: player))
+                .modifier(MiniPlayerInset(tabBarGeometry: tabBarGeometry, player: player, fallbackInset: 8))
                 .tabItem {
                     Label(AppTab.search.label, systemImage: AppTab.search.iconName)
                 }
                 .tag(AppTab.search)
 
             libraryNavigationStack
-                .modifier(LegacyMiniPlayerInset(player: player))
+                .modifier(MiniPlayerInset(tabBarGeometry: tabBarGeometry, player: player, fallbackInset: 8))
                 .tabItem {
                     Label(AppTab.library.label, systemImage: AppTab.library.iconName)
                 }
@@ -170,22 +154,9 @@ struct MuzakRootView: View {
                 .navigationDestination(for: CollectionRoute.self) { route in
                     CollectionView(route: route, backLabel: "Library", tab: .library)
                 }
-        }
-    }
-}
-
-private struct LegacyMiniPlayerInset: ViewModifier {
-    @EnvironmentObject private var appState: AppState
-    let player: AudioPlayerController
-
-    func body(content: Content) -> some View {
-        content
-            .safeAreaInset(edge: .bottom) {
-                if let track = appState.currentTrack {
-                    MiniPlayerBar(player: player, track: track)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 6)
+                .navigationDestination(for: LikedSongsRoute.self) { _ in
+                    LikedSongsView()
                 }
-            }
+        }
     }
 }

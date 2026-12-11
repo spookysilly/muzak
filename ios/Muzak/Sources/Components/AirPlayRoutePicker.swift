@@ -2,16 +2,41 @@ import AVKit
 import SwiftUI
 
 struct AirPlayRoutePickerButton: View {
+    enum Style {
+        case pill
+        case bare
+        /// A 40pt icon button for the Now Playing utility row.
+        case compact
+    }
+
     let routeName: String
     let isActive: Bool
-    var isBare: Bool = false
+    var style: Style = .pill
 
     var body: some View {
-        if isBare {
-            bareBody
-        } else {
+        switch style {
+        case .pill:
             pillBody
+        case .bare:
+            bareBody
+        case .compact:
+            compactBody
         }
+    }
+
+    private var compactBody: some View {
+        Image(systemName: "airplayaudio")
+            .font(.body.weight(.medium))
+            .foregroundStyle(isActive ? MuzakTheme.inkPrimary : MuzakTheme.inkMuted)
+            .frame(width: 40, height: 40)
+            .contentShape(Rectangle())
+            .overlay {
+                NativeAirPlayOverlay()
+            }
+            .accessibilityElement()
+            .accessibilityLabel("AirPlay")
+            .accessibilityValue(routeName)
+            .accessibilityAddTraits(.isButton)
     }
 
     private var bareBody: some View {
@@ -51,19 +76,12 @@ struct AirPlayRoutePickerButton: View {
                 .font(.footnote.weight(.semibold))
                 .lineLimit(1)
         }
-        .foregroundStyle(isActive ? MuzakTheme.ember : MuzakTheme.inkPrimary)
+        .foregroundStyle(MuzakTheme.inkPrimary)
         .padding(.horizontal, 16)
         .frame(minHeight: 40)
         .background(
             Capsule(style: .continuous)
-                .fill(isActive ? MuzakTheme.emberSurface : MuzakTheme.surface)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            isActive ? MuzakTheme.emberBorder : MuzakTheme.hairline,
-                            lineWidth: 1
-                        )
-                )
+                .fill(MuzakTheme.raised)
         )
         .overlay {
             NativeAirPlayOverlay()

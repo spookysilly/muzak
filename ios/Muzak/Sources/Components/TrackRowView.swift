@@ -26,12 +26,12 @@ struct TrackRowView: View {
     var body: some View {
         let clampedArtworkSize = min(artworkSize, 64)
 
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             Button(action: onTap) {
                 HStack(spacing: 12) {
                     if let trackNumber {
                         Text("\(trackNumber)")
-                            .font(.caption.monospacedDigit())
+                            .font(.muzakTime)
                             .foregroundStyle(isActive ? MuzakTheme.ember : MuzakTheme.inkSubtle)
                             .frame(minWidth: 18, alignment: .trailing)
                     }
@@ -40,7 +40,7 @@ struct TrackRowView: View {
                         urlString: track.thumbnailUrl,
                         titleSeed: track.title,
                         size: clampedArtworkSize,
-                        cornerRadius: 8
+                        cornerRadius: MuzakTheme.rowArtworkRadius
                     )
                     .overlay {
                         if isActive {
@@ -59,18 +59,18 @@ struct TrackRowView: View {
                             .foregroundStyle(MuzakTheme.inkMuted)
                             .lineLimit(1)
                     }
-
-                    Spacer(minLength: 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     if showDuration && !track.displayDuration.isEmpty {
                         Text(track.displayDuration)
-                            .font(.caption.monospacedDigit())
+                            .font(.muzakTime)
                             .foregroundStyle(MuzakTheme.inkSubtle)
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityValue(isActive ? "Now playing" : "")
 
             if showMoreButton {
                 Menu {
@@ -79,16 +79,19 @@ struct TrackRowView: View {
                     Image(systemName: "ellipsis")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(MuzakTheme.inkMuted)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 36, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, 12)
                 .accessibilityLabel("More options")
+            } else {
+                Color.clear.frame(width: 12, height: 1)
             }
         }
-        .padding(.horizontal, MuzakTheme.horizontalPadding)
-        .padding(.vertical, 8)
-        .background(isActive ? MuzakTheme.activeRowFill : Color.clear)
+        .padding(.leading, MuzakTheme.horizontalPadding)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
         .contextMenu {
             trackMenuItems
         }
@@ -175,14 +178,14 @@ private struct ActiveTrackArtworkOverlay: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.45)
+            Color.black.opacity(0.5)
             NowPlayingBarsView(
                 isPlaying: player.isPlaying,
                 color: MuzakTheme.ember,
                 size: 14
             )
         }
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: MuzakTheme.rowArtworkRadius, style: .continuous))
         .allowsHitTesting(false)
     }
 }

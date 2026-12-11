@@ -17,7 +17,7 @@ struct MuzakApp: App {
         WindowGroup {
             MuzakRootView(player: appState.player)
                 .environmentObject(appState)
-                .tint(MuzakTheme.accent)
+                .tint(MuzakTheme.inkPrimary)
                 .task {
                     await appState.bootstrap()
                 }

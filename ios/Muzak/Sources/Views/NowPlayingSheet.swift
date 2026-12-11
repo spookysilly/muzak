@@ -1,15 +1,24 @@
+import AVFoundation
+import MediaPlayer
 import SwiftUI
 
+/// Now Playing (Paper "C · Now Playing"): a native sheet with "Playing from" and a more menu,
+/// big artwork, then a raised floating panel ordered like the desktop player.
 struct NowPlayingSheet: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var player: AudioPlayerController
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showEqSheet = false
     @State private var showQueueSheet = false
     @State private var playlistTargetTrack: Track?
+
+    /// Inset of the panel from the sheet's sides and bottom.
+    static let panelInset: CGFloat = 12
+    /// The sheet's corner radius as measured on iPhone 17 / iOS 27 (see report).
+    static let sheetCornerRadius: CGFloat = 38
+    /// Concentric with the sheet: its corner radius minus the panel inset.
+    static let panelRadius: CGFloat = sheetCornerRadius - panelInset
 
     private var track: Track? {
         appState.currentTrack
@@ -26,73 +35,38 @@ struct NowPlayingSheet: View {
 
     var body: some View {
         GeometryReader { geo in
-            let artSize = min(geo.size.width - 48, geo.size.height * 0.43, 356)
-
             ZStack {
                 MuzakTheme.nowPlayingBg.ignoresSafeArea()
 
                 RadialGradient(
                     colors: [
-                        ambientColor.opacity(colorScheme == .dark ? 0.30 : 0.14),
-                        ambientColor.opacity(colorScheme == .dark ? 0.08 : 0.03),
+                        ambientColor.opacity(colorScheme == .dark ? 0.30 : 0.16),
+                        ambientColor.opacity(colorScheme == .dark ? 0.08 : 0.04),
                         Color.clear,
                     ],
-                    center: UnitPoint(x: 0.5, y: 0.28),
-                    startRadius: 20,
-                    endRadius: geo.size.width * 0.85
+                    center: UnitPoint(x: 0.5, y: 0.3),
+                    startRadius: 0,
+                    endRadius: geo.size.width * 0.9
                 )
                 .ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     topBar
-                        .padding(.top, 16)
-                        .padding(.horizontal, 14)
-
-                    Spacer(minLength: 16)
+                        .padding(.top, 22)
+                        .padding(.horizontal, 16)
 
                     if let track {
-                        ArtworkView(
-                            urlString: track.thumbnailUrl,
-                            titleSeed: track.title,
-                            size: artSize,
-                            cornerRadius: 16
+                        artwork(track, in: geo.size)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        NowPlayingPanel(
+                            player: player,
+                            track: track,
+                            onShowEq: { showEqSheet = true },
+                            onShowQueue: { showQueueSheet = true }
                         )
-                        .shadow(
-                            color: Color.black.opacity(colorScheme == .dark ? 0.50 : 0.16),
-                            radius: 28,
-                            y: 12
-                        )
-                        .scaleEffect(player.isPlaying ? 1.0 : 0.88)
-                        .animation(
-                            reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.82),
-                            value: player.isPlaying
-                        )
-
-                        Spacer(minLength: 20)
-
-                        trackMetaRow(track)
-                            .padding(.leading, 24)
-                            .padding(.trailing, 14)
-
-                        NowPlayingScrubberView(
-                            progress: player.progress,
-                            fallbackDuration: track.resolvedDurationSecs,
-                            qualityLabel: player.qualityLabel
-                        ) { target in
-                            player.seek(to: target)
-                        }
-                        .padding(.horizontal, 24)
-                        .padding(.top, 18)
-
-                        transportRow
-                            .padding(.horizontal, 14)
-                            .padding(.top, 20)
-
-                        Spacer(minLength: 18)
-
-                        bottomUtilityBar
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 12)
+                        .padding(.horizontal, Self.panelInset)
+                        .padding(.bottom, max(Self.panelInset, geo.safeAreaInsets.bottom - 4))
                     } else {
                         Spacer()
                         Text("Nothing playing")
@@ -101,6 +75,7 @@ struct NowPlayingSheet: View {
                         Spacer()
                     }
                 }
+                .ignoresSafeArea(edges: .bottom)
             }
         }
         .sheet(isPresented: $showEqSheet) {
@@ -123,35 +98,45 @@ struct NowPlayingSheet: View {
         }
     }
 
+    private func artwork(_ track: Track, in size: CGSize) -> some View {
+        // Board: 321pt art at a 36pt side inset on a 393pt-wide screen.
+        let artSize = max(120, min(size.width - 72, size.height * 0.42, 420))
+        return ArtworkView(
+            urlString: track.thumbnailUrl,
+            titleSeed: track.title,
+            size: artSize,
+            cornerRadius: 12
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.5 : 0.16),
+            radius: 20,
+            y: 18
+        )
+        .padding(.vertical, 20)
+    }
+
     private var topBar: some View {
         HStack(spacing: 8) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(MuzakTheme.inkMuted)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(MuzakPressableStyle())
-            .accessibilityLabel("Dismiss Now Playing")
+            Color.clear
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
 
             Spacer(minLength: 8)
 
-            VStack(spacing: 2) {
+            VStack(spacing: 1) {
                 Text("PLAYING FROM")
                     .font(.caption2.weight(.semibold))
-                    .tracking(0.8)
+                    .tracking(0.9)
                     .foregroundStyle(MuzakTheme.inkSubtle)
                     .lineLimit(1)
 
                 Text(playingFromLabel)
-                    .font(.caption.weight(.semibold))
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(MuzakTheme.inkPrimary)
                     .lineLimit(1)
             }
             .multilineTextAlignment(.center)
+            .accessibilityElement(children: .combine)
 
             Spacer(minLength: 8)
 
@@ -187,19 +172,60 @@ struct NowPlayingSheet: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(MuzakTheme.inkMuted)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(MuzakTheme.inkPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(MuzakTheme.quietFill))
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            .padding(.trailing, -6)
             .accessibilityLabel("More options")
         }
     }
+}
 
-    private func trackMetaRow(_ track: Track) -> some View {
+// MARK: - Panel
+
+/// The raised floating panel: title/artist + heart; transport; scrubber; EQ, queue, AirPlay, volume.
+private struct NowPlayingPanel: View {
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject var player: AudioPlayerController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let track: Track
+    let onShowEq: () -> Void
+    let onShowQueue: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            metaRow
+                .padding(.bottom, 18)
+
+            transportRow
+                .padding(.horizontal, 4)
+                .padding(.bottom, 14)
+
+            NowPlayingScrubberView(
+                progress: player.progress,
+                fallbackDuration: track.resolvedDurationSecs
+            ) { target in
+                player.seek(to: target)
+            }
+            .padding(.bottom, 12)
+
+            utilityRow
+        }
+        .padding(.top, 20)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 14)
+        .muzakRaisedPanel(cornerRadius: NowPlayingSheet.panelRadius)
+    }
+
+    private var metaRow: some View {
         let isLiked = appState.isTrackLiked(track)
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(MuzakTheme.inkPrimary)
@@ -214,11 +240,10 @@ struct NowPlayingSheet: View {
                         .foregroundStyle(MuzakTheme.inkMuted)
                         .lineLimit(1)
                 }
-                .buttonStyle(MuzakPressableStyle())
+                .buttonStyle(.plain)
                 .disabled(track.artistBrowseId == nil)
             }
-
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
                 appState.toggleLike(track)
@@ -229,7 +254,7 @@ struct NowPlayingSheet: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(MuzakPressableStyle())
+            .buttonStyle(.plain)
             .sensoryFeedback(.impact(weight: .light), trigger: isLiked)
             .accessibilityLabel(isLiked ? "Remove Like" : "Like")
         }
@@ -239,96 +264,99 @@ struct NowPlayingSheet: View {
         let isRepeatActive = appState.repeatMode != .off
 
         return HStack(alignment: .center, spacing: 0) {
-            Button {
+            toggleButton(
+                systemImage: "shuffle",
+                isOn: appState.isShuffled,
+                label: "Shuffle"
+            ) {
                 appState.toggleShuffle()
-            } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "shuffle")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(appState.isShuffled ? MuzakTheme.inkPrimary : MuzakTheme.inkSubtle)
-                    Circle()
-                        .fill(appState.isShuffled ? MuzakTheme.inkPrimary : Color.clear)
-                        .frame(width: 4, height: 4)
-                }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(MuzakPressableStyle())
             .sensoryFeedback(.selection, trigger: appState.isShuffled)
-            .accessibilityLabel("Shuffle")
-            .accessibilityValue(appState.isShuffled ? "On" : "Off")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            Button {
+            transportButton(systemImage: "backward.fill", label: "Previous Track") {
                 appState.playPrevious()
-            } label: {
-                Image(systemName: "backward.fill")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(MuzakTheme.inkPrimary)
-                    .frame(width: 48, height: 48)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(MuzakPressableStyle())
-            .accessibilityLabel("Previous Track")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
             Button {
                 player.togglePlayPause()
             } label: {
                 ZStack {
+                    Circle().fill(MuzakTheme.inkPrimary)
                     if player.isBuffering {
                         ProgressView()
-                            .tint(MuzakTheme.inkPrimary)
+                            .tint(MuzakTheme.inkInverse)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 38, weight: .bold))
-                            .foregroundStyle(MuzakTheme.inkPrimary)
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(MuzakTheme.inkInverse)
                             .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                     }
                 }
-                .frame(width: 64, height: 64)
-                .contentShape(Rectangle())
+                .frame(width: 60, height: 60)
+                .contentShape(Circle())
             }
-            .buttonStyle(MuzakPressableStyle())
+            .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            Button {
+            transportButton(systemImage: "forward.fill", label: "Next Track") {
                 appState.playNext()
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(MuzakTheme.inkPrimary)
-                    .frame(width: 48, height: 48)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(MuzakPressableStyle())
-            .accessibilityLabel("Next Track")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            Button {
+            toggleButton(
+                systemImage: appState.repeatMode == .one ? "repeat.1" : "repeat",
+                isOn: isRepeatActive,
+                label: "Repeat",
+                value: repeatAccessibilityValue
+            ) {
                 appState.cycleRepeatMode()
-            } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: appState.repeatMode == .one ? "repeat.1" : "repeat")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(isRepeatActive ? MuzakTheme.inkPrimary : MuzakTheme.inkSubtle)
-                    Circle()
-                        .fill(isRepeatActive ? MuzakTheme.inkPrimary : Color.clear)
-                        .frame(width: 4, height: 4)
-                }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(MuzakPressableStyle())
             .sensoryFeedback(.selection, trigger: appState.repeatMode)
-            .accessibilityLabel("Repeat")
-            .accessibilityValue(repeatAccessibilityValue)
         }
+    }
+
+    private func transportButton(systemImage: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(MuzakTheme.inkPrimary)
+                .frame(width: 48, height: 56)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private func toggleButton(
+        systemImage: String,
+        isOn: Bool,
+        label: String,
+        value: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(isOn ? MuzakTheme.inkPrimary : MuzakTheme.inkMuted)
+                .frame(width: 48, height: 56)
+                .overlay(alignment: .bottom) {
+                    Circle()
+                        .fill(isOn ? MuzakTheme.inkPrimary : Color.clear)
+                        .frame(width: 4, height: 4)
+                        .padding(.bottom, 8)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityValue(value ?? (isOn ? "On" : "Off"))
     }
 
     private var repeatAccessibilityValue: String {
@@ -339,61 +367,148 @@ struct NowPlayingSheet: View {
         }
     }
 
-    private var bottomUtilityBar: some View {
-        HStack(alignment: .center) {
-            Button {
-                showEqSheet = true
-            } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "slider.vertical.3")
-                        .font(.title3.weight(.medium))
-                        .foregroundStyle(appState.eqSettings.enabled ? MuzakTheme.inkPrimary : MuzakTheme.inkMuted)
-                        .frame(minHeight: 22)
-
-                    Circle()
-                        .fill(appState.eqSettings.enabled ? MuzakTheme.inkPrimary : Color.clear)
-                        .frame(width: 4, height: 4)
-                        .frame(minHeight: 12)
-                }
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+    private var utilityRow: some View {
+        HStack(alignment: .center, spacing: 4) {
+            Button(action: onShowEq) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(appState.eqSettings.enabled ? MuzakTheme.inkPrimary : MuzakTheme.inkMuted)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(MuzakPressableStyle())
+            .buttonStyle(.plain)
             .accessibilityLabel("Equalizer")
             .accessibilityValue(appState.eqSettings.enabled ? "Enabled" : "Disabled")
 
-            Spacer()
+            Button(action: onShowQueue) {
+                Image(systemName: "list.bullet")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(MuzakTheme.inkMuted)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Up Next Queue")
 
             AirPlayRoutePickerButton(
                 routeName: player.activeRouteName,
                 isActive: player.isExternalRouteActive,
-                isBare: true
+                style: .compact
             )
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Button {
-                showQueueSheet = true
-            } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "list.bullet")
-                        .font(.title3.weight(.medium))
-                        .foregroundStyle(MuzakTheme.inkMuted)
-                        .frame(minHeight: 22)
+            SystemVolumeBar()
+                .frame(width: 112)
+        }
+        .padding(.leading, -8)
+    }
+}
 
-                    Color.clear
-                        .frame(width: 4, height: 4)
-                        .frame(minHeight: 12)
+// MARK: - Volume
+
+/// The system output volume as a quiet 4pt bar. A hidden MPVolumeView carries the actual
+/// volume changes (and suppresses the system HUD while Now Playing is open).
+private struct SystemVolumeBar: View {
+    @StateObject private var volume = SystemVolumeModel()
+    @State private var isDragging = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: volume.level <= 0.001 ? "speaker.slash.fill" : "speaker.wave.1.fill")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(MuzakTheme.inkMuted)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+
+            GeometryReader { geo in
+                let width = max(geo.size.width, 1)
+                let fraction = CGFloat(min(max(volume.level, 0), 1))
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(MuzakTheme.trackFill)
+                    Capsule(style: .continuous)
+                        .fill(MuzakTheme.inkPrimary)
+                        .frame(width: width * fraction)
                 }
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(height: isDragging ? 6 : 4)
+                .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            isDragging = true
+                            volume.set(Float(min(max(value.location.x / width, 0), 1)))
+                        }
+                        .onEnded { _ in
+                            isDragging = false
+                        }
+                )
             }
-            .buttonStyle(MuzakPressableStyle())
-            .accessibilityLabel("Up Next Queue")
+            .frame(height: 28)
+            .background(HiddenSystemVolumeView(model: volume).frame(width: 1, height: 1))
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Volume")
+        .accessibilityValue("\(Int((volume.level * 100).rounded())) percent")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                volume.set(min(volume.level + 0.0625, 1))
+            case .decrement:
+                volume.set(max(volume.level - 0.0625, 0))
+            @unknown default:
+                break
+            }
         }
     }
 }
 
+@MainActor
+private final class SystemVolumeModel: ObservableObject {
+    @Published private(set) var level: Float
+    weak var slider: UISlider?
+    private var observation: NSKeyValueObservation?
+
+    init() {
+        level = AVAudioSession.sharedInstance().outputVolume
+        observation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let newValue = change.newValue else { return }
+            Task { @MainActor [weak self] in
+                self?.level = newValue
+            }
+        }
+    }
+
+    func set(_ newValue: Float) {
+        level = newValue
+        slider?.setValue(newValue, animated: false)
+        slider?.sendActions(for: .valueChanged)
+    }
+}
+
+private struct HiddenSystemVolumeView: UIViewRepresentable {
+    let model: SystemVolumeModel
+
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        view.alpha = 0.001
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        return view
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        guard model.slider == nil else { return }
+        DispatchQueue.main.async {
+            model.slider = uiView.subviews.compactMap { $0 as? UISlider }.first
+        }
+    }
+}
+
+// MARK: - Scrubber
+
+/// Elapsed · 4pt bar · total. Drags are relative to where the grab started; a tap seeks.
 private struct NowPlayingScrubberView: View {
     private enum ScrubBoundary: Equatable {
         case none
@@ -403,7 +518,6 @@ private struct NowPlayingScrubberView: View {
 
     @ObservedObject var progress: PlaybackProgress
     let fallbackDuration: Double
-    let qualityLabel: String
     let onSeek: (Double) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -429,22 +543,28 @@ private struct NowPlayingScrubberView: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        HStack(spacing: 10) {
+            Text(Track.formatSeconds(displayedTime))
+                .font(.muzakTime)
+                .foregroundStyle(MuzakTheme.inkMuted)
+                .frame(minWidth: 32, alignment: .leading)
+                .accessibilityHidden(true)
+
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
                 let fillWidth = max(0, min(width * fraction, width))
-                let trackHeight: CGFloat = isScrubbing ? 9 : 6
+                let trackHeight: CGFloat = isScrubbing ? 7 : 4
 
                 ZStack(alignment: .leading) {
                     Capsule(style: .continuous)
-                        .fill(MuzakTheme.inkSubtle.opacity(0.28))
+                        .fill(MuzakTheme.trackFill)
                         .frame(height: trackHeight)
 
                     Capsule(style: .continuous)
                         .fill(MuzakTheme.inkPrimary)
                         .frame(width: fillWidth, height: trackHeight)
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isScrubbing)
+                .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9), value: isScrubbing)
                 .frame(height: 28)
                 .contentShape(Rectangle())
                 .gesture(
@@ -512,27 +632,11 @@ private struct NowPlayingScrubberView: View {
                 }
             }
 
-            HStack(alignment: .firstTextBaseline) {
-                Text(Track.formatSeconds(displayedTime))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(MuzakTheme.inkSubtle)
-
-                Spacer(minLength: 8)
-
-                if !qualityLabel.isEmpty {
-                    Text(qualityLabel)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(MuzakTheme.inkSubtle)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                let remaining = max(0, duration - displayedTime)
-                Text("-\(Track.formatSeconds(remaining))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(MuzakTheme.inkSubtle)
-            }
+            Text(Track.formatSeconds(duration))
+                .font(.muzakTime)
+                .foregroundStyle(MuzakTheme.inkMuted)
+                .frame(minWidth: 32, alignment: .trailing)
+                .accessibilityHidden(true)
         }
     }
 }
