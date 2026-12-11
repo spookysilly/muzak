@@ -20,6 +20,9 @@ use crate::audio::eq::{
     EQ_PREAMP_MIN_DB, EqPreset, EqSettings,
 };
 use crate::innertube::InnerTubeClient;
+use muzak_core::track_match::{
+    self, MatchConfidence, TrackCandidate, TrackRequest, TrackResolution, TrackSource,
+};
 use crate::models::{
     AudioOutputDevice, AudioOutputsSnapshot, AudioQuality, AuthCredentials, BrowseKind,
     BrowseSummary, HistorySection, HomeShelf, LibraryData, MusicProvider, NavTab,
@@ -29,7 +32,7 @@ use crate::models::{
 use crate::session_signals::{
     DEFAULT_SESSION_SIGNALS_LIMIT, DEFAULT_TASTE_COOLDOWN_HOURS, DEFAULT_TASTE_LIMIT,
     DEFAULT_TASTE_PROFILE_DAYS, MAX_SESSION_SIGNALS, MAX_TASTE_COOLDOWN_HOURS, MAX_TASTE_LIMIT,
-    MAX_TASTE_PROFILE_DAYS, QueueSource, SessionSignal, SessionSignalKind, SessionSignalsScope,
+    MAX_TASTE_PROFILE_DAYS, QueueOrigin, SessionSignal, SessionSignalKind, SessionSignalsScope,
     SessionSignalsSnapshot, SessionSignalsSummary, TasteArtistScore, TasteCooldownTrack,
     TasteProfile, TasteTrackScore, TimeOfDayBucket,
 };
@@ -44,6 +47,10 @@ const CONNECT_POLL_ATTEMPTS: usize = 50;
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_BATCH_QUEUE_TRACKS: usize = 50;
+const MAX_RESOLVE_TRACKS: usize = 25;
+/// Client read timeout for methods that may run many searches (track
+/// resolution for batches of text items).
+const SLOW_METHOD_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 static OWNED_SOCKET: Mutex<Option<(PathBuf, u64, u64)>> = Mutex::new(None);
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -265,8 +272,13 @@ fn send_request_on_stream(
 ) -> Result<Value, String> {
     let app_bundle = app_env::app_bundle_name();
 
+    let read_timeout = if matches!(method, "queue_modify" | "resolve_tracks" | "search") {
+        SLOW_METHOD_IO_TIMEOUT
+    } else {
+        IO_TIMEOUT
+    };
     stream
-        .set_read_timeout(Some(IO_TIMEOUT))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|err| format!("Failed to set IPC read timeout: {err}"))?;
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
@@ -513,6 +525,7 @@ fn dispatch_method(
         "set_provider" => handle_set_provider(handle, params),
         "playback_control" => handle_playback_control(handle, params),
         "search" => handle_search(handle, params),
+        "resolve_tracks" => handle_resolve_tracks(handle, params),
         "play_track" => handle_play_track(handle, params),
         "queue_get" => handle_queue_get(handle),
         "queue_modify" => handle_queue_modify(handle, params),
@@ -565,6 +578,7 @@ fn status_json(s: &AppState) -> Value {
         "playback": playback_json(&snap, duration_secs),
         "queue_len": s.queue.len(),
         "queue_index": s.queue_index,
+        "queue_revision": s.queue_revision(),
         "active_tab": nav_tab_str(s.active_tab),
         "theme_id": s.theme_id,
         "theme_name": theme::theme_name(&s.theme_id),
@@ -671,6 +685,9 @@ fn handle_playback_control(handle: &AppHandle<AppState>, params: &Value) -> Resu
 }
 
 fn handle_search(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
+    if let Some(artist) = optional_str(params, "artist")? {
+        return handle_artist_scoped_search(handle, artist, params);
+    }
     let query = required_str(params, "query")?.to_string();
     let filter = match optional_str(params, "filter")? {
         Some(raw) => parse_search_filter(raw)?,
@@ -756,24 +773,261 @@ fn handle_search(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, 
     Ok(search_results_json("unified", &provider_ids, filter, &pooled))
 }
 
+fn track_candidate_json(c: &TrackCandidate) -> Value {
+    json!({
+        "video_id": c.video_id,
+        "provider": c.track.provider.id(),
+        "title": c.title,
+        "artists": c.artists,
+        "album": c.album,
+        "duration_secs": c.duration_secs,
+        "confidence": c.confidence.as_str(),
+        "score": (f64::from(c.score) * 1000.0).round() / 1000.0,
+        "reasons": c.reasons,
+        "source": c.source,
+    })
+}
+
+fn track_resolution_json(index: usize, r: &TrackResolution) -> Value {
+    let mut out = json!({
+        "index": index,
+        "request": r.request,
+        "confidence": r.confidence.as_str(),
+        "best": r.best.as_ref().map(track_candidate_json),
+        "alternatives": r.alternatives.iter().take(3).map(track_candidate_json).collect::<Vec<_>>(),
+        "searched": r.searched,
+    });
+    if let Some(error) = &r.error {
+        out["error"] = Value::String(error.clone());
+    }
+    out
+}
+
+fn parse_track_request_item(
+    index: usize,
+    raw: &Value,
+    call_allow_versions: bool,
+) -> Result<TrackRequest, String> {
+    if let Some(text) = raw.as_str() {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(format!("Parameter 'tracks[{index}]' must not be empty."));
+        }
+        let mut req = TrackRequest::from_query(text);
+        req.allow_versions = call_allow_versions;
+        return Ok(req);
+    }
+    if !raw.is_object() {
+        return Err(format!(
+            "Parameter 'tracks[{index}]' must be a search string or an object with artist/title/album/query."
+        ));
+    }
+    let field = |key: &str| -> Result<Option<String>, String> {
+        optional_str(raw, key)
+            .map(|v| v.map(str::to_string))
+            .map_err(|err| format!("tracks[{index}]: {err}"))
+    };
+    let req = TrackRequest {
+        artist: field("artist")?,
+        title: field("title")?,
+        album: field("album")?,
+        query: field("query")?,
+        allow_versions: optional_bool_opt(raw, "allow_versions")
+            .map_err(|err| format!("tracks[{index}]: {err}"))?
+            .unwrap_or(call_allow_versions),
+    }
+    .normalized();
+    if req.title.is_none() && req.query.is_none() {
+        return Err(format!(
+            "tracks[{index}]: provide 'title' (with 'artist') or 'query'."
+        ));
+    }
+    Ok(req)
+}
+
+fn parse_resolve_tracks_params(params: &Value) -> Result<(Vec<TrackRequest>, Option<MusicProvider>), String> {
+    if !params.is_object() {
+        return Err("Parameter payload for 'resolve_tracks' must be a JSON object.".to_string());
+    }
+    let allow_versions = optional_bool(params, "allow_versions", false)?;
+    let provider = optional_provider(params)?;
+    let Some(raw) = params.get("tracks") else {
+        return Err("Missing required array parameter 'tracks'.".to_string());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err("Parameter 'tracks' must be an array of strings or {artist, title} objects.".to_string());
+    };
+    if items.is_empty() {
+        return Err("Parameter 'tracks' must contain at least one item.".to_string());
+    }
+    if items.len() > MAX_RESOLVE_TRACKS {
+        return Err(format!(
+            "Parameter 'tracks' exceeds the maximum of {MAX_RESOLVE_TRACKS} items per resolve_tracks call (got {}). Split it into several calls.",
+            items.len()
+        ));
+    }
+    let reqs = items
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| parse_track_request_item(i, raw, allow_versions))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((reqs, provider))
+}
+
+fn confidence_summary_json(confidences: impl IntoIterator<Item = MatchConfidence>) -> Value {
+    let mut counts = [0usize; 4];
+    for c in confidences {
+        counts[c as usize] += 1;
+    }
+    json!({
+        "exact": counts[MatchConfidence::Exact as usize],
+        "version": counts[MatchConfidence::Version as usize],
+        "weak": counts[MatchConfidence::Weak as usize],
+        "none": counts[MatchConfidence::None as usize],
+    })
+}
+
+fn handle_resolve_tracks(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
+    let (reqs, provider) = parse_resolve_tracks_params(params)?;
+    let jobs: Vec<TextResolveJob> = reqs
+        .into_iter()
+        .map(|request| TextResolveJob { provider, request })
+        .collect();
+    let results = resolve_text_jobs(handle, &jobs);
+    let mut items = Vec::with_capacity(results.len());
+    let mut confidences = Vec::with_capacity(results.len());
+    for (index, (job, result)) in jobs.iter().zip(results).enumerate() {
+        match result {
+            Ok(resolution) => {
+                confidences.push(resolution.confidence);
+                items.push(track_resolution_json(index, &resolution));
+            }
+            Err(error) => {
+                confidences.push(MatchConfidence::None);
+                items.push(json!({
+                    "index": index,
+                    "request": job.request,
+                    "confidence": "none",
+                    "best": null,
+                    "alternatives": [],
+                    "searched": [],
+                    "error": error,
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "results": items,
+        "summary": confidence_summary_json(confidences),
+    }))
+}
+
+/// `search` with `artist`: the artist's own tracks (artist page plus
+/// credited song hits), optionally narrowed by `query` as a title.
+/// YouTube Music only.
+fn handle_artist_scoped_search(
+    handle: &AppHandle<AppState>,
+    artist: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    if optional_provider(params)? == Some(MusicProvider::Spotify) {
+        return Err("The 'artist' filter on search is only supported on YouTube Music; omit 'provider' or use 'youtube_music'.".to_string());
+    }
+    let title = optional_str(params, "query")?;
+    let limit = optional_usize(params, "limit")?.unwrap_or(30).clamp(1, 100);
+    let client = InnerTubeClient::new(resolve_auth(handle)?);
+    let found = client.search_artist_tracks(artist, title)?;
+    let mut response = json!({
+        "provider": MusicProvider::YouTubeMusic.id(),
+        "artist_filter": artist,
+        "query": title,
+        "artist": found.artist.as_ref().map(browse_summary_json),
+        "tracks": found.tracks.iter().take(limit).map(track_json).collect::<Vec<_>>(),
+        "track_count": found.tracks.len(),
+        "searched": found.searched,
+    });
+    if found.artist.is_none() {
+        response["note"] = Value::String(format!(
+            "No artist page named '{artist}' was found; tracks are song-search hits credited to that name."
+        ));
+    }
+    Ok(response)
+}
 fn handle_play_track(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
     let video_id = optional_str(params, "video_id")?;
     let query = optional_str(params, "query")?;
     let populate_radio = optional_bool(params, "populate_radio", true)?;
     let explicit_provider = optional_provider(params)?;
+    let write = parse_queue_write_params(params)?;
+    precheck_expected_revision(handle, write.expected_revision)?;
 
-    let track = resolve_track(handle, explicit_provider, video_id, query)?;
+    let mut matched: Option<BatchMatched> = None;
+    let track = if video_id.is_some() {
+        resolve_track(handle, explicit_provider, video_id, None)?
+    } else {
+        let has_text = query.is_some()
+            || (optional_str(params, "artist")?.is_some() && optional_str(params, "title")?.is_some());
+        if !has_text {
+            return Err("Provide 'video_id', 'query', or 'artist' + 'title'.".to_string());
+        }
+        // Same confidence rules as queue_modify text items: exact (or version
+        // with allow_versions) plays; weaker leaves the queue alone unless
+        // allow_weak is set.
+        let spec = parse_batch_queue_track_item(0, params).map_err(|f| f.error)?;
+        let plan = plan_batch_queue_items(
+            vec![Ok(spec)],
+            explicit_provider,
+            false,
+            false,
+            |jobs| resolve_text_jobs(handle, jobs),
+            |spec| resolve_id_spec(handle, spec, explicit_provider),
+        );
+        if let Some(failure) = plan.failed.first() {
+            return Err(failure.error.clone());
+        }
+        if let Some(unmatched) = plan.unmatched.first() {
+            let summary = with_state(handle, false, |s, _| queue_summary_json(s))?;
+            return Ok(json!({
+                "played": false,
+                "queue_unchanged": true,
+                "unmatched": batch_unmatched_json(unmatched),
+                "note": format!("Not played: no confident match. {UNMATCHED_NOTE}"),
+                "revision": summary["revision"],
+                "queue_len": summary["queue_len"],
+            }));
+        }
+        let Some(m) = plan.matched.into_iter().next() else {
+            return Err("Track resolver returned no result.".to_string());
+        };
+        let track = m.track.clone();
+        matched = Some(m);
+        track
+    };
     let track_for_ui = track.clone();
-    with_state(handle, true, move |s, tx| {
+    // play_track is an explicit "play this now": it replaces the queue (and
+    // the playing track) without needing replace_current.
+    let (previous_queue_len, summary) = with_state(handle, true, move |s, tx| {
+        check_expected_revision(s, write.expected_revision)?;
         tx.instant();
-        s.play_track_with_options_and_source(track_for_ui, populate_radio, QueueSource::Mcp);
-    })?;
+        let previous_queue_len = s.queue.len();
+        s.play_track_with_options_and_source(track_for_ui, populate_radio, write.origin);
+        Ok::<_, String>((previous_queue_len, queue_summary_json(s)))
+    })??;
 
-    Ok(json!({
+    let mut response = json!({
+        "played": true,
         "now_playing": track_json(&track),
         "populate_radio": populate_radio,
         "status": "buffering",
-    }))
+        "previous_queue_len": previous_queue_len,
+        "revision": summary["revision"],
+        "queue_len": summary["queue_len"],
+        "queue_index": summary["queue_index"],
+    });
+    if let Some(m) = &matched {
+        response["matched"] = batch_matched_json(m);
+    }
+    Ok(response)
 }
 
 fn handle_queue_get(handle: &AppHandle<AppState>) -> Result<Value, String> {
@@ -794,16 +1048,103 @@ fn handle_queue_get(handle: &AppHandle<AppState>) -> Result<Value, String> {
                     "duration": track.display_duration(),
                     "duration_secs": track.duration_secs,
                     "is_liked": track.is_liked,
-                    "queued_by": s.queue_sources.get(index).map(|src| src.as_str()),
+                    "queued_by": s.queue_meta.get(index).map(|m| m.source().as_str()),
+                    "source": s.queue_meta.get(index).map(|m| m.origin.label()),
+                    "added_at_ms": s.queue_meta.get(index).map(|m| m.added_at_ms),
                 })
             })
             .collect();
         json!({
+            "revision": s.queue_revision(),
             "queue_index": s.queue_index,
             "queue_len": s.queue.len(),
+            "current_protected": s.has_active_current_track(),
             "tracks": tracks,
         })
     })
+}
+
+/// Optional concurrency and provenance parameters accepted by every
+/// queue-writing call (queue_modify actions, play_track, open_collection
+/// with play). All are optional so older callers keep working.
+#[derive(Debug, Clone, PartialEq)]
+struct QueueWriteParams {
+    /// Reject the write unless the queue is still at this revision.
+    expected_revision: Option<u64>,
+    /// Allow replacing, removing or interrupting the playing track.
+    replace_current: bool,
+    /// `agent` or `agent:<source_label>`.
+    origin: QueueOrigin,
+}
+
+fn parse_queue_write_params(params: &Value) -> Result<QueueWriteParams, String> {
+    let expected_revision = optional_u64(params, "expected_revision")?;
+    let replace_current = optional_bool(params, "replace_current", false)?;
+    let label = match optional_str(params, "source_label")? {
+        Some(label) => Some(label),
+        None => optional_str(params, "agent")?,
+    };
+    Ok(QueueWriteParams {
+        expected_revision,
+        replace_current,
+        origin: QueueOrigin::agent(label),
+    })
+}
+
+fn queue_summary_json(s: &AppState) -> Value {
+    json!({
+        "revision": s.queue_revision(),
+        "queue_len": s.queue.len(),
+        "queue_index": s.queue_index,
+        "now_playing": s.current_track().map(track_json),
+    })
+}
+
+fn queue_conflict_message(expected: u64, current: u64, summary: &Value) -> String {
+    format!(
+        "queue changed since you read it (expected revision {expected}, now {current}). Nothing was changed; call queue_get and retry with expected_revision {current}. Radio/autoplay appending tracks after a play also changes the revision, so a quick re-read and retry is normal. Current queue: {summary}"
+    )
+}
+
+/// Must run inside the same `with_state` closure as the mutation so the
+/// check and the write are atomic.
+fn check_expected_revision(s: &AppState, expected: Option<u64>) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current = s.queue_revision();
+    if expected == current {
+        return Ok(());
+    }
+    Err(queue_conflict_message(
+        expected,
+        current,
+        &queue_summary_json(s),
+    ))
+}
+
+/// Cheap early rejection before slow track resolution. Not a substitute for
+/// `check_expected_revision` inside the write closure.
+fn precheck_expected_revision(
+    handle: &AppHandle<AppState>,
+    expected: Option<u64>,
+) -> Result<(), String> {
+    if expected.is_none() {
+        return Ok(());
+    }
+    with_state(handle, false, move |s, _| check_expected_revision(s, expected))?
+}
+
+fn current_track_protected_error(s: &AppState, index: usize, action: &str) -> String {
+    let title = s
+        .queue
+        .get(index)
+        .map(|t| format!("'{}' by {}", t.title, t.artist))
+        .unwrap_or_default();
+    format!(
+        "Queue index {index} is the currently playing track {title}; action '{action}' left the queue unchanged. Pass replace_current: true to change the playing track. Current queue: {}",
+        queue_summary_json(s)
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -838,6 +1179,10 @@ struct BatchQueueTrackSpec {
     duration: Option<String>,
     duration_secs: Option<f64>,
     thumbnail_url: Option<String>,
+    /// Per-item override of the call-level `allow_versions`.
+    allow_versions: Option<bool>,
+    /// Per-item override of the call-level `allow_weak`.
+    allow_weak: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -853,6 +1198,8 @@ struct BatchQueueParams {
     default_provider: Option<MusicProvider>,
     play_now: bool,
     start_index: usize,
+    allow_versions: bool,
+    allow_weak: bool,
     items: Vec<Result<BatchQueueTrackSpec, BatchQueueItemFailure>>,
 }
 
@@ -887,9 +1234,28 @@ fn parse_batch_queue_track_item(
         error,
     };
 
+    if let Some(text) = raw_item.as_str() {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(fail(format!("Parameter 'tracks[{index}]' must not be empty.")));
+        }
+        return Ok(BatchQueueTrackSpec {
+            video_id: None,
+            query: Some(text.to_string()),
+            provider: None,
+            title: None,
+            artist: None,
+            album: None,
+            duration: None,
+            duration_secs: None,
+            thumbnail_url: None,
+            allow_versions: None,
+            allow_weak: None,
+        });
+    }
     if !raw_item.is_object() {
         return Err(fail(format!(
-            "Parameter 'tracks[{index}]' must be a JSON object."
+            "Parameter 'tracks[{index}]' must be a JSON object or a search string."
         )));
     }
 
@@ -922,9 +1288,12 @@ fn parse_batch_queue_track_item(
         .map_err(fail)?
         .map(str::to_string);
 
-    if video_id.is_none() && query.is_none() {
+    let allow_versions = optional_bool_opt(raw_item, "allow_versions").map_err(fail)?;
+    let allow_weak = optional_bool_opt(raw_item, "allow_weak").map_err(fail)?;
+
+    if video_id.is_none() && query.is_none() && (artist.is_none() || title.is_none()) {
         return Err(fail(
-            "Provide either a non-empty 'video_id' or 'query' parameter.".to_string(),
+            "Provide a non-empty 'video_id', 'query', or 'artist' + 'title'.".to_string(),
         ));
     }
 
@@ -938,6 +1307,8 @@ fn parse_batch_queue_track_item(
         duration,
         duration_secs,
         thumbnail_url,
+        allow_versions,
+        allow_weak,
     })
 }
 
@@ -951,6 +1322,8 @@ fn parse_batch_queue_params(
     let default_provider = optional_provider(params)?;
     let play_now = optional_bool(params, "play_now", action.default_play_now())?;
     let start_index = optional_usize(params, "start_index")?.unwrap_or(0);
+    let allow_versions = optional_bool(params, "allow_versions", false)?;
+    let allow_weak = optional_bool(params, "allow_weak", false)?;
 
     let Some(raw_tracks) = params.get("tracks") else {
         return Err("Missing required array parameter 'tracks'.".to_string());
@@ -979,6 +1352,8 @@ fn parse_batch_queue_params(
         default_provider,
         play_now,
         start_index,
+        allow_versions,
+        allow_weak,
         items,
     })
 }
@@ -1038,87 +1413,165 @@ fn try_build_fast_path_track(
     })
 }
 
-fn resolve_batch_queue_items(
+/// A text item (query, or artist + title) to run through the track resolver.
+#[derive(Debug, Clone, PartialEq)]
+struct TextResolveJob {
+    provider: Option<MusicProvider>,
+    request: TrackRequest,
+}
+
+/// The resolver request for a text item, or `None` for a `video_id` item.
+fn spec_text_request(spec: &BatchQueueTrackSpec, call_allow_versions: bool) -> Option<TrackRequest> {
+    if spec.video_id.is_some() {
+        return None;
+    }
+    let structured = spec.artist.is_some() && (spec.title.is_some() || spec.query.is_some());
+    let request = TrackRequest {
+        artist: if structured { spec.artist.clone() } else { None },
+        title: if structured { spec.title.clone() } else { None },
+        album: spec.album.clone(),
+        query: spec.query.clone(),
+        allow_versions: spec.allow_versions.unwrap_or(call_allow_versions),
+    };
+    // {artist, query} without title: the query is the title.
+    Some(request.normalized())
+}
+
+/// Whether a resolution is confident enough to queue.
+/// `exact` always; `version` only with allow_versions or allow_weak (a
+/// requested version that exists already scores `exact`, so `version`
+/// means a different version); `weak` only with allow_weak; `none` never.
+fn accept_resolution(resolution: &TrackResolution, allow_weak: bool) -> bool {
+    if resolution.best.is_none() {
+        return false;
+    }
+    match resolution.confidence {
+        MatchConfidence::Exact => true,
+        MatchConfidence::Version => allow_weak || resolution.request.allow_versions,
+        MatchConfidence::Weak => allow_weak,
+        MatchConfidence::None => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BatchMatched {
+    index: usize,
+    track: Track,
+    artists: Vec<String>,
+    confidence: MatchConfidence,
+    /// Queued only because allow_weak was set.
+    weak: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BatchUnmatched {
+    index: usize,
+    resolution: TrackResolution,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct BatchPlan {
+    /// Tracks to queue, in input order.
+    tracks: Vec<Track>,
+    /// Input index of each entry in `tracks`.
+    track_inputs: Vec<usize>,
+    /// Text items that were matched and queued.
+    matched: Vec<BatchMatched>,
+    /// Text items below the confidence bar; not queued.
+    unmatched: Vec<BatchUnmatched>,
+    /// Invalid items and real errors.
+    failed: Vec<BatchQueueItemFailure>,
+}
+
+fn spec_input_summary(spec: &BatchQueueTrackSpec) -> Value {
+    if let Some(vid) = &spec.video_id {
+        return Value::String(vid.clone());
+    }
+    if let (Some(artist), Some(title)) = (&spec.artist, &spec.title) {
+        return json!({ "artist": artist, "title": title });
+    }
+    spec.query.clone().map(Value::String).unwrap_or(Value::Null)
+}
+
+/// Resolve every item without touching the queue. Text items go through
+/// `resolve_text` in one call (so it can batch/parallelize); `video_id`
+/// items go through `resolve_id` (trusted, unchanged fast path).
+fn plan_batch_queue_items(
     items: Vec<Result<BatchQueueTrackSpec, BatchQueueItemFailure>>,
-    mut resolve_spec: impl FnMut(&BatchQueueTrackSpec) -> Result<Track, String>,
-) -> Result<(Vec<Track>, Vec<BatchQueueItemFailure>), String> {
-    let mut resolved = Vec::with_capacity(items.len());
-    let mut failed = Vec::new();
-
-    for (index, item) in items.into_iter().enumerate() {
-        match item {
-            Ok(spec) => match resolve_spec(&spec) {
-                Ok(track) => resolved.push(track),
-                Err(error) => {
-                    let input = spec
-                        .video_id
-                        .clone()
-                        .or_else(|| spec.query.clone())
-                        .map(Value::String)
-                        .unwrap_or(Value::Null);
-                    failed.push(BatchQueueItemFailure {
-                        index,
-                        input,
-                        error,
-                    });
-                }
-            },
-            Err(failure) => failed.push(failure),
-        }
-    }
-
-    if resolved.is_empty() {
-        let summary = failed
-            .iter()
-            .take(3)
-            .map(|f| format!("[{}] {}", f.index, f.error))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!(
-            "Failed to resolve any tracks ({} failed): {summary}",
-            failed.len()
-        ));
-    }
-
-    Ok((resolved, failed))
-}
-
-fn batch_failure_json(failure: &BatchQueueItemFailure) -> Value {
-    json!({
-        "index": failure.index,
-        "input": failure.input,
-        "error": failure.error,
-    })
-}
-
-fn handle_queue_modify_batch(
-    handle: &AppHandle<AppState>,
-    action: BatchQueueAction,
-    params: &Value,
-) -> Result<Value, String> {
-    let parsed = parse_batch_queue_params(action, params)?;
-    let default_provider = parsed.default_provider;
-    let (resolved, failed) = resolve_batch_queue_items(parsed.items, |spec| {
-        if let Some(track) = try_build_fast_path_track(handle, spec, default_provider)? {
-            return Ok(track);
-        }
-        let effective_provider = spec.provider.or_else(|| {
-            if spec
-                .video_id
-                .as_deref()
-                .is_some_and(|vid| extract_spotify_track_id(vid).is_some())
-            {
-                Some(MusicProvider::Spotify)
-            } else {
-                default_provider
-            }
+    default_provider: Option<MusicProvider>,
+    call_allow_versions: bool,
+    call_allow_weak: bool,
+    resolve_text: impl FnOnce(&[TextResolveJob]) -> Vec<Result<TrackResolution, String>>,
+    mut resolve_id: impl FnMut(&BatchQueueTrackSpec) -> Result<Track, String>,
+) -> BatchPlan {
+    let mut jobs = Vec::new();
+    let mut job_for_item: Vec<Option<usize>> = Vec::with_capacity(items.len());
+    for item in &items {
+        let job = item.as_ref().ok().and_then(|spec| {
+            spec_text_request(spec, call_allow_versions).map(|request| TextResolveJob {
+                provider: spec.provider.or(default_provider),
+                request,
+            })
         });
-        let mut track = resolve_track(
-            handle,
-            effective_provider,
-            spec.video_id.as_deref(),
-            spec.query.as_deref(),
-        )?;
+        job_for_item.push(job.map(|job| {
+            jobs.push(job);
+            jobs.len() - 1
+        }));
+    }
+    let mut text_results: Vec<Option<Result<TrackResolution, String>>> = if jobs.is_empty() {
+        Vec::new()
+    } else {
+        resolve_text(&jobs).into_iter().map(Some).collect()
+    };
+
+    let mut plan = BatchPlan::default();
+    for (index, item) in items.into_iter().enumerate() {
+        let spec = match item {
+            Ok(spec) => spec,
+            Err(failure) => {
+                plan.failed.push(failure);
+                continue;
+            }
+        };
+        let Some(job_idx) = job_for_item[index] else {
+            match resolve_id(&spec) {
+                Ok(track) => {
+                    plan.tracks.push(track);
+                    plan.track_inputs.push(index);
+                }
+                Err(error) => plan.failed.push(BatchQueueItemFailure {
+                    index,
+                    input: spec_input_summary(&spec),
+                    error,
+                }),
+            }
+            continue;
+        };
+        let result = text_results
+            .get_mut(job_idx)
+            .and_then(Option::take)
+            .unwrap_or_else(|| Err("Track resolver returned no result.".to_string()));
+        let resolution = match result {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                plan.failed.push(BatchQueueItemFailure {
+                    index,
+                    input: spec_input_summary(&spec),
+                    error,
+                });
+                continue;
+            }
+        };
+        let allow_weak = spec.allow_weak.unwrap_or(call_allow_weak);
+        if !accept_resolution(&resolution, allow_weak) {
+            plan.unmatched.push(BatchUnmatched { index, resolution });
+            continue;
+        }
+        let Some(best) = resolution.best.as_ref() else {
+            plan.unmatched.push(BatchUnmatched { index, resolution });
+            continue;
+        };
+        let mut track = best.to_track();
         if track.album.is_none() {
             track.album = spec.album.clone();
         }
@@ -1131,72 +1584,404 @@ fn handle_queue_modify_batch(
         if track.thumbnail_url.is_none() {
             track.thumbnail_url = spec.thumbnail_url.clone();
         }
-        Ok(track)
-    })?;
+        plan.matched.push(BatchMatched {
+            index,
+            track: track.clone(),
+            artists: best.artists.clone(),
+            confidence: resolution.confidence,
+            weak: resolution.confidence == MatchConfidence::Weak,
+        });
+        plan.tracks.push(track);
+        plan.track_inputs.push(index);
+    }
+    plan
+}
 
-    let play_now = parsed.play_now;
-    let start_index = parsed.start_index;
-    let action_for_state = parsed.action;
-    let (added_count, queue_index, queue_len, now_playing) =
-        with_state(handle, true, move |s, tx| {
-            tx.instant();
-            let added_count = match action_for_state {
-                BatchQueueAction::AddMany => {
-                    let prev_len = s.queue.len();
-                    let count = s.enqueue_tracks_with_source(resolved, QueueSource::Mcp);
-                    if play_now && count > 0 {
-                        s.play_queue_index(prev_len);
-                    }
-                    count
-                }
-                BatchQueueAction::PlayNextMany => {
-                    s.play_next_many_with_source(resolved, QueueSource::Mcp, play_now)
-                }
-                BatchQueueAction::Set => {
-                    let count = resolved.len();
-                    let clamped_start = start_index.min(count.saturating_sub(1));
-                    s.set_queue_with_source(resolved, clamped_start, play_now, QueueSource::Mcp);
-                    count
-                }
-            };
-            (
-                added_count,
-                s.queue_index,
-                s.queue.len(),
-                s.current_track().map(track_json),
-            )
-        })?;
+impl BatchPlan {
+    /// Maps an input `start_index` onto the filtered track list: the same
+    /// item if it was queued, else the next queued item after it (else the
+    /// last one).
+    fn remap_start_index(&self, input_start: usize) -> usize {
+        let before = self.track_inputs.iter().filter(|&&i| i < input_start).count();
+        before.min(self.tracks.len().saturating_sub(1))
+    }
+}
 
-    Ok(json!({
-        "action": parsed.action.as_str(),
-        "added_count": added_count,
-        "failed": failed.iter().map(batch_failure_json).collect::<Vec<_>>(),
-        "queue_index": queue_index,
-        "queue_len": queue_len,
-        "now_playing": now_playing,
-    }))
+fn batch_failure_json(failure: &BatchQueueItemFailure) -> Value {
+    json!({
+        "index": failure.index,
+        "input": failure.input,
+        "error": failure.error,
+    })
+}
+
+fn batch_matched_json(m: &BatchMatched) -> Value {
+    let mut out = json!({
+        "index": m.index,
+        "video_id": m.track.video_id,
+        "provider": m.track.provider.id(),
+        "title": m.track.title,
+        "artists": m.artists,
+        "confidence": m.confidence.as_str(),
+    });
+    if m.weak {
+        out["weak"] = Value::Bool(true);
+    }
+    out
+}
+
+fn batch_unmatched_json(u: &BatchUnmatched) -> Value {
+    let r = &u.resolution;
+    json!({
+        "index": u.index,
+        "request": r.request,
+        "confidence": r.confidence.as_str(),
+        "best": r.best.as_ref().map(track_candidate_json),
+        "alternatives": r.alternatives.iter().take(3).map(track_candidate_json).collect::<Vec<_>>(),
+    })
+}
+
+const UNMATCHED_NOTE: &str = "Items in 'unmatched' were not confident matches and were NOT queued. Check 'best'/'alternatives' and queue a specific video_id, retry with {artist, title}, or pass allow_weak: true.";
+
+/// Adds matched/unmatched/failed to a queue-write response.
+fn attach_batch_plan_json(response: &mut Value, plan: &BatchPlan) {
+    response["matched"] = Value::Array(plan.matched.iter().map(batch_matched_json).collect());
+    response["unmatched"] = Value::Array(plan.unmatched.iter().map(batch_unmatched_json).collect());
+    response["failed"] = Value::Array(plan.failed.iter().map(batch_failure_json).collect());
+    if !plan.unmatched.is_empty() {
+        response["unmatched_note"] = Value::String(UNMATCHED_NOTE.to_string());
+    }
+}
+
+/// Response when nothing could be queued but some items were merely
+/// unconfident: the queue is left untouched (no revision bump).
+fn batch_no_change_response(action: &str, plan: &BatchPlan, summary: &Value) -> Value {
+    let mut response = json!({
+        "action": action,
+        "added_count": 0,
+        "queue_unchanged": true,
+        "note": format!(
+            "Nothing was queued and the queue was not changed: {} item(s) had no confident match{}. See 'unmatched'.",
+            plan.unmatched.len(),
+            if plan.failed.is_empty() { String::new() } else { format!(" and {} failed", plan.failed.len()) }
+        ),
+        "revision": summary["revision"],
+        "queue_len": summary["queue_len"],
+        "queue_index": summary["queue_index"],
+        "now_playing": summary["now_playing"],
+    });
+    attach_batch_plan_json(&mut response, plan);
+    response
+}
+
+fn all_failed_error(failed: &[BatchQueueItemFailure]) -> String {
+    let summary = failed
+        .iter()
+        .take(3)
+        .map(|f| format!("[{}] {}", f.index, f.error))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "Failed to resolve any tracks ({} failed): {summary}",
+        failed.len()
+    )
+}
+
+/// Wraps a Spotify client as a resolver source (songs search only).
+struct SpotifyTrackSource(crate::spotify::SpotifyClient);
+
+impl TrackSource for SpotifyTrackSource {
+    fn search_songs(&self, query: &str) -> Result<Vec<Track>, String> {
+        Ok(self.0.search(query, SearchFilter::Songs)?.songs)
+    }
+    fn search_videos(&self, _query: &str) -> Result<Vec<Track>, String> {
+        Ok(Vec::new())
+    }
+    fn search_artists(&self, _query: &str) -> Result<Vec<BrowseSummary>, String> {
+        Ok(Vec::new())
+    }
+    fn artist_tracks(
+        &self,
+        _artist: &BrowseSummary,
+        _title_hint: Option<&str>,
+    ) -> Result<Vec<Track>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// Text items resolve on YouTube Music unless a provider is given or
+/// Spotify is the only connected service.
+fn default_text_resolve_provider(handle: &AppHandle<AppState>) -> MusicProvider {
+    with_state(handle, false, |s, _| {
+        let providers = s.search_providers();
+        if providers.is_empty() || providers.contains(&MusicProvider::YouTubeMusic) {
+            MusicProvider::YouTubeMusic
+        } else {
+            MusicProvider::Spotify
+        }
+    })
+    .unwrap_or(MusicProvider::YouTubeMusic)
+}
+
+/// Runs the track resolver for text jobs, grouped by provider. Blocking;
+/// up to three YouTube Music items in flight.
+fn resolve_text_jobs(
+    handle: &AppHandle<AppState>,
+    jobs: &[TextResolveJob],
+) -> Vec<Result<TrackResolution, String>> {
+    let mut auto_provider: Option<MusicProvider> = None;
+    let providers: Vec<MusicProvider> = jobs
+        .iter()
+        .map(|job| {
+            job.provider.unwrap_or_else(|| {
+                *auto_provider.get_or_insert_with(|| default_text_resolve_provider(handle))
+            })
+        })
+        .collect();
+
+    let mut out: Vec<Option<Result<TrackResolution, String>>> = vec![None; jobs.len()];
+    for provider in [MusicProvider::YouTubeMusic, MusicProvider::Spotify] {
+        let idxs: Vec<usize> = (0..jobs.len()).filter(|&i| providers[i] == provider).collect();
+        if idxs.is_empty() {
+            continue;
+        }
+        let reqs: Vec<TrackRequest> = idxs.iter().map(|&i| jobs[i].request.clone()).collect();
+        let results: Result<Vec<TrackResolution>, String> = match provider {
+            MusicProvider::YouTubeMusic => resolve_auth(handle).map(|auth| {
+                track_match::resolve_track_requests(&InnerTubeClient::new(auth), &reqs)
+            }),
+            MusicProvider::Spotify => require_spotify_with_epoch(handle).map(|(_, client)| {
+                let source = SpotifyTrackSource(client);
+                reqs.iter()
+                    .map(|req| track_match::resolve_track_request_with(&source, req))
+                    .collect()
+            }),
+        };
+        match results {
+            Ok(list) => {
+                for (i, res) in idxs.iter().zip(list) {
+                    out[*i] = Some(Ok(res));
+                }
+            }
+            Err(err) => {
+                for i in idxs {
+                    out[i] = Some(Err(err.clone()));
+                }
+            }
+        }
+    }
+    out.into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("Track resolver returned no result.".to_string())))
+        .collect()
+}
+
+fn resolve_id_spec(
+    handle: &AppHandle<AppState>,
+    spec: &BatchQueueTrackSpec,
+    default_provider: Option<MusicProvider>,
+) -> Result<Track, String> {
+    if let Some(track) = try_build_fast_path_track(handle, spec, default_provider)? {
+        return Ok(track);
+    }
+    let effective_provider = spec.provider.or_else(|| {
+        if spec
+            .video_id
+            .as_deref()
+            .is_some_and(|vid| extract_spotify_track_id(vid).is_some())
+        {
+            Some(MusicProvider::Spotify)
+        } else {
+            default_provider
+        }
+    });
+    let mut track = resolve_track(
+        handle,
+        effective_provider,
+        spec.video_id.as_deref(),
+        spec.query.as_deref(),
+    )?;
+    if track.album.is_none() {
+        track.album = spec.album.clone();
+    }
+    if track.duration_text.is_none() {
+        track.duration_text = spec.duration.clone();
+    }
+    if track.duration_secs.is_none() {
+        track.duration_secs = spec.duration_secs;
+    }
+    if track.thumbnail_url.is_none() {
+        track.thumbnail_url = spec.thumbnail_url.clone();
+    }
+    Ok(track)
+}
+
+fn handle_queue_modify_batch(
+    handle: &AppHandle<AppState>,
+    action: BatchQueueAction,
+    params: &Value,
+) -> Result<Value, String> {
+    let parsed = parse_batch_queue_params(action, params)?;
+    let write = parse_queue_write_params(params)?;
+    precheck_expected_revision(handle, write.expected_revision)?;
+    let default_provider = parsed.default_provider;
+    // All resolution happens before the atomic revision check + write.
+    let plan = plan_batch_queue_items(
+        parsed.items,
+        default_provider,
+        parsed.allow_versions,
+        parsed.allow_weak,
+        |jobs| resolve_text_jobs(handle, jobs),
+        |spec| resolve_id_spec(handle, spec, default_provider),
+    );
+
+    if plan.tracks.is_empty() {
+        if plan.unmatched.is_empty() {
+            return Err(all_failed_error(&plan.failed));
+        }
+        let summary = with_state(handle, false, |s, _| queue_summary_json(s))?;
+        return Ok(batch_no_change_response(parsed.action.as_str(), &plan, &summary));
+    }
+
+    let start_index = plan.remap_start_index(parsed.start_index);
+    let mut response = apply_batch_queue_write(
+        handle,
+        parsed.action,
+        plan.tracks.clone(),
+        parsed.play_now,
+        start_index,
+        write,
+    )?;
+    if start_index != parsed.start_index && parsed.action == BatchQueueAction::Set {
+        response["start_index"] = json!(start_index);
+    }
+    attach_batch_plan_json(&mut response, &plan);
+    Ok(response)
+}
+fn apply_batch_queue_write(
+    handle: &AppHandle<AppState>,
+    action: BatchQueueAction,
+    resolved: Vec<Track>,
+    play_now: bool,
+    start_index: usize,
+    write: QueueWriteParams,
+) -> Result<Value, String> {
+    with_state(handle, true, move |s, tx| {
+        check_expected_revision(s, write.expected_revision)?;
+        tx.instant();
+        let mut kept_current = false;
+        let mut deduped_current = false;
+        let added_count = match action {
+            // Explicit play_now on add_many / play_next_many interrupts the
+            // playing track but keeps it in the queue, so it is allowed.
+            BatchQueueAction::AddMany => {
+                let prev_len = s.queue.len();
+                let count = s.enqueue_tracks_with_source(resolved, write.origin);
+                if play_now && count > 0 {
+                    s.play_queue_index(prev_len);
+                }
+                count
+            }
+            BatchQueueAction::PlayNextMany => {
+                s.play_next_many_with_source(resolved, write.origin, play_now)
+            }
+            BatchQueueAction::Set => {
+                let outcome = s.agent_set_queue(
+                    resolved,
+                    start_index,
+                    play_now,
+                    write.origin,
+                    write.replace_current,
+                );
+                kept_current = outcome.kept_current;
+                deduped_current = outcome.deduped_current;
+                outcome.added
+            }
+        };
+        let mut response = json!({
+            "action": action.as_str(),
+            "added_count": added_count,
+            "failed": [],
+            "revision": s.queue_revision(),
+            "queue_index": s.queue_index,
+            "queue_len": s.queue.len(),
+            "now_playing": s.current_track().map(track_json),
+        });
+        if action == BatchQueueAction::Set {
+            response["kept_current"] = Value::Bool(kept_current);
+            response["deduped_current"] = Value::Bool(deduped_current);
+            if kept_current {
+                response["note"] = Value::String(
+                    "The playing track was kept and not interrupted; the new tracks were placed around it. Pass replace_current: true to replace it.".to_string(),
+                );
+            }
+        }
+        Ok(response)
+    })?
 }
 
 fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<Value, String> {
     let raw_action = required_str(params, "action")?;
     match raw_action.to_ascii_lowercase().as_str() {
         "add" => {
+            let write = parse_queue_write_params(params)?;
+            precheck_expected_revision(handle, write.expected_revision)?;
             let video_id = optional_str(params, "video_id")?;
-            let query = optional_str(params, "query")?;
             let explicit_provider = optional_provider(params)?;
-            let track = resolve_track(handle, explicit_provider, video_id, query)?;
+            let mut matched: Option<BatchMatched> = None;
+            let track = if video_id.is_some() {
+                resolve_track(handle, explicit_provider, video_id, None)?
+            } else {
+                // Text add: same confidence rules as the batch actions.
+                let spec = parse_batch_queue_track_item(0, params).map_err(|f| f.error)?;
+                let plan = plan_batch_queue_items(
+                    vec![Ok(spec)],
+                    explicit_provider,
+                    false,
+                    false,
+                    |jobs| resolve_text_jobs(handle, jobs),
+                    |spec| resolve_id_spec(handle, spec, explicit_provider),
+                );
+                if let Some(failure) = plan.failed.first() {
+                    return Err(failure.error.clone());
+                }
+                if let Some(unmatched) = plan.unmatched.first() {
+                    let summary = with_state(handle, false, |s, _| queue_summary_json(s))?;
+                    return Ok(json!({
+                        "action": "add",
+                        "added": false,
+                        "queue_unchanged": true,
+                        "unmatched": batch_unmatched_json(unmatched),
+                        "note": format!("Not queued: no confident match. {UNMATCHED_NOTE}"),
+                        "revision": summary["revision"],
+                        "queue_len": summary["queue_len"],
+                    }));
+                }
+                let Some(m) = plan.matched.into_iter().next() else {
+                    return Err("Track resolver returned no result.".to_string());
+                };
+                let track = m.track.clone();
+                matched = Some(m);
+                track
+            };
             let track_for_ui = track.clone();
-            let (index, queue_len) = with_state(handle, true, move |s, tx| {
+            let (index, queue_len, revision) = with_state(handle, true, move |s, tx| {
+                check_expected_revision(s, write.expected_revision)?;
                 tx.instant();
-                let index = s.enqueue_track_with_source(track_for_ui, QueueSource::Mcp);
-                (index, s.queue.len())
-            })?;
-            Ok(json!({
+                let index = s.enqueue_track_with_source(track_for_ui, write.origin);
+                Ok::<_, String>((index, s.queue.len(), s.queue_revision()))
+            })??;
+            let mut response = json!({
                 "action": "add",
+                "added": true,
                 "index": index,
                 "track": track_json(&track),
                 "queue_len": queue_len,
-            }))
+                "revision": revision,
+            });
+            if let Some(m) = &matched {
+                response["matched"] = batch_matched_json(m);
+            }
+            Ok(response)
         }
         "add_many" => handle_queue_modify_batch(handle, BatchQueueAction::AddMany, params),
         "play_next_many" => {
@@ -1204,8 +1989,12 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
         }
         "set" => handle_queue_modify_batch(handle, BatchQueueAction::Set, params),
         "play_index" => {
+            let write = parse_queue_write_params(params)?;
             let index = required_usize(params, "index")?;
+            // Explicit jump: allowed without replace_current. Index-only, so
+            // the revision does not change.
             with_state(handle, true, move |s, tx| {
+                check_expected_revision(s, write.expected_revision)?;
                 if index >= s.queue.len() {
                     return Err(format!(
                         "Queue index {index} is out of bounds (queue length {}).",
@@ -1218,17 +2007,26 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
                     "action": "play_index",
                     "queue_index": s.queue_index,
                     "now_playing": s.current_track().map(track_json),
+                    "revision": s.queue_revision(),
                 }))
             })?
         }
         "remove" => {
+            let write = parse_queue_write_params(params)?;
             let index = required_usize(params, "index")?;
             with_state(handle, true, move |s, tx| {
+                check_expected_revision(s, write.expected_revision)?;
                 if index >= s.queue.len() {
                     return Err(format!(
                         "Queue index {index} is out of bounds (queue length {}).",
                         s.queue.len()
                     ));
+                }
+                if s.queue_index == Some(index)
+                    && s.has_active_current_track()
+                    && !write.replace_current
+                {
+                    return Err(current_track_protected_error(s, index, "remove"));
                 }
                 let removed = track_json(&s.queue[index]);
                 tx.instant();
@@ -1238,27 +2036,69 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
                     "removed": removed,
                     "queue_index": s.queue_index,
                     "queue_len": s.queue.len(),
+                    "revision": s.queue_revision(),
+                }))
+            })?
+        }
+        "move" => {
+            let write = parse_queue_write_params(params)?;
+            let from = match optional_usize(params, "from")? {
+                Some(from) => from,
+                None => required_usize(params, "index")?,
+            };
+            let to = required_usize(params, "to")?;
+            with_state(handle, true, move |s, tx| {
+                check_expected_revision(s, write.expected_revision)?;
+                let len = s.queue.len();
+                if from >= len || to >= len {
+                    return Err(format!(
+                        "Queue move {from} -> {to} is out of bounds (queue length {len})."
+                    ));
+                }
+                let moved = track_json(&s.queue[from]);
+                tx.instant();
+                s.move_queue_entry(from, to);
+                Ok(json!({
+                    "action": "move",
+                    "moved": moved,
+                    "from": from,
+                    "to": to,
+                    "queue_index": s.queue_index,
+                    "queue_len": s.queue.len(),
+                    "now_playing": s.current_track().map(track_json),
+                    "revision": s.queue_revision(),
                 }))
             })?
         }
         "clear" => {
+            let write = parse_queue_write_params(params)?;
             let include_current = optional_bool(params, "include_current", false)?;
             with_state(handle, true, move |s, tx| {
+                check_expected_revision(s, write.expected_revision)?;
                 tx.instant();
+                let mut kept_current = false;
                 if include_current {
-                    s.clear_entire_queue();
+                    if s.has_active_current_track() && !write.replace_current {
+                        s.clear_queue_keeping_current(write.origin);
+                        kept_current = true;
+                    } else {
+                        s.clear_entire_queue_with_origin(write.origin);
+                    }
                 } else {
-                    s.clear_upcoming_queue();
+                    s.clear_upcoming_queue_with_origin(write.origin);
                 }
-                json!({
+                Ok(json!({
                     "action": "clear",
                     "queue_index": s.queue_index,
                     "queue_len": s.queue.len(),
-                })
-            })
+                    "kept_current": kept_current,
+                    "now_playing": s.current_track().map(track_json),
+                    "revision": s.queue_revision(),
+                }))
+            })?
         }
         _ => Err(format!(
-            "Unknown queue_modify action '{raw_action}'. Expected one of: add, add_many, play_next_many, set, play_index, remove, clear."
+            "Unknown queue_modify action '{raw_action}'. Expected one of: add, add_many, play_next_many, set, play_index, remove, move, clear."
         )),
     }
 }
@@ -2447,6 +3287,10 @@ fn handle_open_collection(handle: &AppHandle<AppState>, params: &Value) -> Resul
         .map(parse_browse_kind)
         .transpose()?
         .unwrap_or(BrowseKind::Playlist);
+    let write = parse_queue_write_params(params)?;
+    if play {
+        precheck_expected_revision(handle, write.expected_revision)?;
+    }
     let provider = match optional_provider(params)? {
         Some(provider) => provider,
         None if is_spotify_collection_ref(&browse_id) => MusicProvider::Spotify,
@@ -2476,10 +3320,14 @@ fn handle_open_collection(handle: &AppHandle<AppState>, params: &Value) -> Resul
     }
 
     let detail_for_ui = detail.clone();
-    with_state(handle, true, move |s, tx| {
+    let revision = with_state(handle, true, move |s, tx| {
+        if play {
+            check_expected_revision(s, write.expected_revision)?;
+        }
         tx.instant();
-        s.apply_external_collection(detail_for_ui, play, track_index);
-    })?;
+        s.apply_external_collection_with_origin(detail_for_ui, play, track_index, write.origin);
+        Ok::<_, String>(s.queue_revision())
+    })??;
 
     let playing = play && !detail.tracks.is_empty();
     Ok(json!({
@@ -2492,6 +3340,7 @@ fn handle_open_collection(handle: &AppHandle<AppState>, params: &Value) -> Resul
         "tracks": detail.tracks.iter().map(track_json).collect::<Vec<_>>(),
         "playing": playing,
         "track_index": if playing { Some(track_index) } else { None },
+        "revision": revision,
     }))
 }
 
@@ -3706,12 +4555,18 @@ fn session_signal_json(signal: &SessionSignal) -> Value {
         "id": signal.id,
         "timestamp_ms": signal.timestamp_ms,
         "kind": signal.kind.as_str(),
-        "track": track_json(&signal.track),
+        "track": (!signal.track.video_id.is_empty()).then(|| track_json(&signal.track)),
         "played_secs": signal.played_secs,
         "duration_secs": signal.duration_secs,
         "completion_ratio": signal.completion_ratio,
         "reason": signal.reason,
         "queued_by": signal.queued_by.map(|src| src.as_str()),
+        "queue_change": signal.queue_change.as_ref().map(|change| json!({
+            "source": change.origin,
+            "new_len": change.new_len,
+            "prev_len": change.prev_len,
+            "revision": change.revision,
+        })),
     })
 }
 
@@ -3724,6 +4579,7 @@ fn session_signals_summary_json(summary: &SessionSignalsSummary) -> Value {
         "skipped_mid_count": summary.skipped_mid_count,
         "replayed_count": summary.replayed_count,
         "queue_removed_count": summary.queue_removed_count,
+        "queue_replaced_count": summary.queue_replaced_count,
     })
 }
 
@@ -4171,6 +5027,7 @@ fn optional_u64(params: &Value, key: &str) -> Result<Option<u64>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_signals::QueueSource;
 
     #[test]
     fn provider_and_spotify_ref_parsers() {
@@ -4924,6 +5781,7 @@ mod tests {
                 skipped_mid_count: 1,
                 replayed_count: 1,
                 queue_removed_count: 2,
+                queue_replaced_count: 0,
             },
             signals: vec![
                 SessionSignal {
@@ -4936,6 +5794,7 @@ mod tests {
                     completion_ratio: Some(0.0869),
                     reason: Some("next_track".to_string()),
                     queued_by: Some(QueueSource::Mcp),
+                    queue_change: None,
                 },
                 SessionSignal {
                     id: 12,
@@ -4947,6 +5806,7 @@ mod tests {
                     completion_ratio: None,
                     reason: None,
                     queued_by: None,
+                    queue_change: None,
                 },
             ],
         };
@@ -4954,6 +5814,7 @@ mod tests {
         let encoded = session_signals_snapshot_json(&snapshot);
         let root = encoded.as_object().expect("snapshot root object");
         assert_eq!(root.len(), 7);
+        assert!(encoded["signals"][0]["queue_change"].is_null());
         assert_eq!(encoded["scope"], json!("all"));
         assert_eq!(encoded["cursor"], json!(12));
         assert_eq!(encoded["session_started_at_ms"], json!(1_700_000_000_000u64));
@@ -4961,7 +5822,8 @@ mod tests {
         assert_eq!(encoded["truncated"], json!(true));
 
         let summary = encoded["summary"].as_object().expect("summary object");
-        assert_eq!(summary.len(), 7);
+        assert_eq!(summary.len(), 8);
+        assert_eq!(encoded["summary"]["queue_replaced_count"], json!(0));
         assert_eq!(encoded["summary"]["liked_count"], json!(3));
         assert_eq!(encoded["summary"]["unliked_count"], json!(1));
         assert_eq!(encoded["summary"]["completed_count"], json!(4));
@@ -4974,7 +5836,7 @@ mod tests {
         assert_eq!(signals.len(), 2);
 
         let first = signals[0].as_object().expect("first signal object");
-        assert_eq!(first.len(), 9);
+        assert_eq!(first.len(), 10);
         assert_eq!(signals[0]["id"], json!(11));
         assert_eq!(signals[0]["timestamp_ms"], json!(1_700_000_010_000u64));
         assert_eq!(signals[0]["kind"], json!("skipped_early"));
@@ -4993,7 +5855,7 @@ mod tests {
         assert_eq!(signals[0]["track"]["is_liked"], json!(true));
 
         let second = signals[1].as_object().expect("second signal object");
-        assert_eq!(second.len(), 9);
+        assert_eq!(second.len(), 10);
         assert_eq!(signals[1]["id"], json!(12));
         assert_eq!(signals[1]["timestamp_ms"], json!(1_700_000_020_000u64));
         assert_eq!(signals[1]["kind"], json!("liked"));
@@ -5124,6 +5986,7 @@ mod tests {
                 skipped_mid_count: 1,
                 replayed_count: 1,
                 queue_removed_count: 0,
+                queue_replaced_count: 0,
             },
             top_tracks: vec![TasteTrackScore {
                 video_id: "vid1".to_string(),
@@ -5335,6 +6198,8 @@ mod tests {
             duration: Some("3:33".to_string()),
             duration_secs: Some(213.0),
             thumbnail_url: Some("https://example.invalid/thumb.jpg".to_string()),
+            allow_versions: None,
+            allow_weak: None,
         };
         let ytm_track = try_build_fast_path_track_with_resolver(&ytm_spec, None, |_| {
             panic!("explicit provider should not invoke fallback resolver")
@@ -5364,6 +6229,8 @@ mod tests {
             duration: None,
             duration_secs: None,
             thumbnail_url: None,
+            allow_versions: None,
+            allow_weak: None,
         };
         let spotify_track = try_build_fast_path_track_with_resolver(
             &spotify_uri_spec,
@@ -5385,6 +6252,8 @@ mod tests {
             duration: None,
             duration_secs: None,
             thumbnail_url: None,
+            allow_versions: None,
+            allow_weak: None,
         };
         let fallback_track = try_build_fast_path_track_with_resolver(&fallback_spec, None, |vid| {
             assert_eq!(vid, "abc123xyz");
@@ -5415,6 +6284,8 @@ mod tests {
             duration: None,
             duration_secs: None,
             thumbnail_url: None,
+            allow_versions: None,
+            allow_weak: None,
         };
         assert_eq!(
             try_build_fast_path_track_with_resolver(&incomplete_spec, None, |_| {
@@ -5432,33 +6303,39 @@ mod tests {
                 "tracks": [
                     { "video_id": "vid_ok", "title": "Good", "artist": "Artist", "provider": "youtube_music" },
                     { "title": "Missing id and query" },
-                    "not-an-object",
-                    { "query": "will_fail" }
+                    42,
+                    { "video_id": "vid_bad" }
                 ]
             }),
         )
         .expect("structural parse succeeds");
 
         let default_provider = parsed.default_provider;
-        let (resolved, failed) = resolve_batch_queue_items(parsed.items, |spec| {
-            if let Some(track) = try_build_fast_path_track_with_resolver(
-                spec,
-                default_provider,
-                |_| Ok(MusicProvider::YouTubeMusic),
-            )? {
-                return Ok(track);
-            }
-            Err("No matching song found".to_string())
-        })
-        .expect("partial success should return resolved tracks and failures");
+        let plan = plan_batch_queue_items(
+            parsed.items,
+            default_provider,
+            false,
+            false,
+            |_| panic!("no text items"),
+            |spec| {
+                if let Some(track) = try_build_fast_path_track_with_resolver(
+                    spec,
+                    default_provider,
+                    |_| Ok(MusicProvider::YouTubeMusic),
+                )? {
+                    return Ok(track);
+                }
+                Err("No matching song found".to_string())
+            },
+        );
 
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].video_id, "vid_ok");
-        assert_eq!(failed.len(), 3);
-        assert_eq!(failed[0].index, 1);
-        assert_eq!(failed[1].index, 2);
-        assert_eq!(failed[2].index, 3);
-        assert_eq!(failed[2].input, json!("will_fail"));
+        assert_eq!(plan.tracks.len(), 1);
+        assert_eq!(plan.tracks[0].video_id, "vid_ok");
+        assert_eq!(plan.failed.len(), 3);
+        assert_eq!(plan.failed[0].index, 1);
+        assert_eq!(plan.failed[1].index, 2);
+        assert_eq!(plan.failed[2].index, 3);
+        assert_eq!(plan.failed[2].input, json!("vid_bad"));
 
         let all_bad = parse_batch_queue_params(
             BatchQueueAction::Set,
@@ -5470,11 +6347,347 @@ mod tests {
             }),
         )
         .expect("structural parse succeeds");
-        let err = resolve_batch_queue_items(all_bad.items, |_| {
-            Err("unexpected".to_string())
-        })
-        .expect_err("all-failed batch must return Err");
-        assert!(err.contains("2 failed"));
+        let plan = plan_batch_queue_items(
+            all_bad.items,
+            None,
+            false,
+            false,
+            |_| panic!("no text items"),
+            |_| Err("unexpected".to_string()),
+        );
+        assert!(plan.tracks.is_empty() && plan.unmatched.is_empty());
+        assert!(all_failed_error(&plan.failed).contains("2 failed"));
+    }
+
+    fn rt(id: &str, title: &str, artist: &str) -> Track {
+        Track {
+            provider: MusicProvider::YouTubeMusic,
+            video_id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            artist_browse_id: None,
+            album: None,
+            album_browse_id: None,
+            duration_text: None,
+            duration_secs: Some(180.0),
+            thumbnail_url: None,
+            playlist_id: None,
+            set_video_id: None,
+            is_liked: false,
+        }
+    }
+
+    /// Fake resolver: scores a fixed candidate list per request with the
+    /// real matcher, no network.
+    fn fake_resolve(jobs: &[TextResolveJob]) -> Vec<Result<TrackResolution, String>> {
+        let catalog = vec![
+            rt("hive", "Hive", "Earl Sweatshirt"),
+            rt("norf", "Norf Norf", "Vince Staples"),
+            rt("helen", "Lord, You're Holy", "Helen Baylor"),
+            rt("hair_live", "Hair (Live)", "Graham Central Station"),
+            rt("tms", "TIME MOVING SLOW", "¥$"),
+        ];
+        jobs.iter()
+            .map(|job| {
+                if job.request.query.as_deref() == Some("boom") {
+                    return Err("network down".to_string());
+                }
+                let mut ranked = track_match::rank_tracks(
+                    &job.request,
+                    &catalog,
+                    track_match::CandidateSource::Songs,
+                );
+                let best = (ranked[0].confidence >= MatchConfidence::Weak).then(|| ranked.remove(0));
+                ranked.truncate(3);
+                Ok(TrackResolution {
+                    request: job.request.clone(),
+                    confidence: best.as_ref().map(|b| b.confidence).unwrap_or_default(),
+                    best,
+                    alternatives: ranked,
+                    searched: vec![format!("songs: {}", job.request.search_text())],
+                    error: None,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batch_queue_parses_text_item_shapes_and_flags() {
+        let parsed = parse_batch_queue_params(
+            BatchQueueAction::Set,
+            &json!({
+                "allow_weak": true,
+                "allow_versions": true,
+                "tracks": [
+                    "Vince Staples Norf Norf",
+                    { "artist": "Vince Staples", "title": "Norf Norf", "album": "Summertime '06" },
+                    { "query": "x", "allow_weak": false, "allow_versions": false },
+                    { "artist": "Only Artist" },
+                    "   ",
+                    { "query": "y", "allow_weak": "yes" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert!(parsed.allow_weak && parsed.allow_versions);
+        let s0 = parsed.items[0].as_ref().unwrap();
+        assert_eq!(s0.query.as_deref(), Some("Vince Staples Norf Norf"));
+        let s1 = parsed.items[1].as_ref().unwrap();
+        let req = spec_text_request(s1, true).unwrap();
+        assert_eq!(req.artist.as_deref(), Some("Vince Staples"));
+        assert_eq!(req.title.as_deref(), Some("Norf Norf"));
+        assert_eq!(req.album.as_deref(), Some("Summertime '06"));
+        assert!(req.allow_versions);
+        let s2 = parsed.items[2].as_ref().unwrap();
+        assert_eq!(s2.allow_weak, Some(false));
+        assert!(!spec_text_request(s2, true).unwrap().allow_versions);
+        assert!(parsed.items[3].is_err());
+        assert!(parsed.items[4].is_err());
+        assert!(parsed.items[5].is_err());
+
+        // video_id items stay on the trusted path even with title/artist.
+        let vid = parse_batch_queue_track_item(
+            0,
+            &json!({ "video_id": "abc", "title": "T", "artist": "A" }),
+        )
+        .unwrap();
+        assert!(spec_text_request(&vid, false).is_none());
+    }
+
+    #[test]
+    fn batch_queue_plan_splits_matched_and_unmatched_in_order() {
+        let parsed = parse_batch_queue_params(
+            BatchQueueAction::Set,
+            &json!({
+                "tracks": [
+                    { "video_id": "trusted", "title": "T", "artist": "A", "provider": "youtube_music" },
+                    { "artist": "Vince Staples", "title": "Norf Norf" },
+                    "Holy Other Yr Love",
+                    { "artist": "BADBADNOTGOOD", "title": "Time Moves Slow", "allow_weak": true },
+                    { "artist": "Graham Central Station", "title": "Hair" },
+                    { "artist": "Graham Central Station", "title": "Hair (Live)" },
+                    "Vince Staples Norf Norf",
+                    { "query": "boom" }
+                ]
+            }),
+        )
+        .unwrap();
+        let plan = plan_batch_queue_items(
+            parsed.items,
+            None,
+            parsed.allow_versions,
+            parsed.allow_weak,
+            fake_resolve,
+            |spec| {
+                try_build_fast_path_track_with_resolver(spec, None, |_| {
+                    Ok(MusicProvider::YouTubeMusic)
+                })?
+                .ok_or_else(|| "no".to_string())
+            },
+        );
+        let ids: Vec<&str> = plan.tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["trusted", "norf", "tms", "hair_live", "norf"]);
+        let matched: Vec<(usize, MatchConfidence, bool)> = plan
+            .matched
+            .iter()
+            .map(|m| (m.index, m.confidence, m.weak))
+            .collect();
+        assert_eq!(
+            matched,
+            vec![
+                (1, MatchConfidence::Exact, false),
+                (3, MatchConfidence::Weak, true),
+                (5, MatchConfidence::Exact, false),
+                (6, MatchConfidence::Exact, false),
+            ]
+        );
+        let unmatched: Vec<(usize, MatchConfidence)> = plan
+            .unmatched
+            .iter()
+            .map(|u| (u.index, u.resolution.confidence))
+            .collect();
+        // Holy Other: nothing plausible; GCS "Hair": only a live version.
+        assert_eq!(
+            unmatched,
+            vec![(2, MatchConfidence::None), (4, MatchConfidence::Version)]
+        );
+        assert_eq!(plan.failed.len(), 1);
+        assert_eq!(plan.failed[0].index, 7);
+        assert_eq!(plan.failed[0].error, "network down");
+
+        let mut response = json!({});
+        attach_batch_plan_json(&mut response, &plan);
+        assert_eq!(response["matched"][1]["weak"], json!(true));
+        assert_eq!(response["matched"][0]["artists"], json!(["Vince Staples"]));
+        assert!(response["matched"][0].get("weak").is_none());
+        assert_eq!(response["unmatched"][1]["confidence"], json!("version"));
+        assert_eq!(response["unmatched"][1]["best"]["video_id"], json!("hair_live"));
+        assert!(response["unmatched_note"].is_string());
+    }
+
+    #[test]
+    fn batch_queue_plan_version_accepted_with_allow_versions() {
+        let parsed = parse_batch_queue_params(
+            BatchQueueAction::AddMany,
+            &json!({
+                "allow_versions": true,
+                "tracks": [{ "artist": "Graham Central Station", "title": "Hair" }]
+            }),
+        )
+        .unwrap();
+        let plan = plan_batch_queue_items(
+            parsed.items,
+            None,
+            parsed.allow_versions,
+            parsed.allow_weak,
+            fake_resolve,
+            |_| Err("unused".to_string()),
+        );
+        assert_eq!(plan.tracks.len(), 1);
+        assert!(plan.unmatched.is_empty());
+    }
+
+    #[test]
+    fn batch_queue_different_version_is_not_queued_even_if_one_was_named() {
+        // Asked for a remix, only a live take exists: 'version', not queued.
+        let parsed = parse_batch_queue_params(
+            BatchQueueAction::AddMany,
+            &json!({ "tracks": [{ "artist": "Graham Central Station", "title": "Hair (Remix)" }] }),
+        )
+        .unwrap();
+        let plan = plan_batch_queue_items(parsed.items, None, false, false, fake_resolve, |_| {
+            Err("unused".to_string())
+        });
+        assert!(plan.tracks.is_empty());
+        assert_eq!(plan.unmatched[0].resolution.confidence, MatchConfidence::Version);
+    }
+
+    #[test]
+    fn batch_queue_artist_plus_query_uses_query_as_title() {
+        let spec = parse_batch_queue_track_item(
+            0,
+            &json!({ "artist": "Vince Staples", "query": "Norf Norf" }),
+        )
+        .unwrap();
+        let req = spec_text_request(&spec, false).unwrap();
+        assert_eq!(req.artist.as_deref(), Some("Vince Staples"));
+        assert_eq!(req.title.as_deref(), Some("Norf Norf"));
+        let (reqs, _) = parse_resolve_tracks_params(&json!({
+            "tracks": [{ "artist": "Teebs", "query": "Why Not" }]
+        }))
+        .unwrap();
+        assert_eq!(reqs[0].title.as_deref(), Some("Why Not"));
+    }
+
+    #[test]
+    fn batch_queue_start_index_is_remapped_onto_queued_tracks() {
+        let parsed = parse_batch_queue_params(
+            BatchQueueAction::Set,
+            &json!({
+                "start_index": 3,
+                "tracks": [
+                    "Holy Other Yr Love",
+                    { "artist": "Vince Staples", "title": "Norf Norf" },
+                    "Harto Falión evilgiane pray4me",
+                    "Holy Other Yr Love",
+                    { "artist": "Graham Central Station", "title": "Hair (Live)" },
+                    { "artist": "Earl Sweatshirt", "title": "Hive" }
+                ]
+            }),
+        )
+        .unwrap();
+        let plan = plan_batch_queue_items(parsed.items, None, false, false, fake_resolve, |_| {
+            Err("unused".to_string())
+        });
+        assert_eq!(plan.track_inputs, vec![1, 4, 5]);
+        // Input 3 was dropped: start at the next queued item (input 4).
+        assert_eq!(plan.remap_start_index(3), 1);
+        assert_eq!(plan.remap_start_index(4), 1);
+        assert_eq!(plan.remap_start_index(5), 2);
+        assert_eq!(plan.remap_start_index(0), 0);
+        assert_eq!(plan.remap_start_index(1), 0);
+        // Past the last queued item: clamp to the last one.
+        assert_eq!(plan.remap_start_index(99), 2);
+    }
+
+    #[test]
+    fn batch_queue_all_unmatched_reports_no_change() {
+        let parsed = parse_batch_queue_params(
+            BatchQueueAction::Set,
+            &json!({ "tracks": ["Holy Other Yr Love", "Harto Falión evilgiane pray4me"] }),
+        )
+        .unwrap();
+        let plan = plan_batch_queue_items(
+            parsed.items,
+            None,
+            false,
+            false,
+            fake_resolve,
+            |_| Err("unused".to_string()),
+        );
+        assert!(plan.tracks.is_empty());
+        assert_eq!(plan.unmatched.len(), 2);
+        let summary = json!({ "revision": 7, "queue_len": 3, "queue_index": 0, "now_playing": null });
+        let resp = batch_no_change_response("set", &plan, &summary);
+        assert_eq!(resp["queue_unchanged"], json!(true));
+        assert_eq!(resp["added_count"], json!(0));
+        assert_eq!(resp["revision"], json!(7));
+        assert_eq!(resp["unmatched"].as_array().unwrap().len(), 2);
+        assert!(resp["note"].as_str().unwrap().contains("not changed"));
+    }
+
+    #[test]
+    fn resolve_tracks_params_validation() {
+        assert!(parse_resolve_tracks_params(&json!({})).is_err());
+        assert!(parse_resolve_tracks_params(&json!({ "tracks": [] })).is_err());
+        assert!(parse_resolve_tracks_params(&json!({ "tracks": "x" })).is_err());
+        let too_many: Vec<Value> = (0..26).map(|i| json!(format!("song {i}"))).collect();
+        let err = parse_resolve_tracks_params(&json!({ "tracks": too_many })).unwrap_err();
+        assert!(err.contains("maximum of 25"), "{err}");
+        assert!(parse_resolve_tracks_params(&json!({ "tracks": [{ "artist": "A" }] })).is_err());
+        assert!(parse_resolve_tracks_params(&json!({ "tracks": [7] })).is_err());
+
+        let (reqs, provider) = parse_resolve_tracks_params(&json!({
+            "allow_versions": true,
+            "provider": "youtube_music",
+            "tracks": [
+                "Teebs Why Not",
+                { "artist": "Teebs", "title": "Why Not", "album": "Ardour" },
+                { "query": "Harrison Recently", "allow_versions": false }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(provider, Some(MusicProvider::YouTubeMusic));
+        assert_eq!(reqs[0].query.as_deref(), Some("Teebs Why Not"));
+        assert!(reqs[0].allow_versions);
+        assert_eq!(reqs[1].artist.as_deref(), Some("Teebs"));
+        assert_eq!(reqs[1].album.as_deref(), Some("Ardour"));
+        assert!(!reqs[2].allow_versions);
+    }
+
+    #[test]
+    fn resolve_tracks_json_shapes() {
+        let req = TrackRequest::from_artist_title("Vince Staples", "Norf Norf");
+        let res = fake_resolve(&[TextResolveJob { provider: None, request: req }])
+            .remove(0)
+            .unwrap();
+        let v = track_resolution_json(0, &res);
+        assert_eq!(v["confidence"], json!("exact"));
+        assert_eq!(v["best"]["video_id"], json!("norf"));
+        assert_eq!(v["best"]["source"], json!("songs"));
+        assert_eq!(v["best"]["confidence"], json!("exact"));
+        assert!(v["best"]["reasons"].is_array());
+        assert!(v["alternatives"].as_array().unwrap().len() <= 3);
+        assert_eq!(v["request"]["artist"], json!("Vince Staples"));
+        assert!(v.get("error").is_none());
+
+        let summary = confidence_summary_json([
+            MatchConfidence::Exact,
+            MatchConfidence::Exact,
+            MatchConfidence::Weak,
+            MatchConfidence::None,
+        ]);
+        assert_eq!(summary, json!({ "exact": 2, "version": 0, "weak": 1, "none": 1 }));
     }
 
     #[test]
@@ -5486,4 +6699,98 @@ mod tests {
         assert!(status.get("sync_offset_ms").is_none());
         assert!(status["active_outputs"].is_array());
     }
+
+    fn ipc_test_track(id: &str) -> Track {
+        Track {
+            provider: MusicProvider::YouTubeMusic,
+            video_id: id.to_string(),
+            title: format!("Title {id}"),
+            artist: "Artist".to_string(),
+            artist_browse_id: None,
+            album: None,
+            album_browse_id: None,
+            duration_text: None,
+            duration_secs: Some(180.0),
+            thumbnail_url: None,
+            playlist_id: None,
+            set_video_id: None,
+            is_liked: false,
+        }
+    }
+
+    fn ipc_test_state() -> AppState {
+        let mut state = AppState::new_with_theme_overrides(None, None);
+        state.is_demo_scene = true;
+        state.session_signals = crate::session_signals::SessionSignalsLog::in_memory();
+        state.active_tab = NavTab::Queue;
+        state
+    }
+
+    #[test]
+    fn queue_write_params_default_and_parse_labels() {
+        let defaults = parse_queue_write_params(&json!({ "action": "set" })).unwrap();
+        assert_eq!(
+            defaults,
+            QueueWriteParams {
+                expected_revision: None,
+                replace_current: false,
+                origin: QueueOrigin::Agent(None),
+            }
+        );
+        let full = parse_queue_write_params(&json!({
+            "expected_revision": 7,
+            "replace_current": true,
+            "source_label": "dj",
+            "agent": "ignored",
+        }))
+        .unwrap();
+        assert_eq!(full.expected_revision, Some(7));
+        assert!(full.replace_current);
+        assert_eq!(full.origin.label(), "agent:dj");
+        let alias = parse_queue_write_params(&json!({ "agent": "rebuild" })).unwrap();
+        assert_eq!(alias.origin.label(), "agent:rebuild");
+        assert!(parse_queue_write_params(&json!({ "expected_revision": -1 })).is_err());
+        assert!(parse_queue_write_params(&json!({ "expected_revision": "3" })).is_err());
+        assert!(parse_queue_write_params(&json!({ "replace_current": "yes" })).is_err());
+    }
+
+    #[test]
+    fn stale_expected_revision_is_rejected_with_queue_summary() {
+        let mut state = ipc_test_state();
+        state.play_tracks_from(vec![ipc_test_track("a"), ipc_test_track("b")], 0);
+        let current = state.queue_revision();
+        assert!(check_expected_revision(&state, None).is_ok());
+        assert!(check_expected_revision(&state, Some(current)).is_ok());
+
+        let queue_before: Vec<String> = state.queue.iter().map(|t| t.video_id.clone()).collect();
+        let err = check_expected_revision(&state, Some(current - 1)).unwrap_err();
+        assert!(err.starts_with(&format!(
+            "queue changed since you read it (expected revision {}, now {current})",
+            current - 1
+        )));
+        let summary_start = err.find("Current queue: ").unwrap() + "Current queue: ".len();
+        let summary: Value = serde_json::from_str(&err[summary_start..]).unwrap();
+        assert_eq!(summary["revision"], json!(current));
+        assert_eq!(summary["queue_len"], json!(2));
+        assert_eq!(summary["queue_index"], json!(0));
+        assert_eq!(summary["now_playing"]["video_id"], json!("a"));
+        let queue_after: Vec<String> = state.queue.iter().map(|t| t.video_id.clone()).collect();
+        assert_eq!(queue_before, queue_after);
+        assert_eq!(state.queue_revision(), current);
+
+        // A user action in between invalidates an agent's read.
+        state.enqueue_track(ipc_test_track("c"));
+        assert!(check_expected_revision(&state, Some(current)).is_err());
+    }
+
+    #[test]
+    fn protected_current_track_error_names_the_track() {
+        let mut state = ipc_test_state();
+        state.play_tracks_from(vec![ipc_test_track("a"), ipc_test_track("b")], 0);
+        let err = current_track_protected_error(&state, 0, "remove");
+        assert!(err.contains("'Title a' by Artist"));
+        assert!(err.contains("replace_current: true"));
+        assert!(err.contains("\"revision\""));
+    }
+
 }

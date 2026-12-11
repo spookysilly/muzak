@@ -32,8 +32,8 @@ use crate::now_playing::{
     NowPlayingController, NowPlayingMetadata, NowPlayingPlayback, NowPlayingSnapshot,
 };
 use crate::session_signals::{
-    QueueSource, REPLAY_COOLDOWN, REPLAY_RESTART_THRESHOLD_SECS, REPLAY_SEEK_BACK_THRESHOLD_SECS,
-    SessionSignalKind, SessionSignalsLog, classify_track_departure,
+    QueueOrigin, QueueSource, REPLAY_COOLDOWN, REPLAY_RESTART_THRESHOLD_SECS, REPLAY_SEEK_BACK_THRESHOLD_SECS,
+    SessionSignalKind, SessionSignalsLog, classify_track_departure, now_epoch_ms,
 };
 use crate::settings::{self, AppSettings};
 use crate::spotify::{SpotifyAuthSummary, SpotifyClient};
@@ -242,6 +242,46 @@ struct ProviderViewCache {
     history_seq: u64,
 }
 
+/// Per-entry provenance kept parallel to `AppState::queue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntryMeta {
+    pub origin: QueueOrigin,
+    /// Unix epoch milliseconds when the entry was added to the queue.
+    pub added_at_ms: u64,
+}
+
+impl QueueEntryMeta {
+    pub fn new(origin: QueueOrigin) -> Self {
+        Self {
+            origin,
+            added_at_ms: now_epoch_ms(),
+        }
+    }
+
+    pub const fn source(&self) -> QueueSource {
+        self.origin.source()
+    }
+}
+
+impl From<QueueSource> for QueueEntryMeta {
+    fn from(source: QueueSource) -> Self {
+        Self::new(source.into())
+    }
+}
+
+/// Result of an agent `set` that may have kept the playing track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueSetOutcome {
+    /// Number of new tracks placed in the queue.
+    pub added: usize,
+    /// The currently playing track was kept (not interrupted) and the new
+    /// tracks were placed around it.
+    pub kept_current: bool,
+    /// The new track list contained the playing track; that duplicate was
+    /// dropped instead of being queued twice.
+    pub deduped_current: bool,
+}
+
 pub struct AppState {
     // Navigation & Provider
     pub active_provider: MusicProvider,
@@ -299,8 +339,16 @@ pub struct AppState {
 
     // Queue & Playback
     pub queue: Vec<Track>,
-    pub queue_sources: Vec<QueueSource>,
+    /// Provenance of each queue entry; always the same length as `queue`.
+    pub queue_meta: Vec<QueueEntryMeta>,
     pub queue_index: Option<usize>,
+    /// Bumped on every change to the queue's contents or order, from any
+    /// source (UI, radio, IPC/MCP). Moving the current index alone (next,
+    /// previous, track ended, play_index) does not bump it. Agents echo it
+    /// back as `expected_revision` to detect concurrent changes. Only mutate
+    /// `queue`/`queue_meta` through the `*_queue_entries` helpers, which
+    /// bump it.
+    queue_revision: u64,
     pub current_track_source: Option<QueueSource>,
     pub shuffle_enabled: bool,
     pub repeat_mode: RepeatMode,
@@ -505,7 +553,8 @@ impl AppState {
             last_replay_signal_at: None,
 
             queue: Vec::new(),
-            queue_sources: Vec::new(),
+            queue_meta: Vec::new(),
+            queue_revision: 0,
             queue_index: None,
             current_track_source: None,
             shuffle_enabled: false,
@@ -1779,14 +1828,18 @@ impl AppState {
                             .map(|t| (t.provider, t.video_id.clone()))
                             .collect();
                         let mut new_urls = Vec::new();
+                        let mut new_tracks = Vec::new();
                         for track in up_next {
                             if !existing.contains(&(track.provider, track.video_id.clone())) {
                                 if let Some(ref url) = track.thumbnail_url {
                                     new_urls.push(url.clone());
                                 }
-                                self.queue.push(track);
-                                self.queue_sources.push(QueueSource::Radio);
+                                new_tracks.push(track);
                             }
+                        }
+                        if !new_tracks.is_empty() {
+                            let at = self.queue.len();
+                            self.insert_queue_entries(at, new_tracks, &QueueOrigin::Radio);
                         }
                         self.sync_current_track_source();
                         if !new_urls.is_empty() {
@@ -2734,7 +2787,7 @@ impl AppState {
         match &offer.target {
             ClipboardMediaTarget::Track { .. } => {
                 if let Some(track) = Self::clipboard_offer_track(&offer) {
-                    self.play_track_now(track);
+                    self.play_track_with_options_and_source(track, true, QueueOrigin::Clipboard);
                 }
             }
             ClipboardMediaTarget::Playlist {
@@ -2746,7 +2799,11 @@ impl AppState {
                 if let Some(playlist) = offer.playlist
                     && !playlist.tracks.is_empty()
                 {
-                    self.play_tracks_from(playlist.tracks, 0);
+                    self.play_tracks_from_with_source(
+                        playlist.tracks,
+                        0,
+                        QueueOrigin::Clipboard,
+                    );
                 } else {
                     let browse_id = match provider {
                         MusicProvider::Spotify => playlist_id.clone(),
@@ -2770,7 +2827,7 @@ impl AppState {
         };
         self.last_dismissed_clipboard_key = Some(offer.target.dedupe_key());
         if let Some(track) = Self::clipboard_offer_track(&offer) {
-            let started = self.play_next(track.clone());
+            let started = self.play_next_with_source(track.clone(), QueueOrigin::Clipboard);
             if !started {
                 self.show_toast(
                     "play-next",
@@ -2789,7 +2846,7 @@ impl AppState {
         };
         self.last_dismissed_clipboard_key = Some(offer.target.dedupe_key());
         if let Some(track) = Self::clipboard_offer_track(&offer) {
-            self.enqueue_track(track.clone());
+            self.enqueue_track_with_source(track.clone(), QueueOrigin::Clipboard);
             self.show_toast(
                 "add-queue",
                 "Added to queue",
@@ -4286,34 +4343,145 @@ impl AppState {
     fn sync_current_track_source(&mut self) {
         self.current_track_source = self
             .queue_index
-            .and_then(|idx| self.queue_sources.get(idx).copied());
-        debug_assert_eq!(self.queue.len(), self.queue_sources.len());
+            .and_then(|idx| self.queue_meta.get(idx).map(QueueEntryMeta::source));
+        debug_assert_eq!(self.queue.len(), self.queue_meta.len());
     }
 
     #[cfg(test)]
     pub(crate) fn assert_queue_sources_in_sync(&self) {
-        assert_eq!(self.queue.len(), self.queue_sources.len());
+        assert_eq!(self.queue.len(), self.queue_meta.len());
         assert_eq!(
             self.current_track_source,
             self.queue_index
-                .and_then(|idx| self.queue_sources.get(idx).copied())
+                .and_then(|idx| self.queue_meta.get(idx).map(QueueEntryMeta::source))
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_source_kinds(&self) -> Vec<QueueSource> {
+        self.queue_meta.iter().map(QueueEntryMeta::source).collect()
+    }
+
+    // ----- Queue revision & provenance -------------------------------------
+    //
+    // Every change to the queue's contents or order goes through one of the
+    // `*_queue_entries` helpers below. They keep `queue_meta` parallel to
+    // `queue` and bump `queue_revision`. Callers still own `queue_index`
+    // and must call `sync_current_track_source` afterwards.
+
+    pub fn queue_revision(&self) -> u64 {
+        self.queue_revision
+    }
+
+    fn bump_queue_revision(&mut self) {
+        self.queue_revision = self.queue_revision.wrapping_add(1);
+    }
+
+    /// Replaces every entry; returns the previous queue length.
+    fn replace_queue_entries(&mut self, tracks: Vec<Track>, origin: &QueueOrigin) -> usize {
+        let prev_len = self.queue.len();
+        let meta = QueueEntryMeta::new(origin.clone());
+        self.queue_meta = vec![meta; tracks.len()];
+        self.queue = tracks;
+        self.bump_queue_revision();
+        prev_len
+    }
+
+    fn insert_queue_entries(&mut self, at: usize, tracks: Vec<Track>, origin: &QueueOrigin) {
+        if tracks.is_empty() {
+            return;
+        }
+        let at = at.min(self.queue.len());
+        let meta = QueueEntryMeta::new(origin.clone());
+        let count = tracks.len();
+        self.queue.splice(at..at, tracks);
+        self.queue_meta
+            .splice(at..at, std::iter::repeat_n(meta, count));
+        self.bump_queue_revision();
+    }
+
+    fn remove_queue_entry(&mut self, index: usize) -> (Track, QueueEntryMeta) {
+        let track = self.queue.remove(index);
+        let meta = self.queue_meta.remove(index);
+        self.bump_queue_revision();
+        (track, meta)
+    }
+
+    fn truncate_queue_entries(&mut self, len: usize) {
+        if len >= self.queue.len() {
+            return;
+        }
+        self.queue.truncate(len);
+        self.queue_meta.truncate(len);
+        self.bump_queue_revision();
+    }
+
+    /// Where a UI-initiated play or enqueue came from, inferred from the
+    /// view the user is on (Liked Songs, history, a playlist or album page...).
+    fn ui_queue_origin(&self) -> QueueOrigin {
+        match self.active_tab {
+            NavTab::LikedSongs => QueueOrigin::Liked,
+            NavTab::History => QueueOrigin::History,
+            NavTab::Search => QueueOrigin::Search,
+            NavTab::Home => QueueOrigin::Home,
+            NavTab::Playlists => QueueOrigin::Playlist,
+            NavTab::Albums => QueueOrigin::Album,
+            NavTab::Artists => QueueOrigin::Artist,
+            NavTab::Collection => match self.active_collection_kind {
+                Some(BrowseKind::Album) => QueueOrigin::Album,
+                Some(BrowseKind::Artist) => QueueOrigin::Artist,
+                Some(BrowseKind::Playlist) => QueueOrigin::Playlist,
+                None => QueueOrigin::User,
+            },
+            NavTab::Queue => QueueOrigin::User,
+        }
+    }
+
+    /// Logs a `queue_replaced` session signal for a whole-queue change.
+    fn log_queue_replaced(&mut self, origin: &QueueOrigin, prev_len: usize, reason: &str) {
+        let track = self
+            .current_track()
+            .or_else(|| self.queue.first())
+            .cloned();
+        let new_len = self.queue.len();
+        let revision = self.queue_revision;
+        self.session_signals.record_queue_replaced(
+            track.as_ref(),
+            origin,
+            new_len,
+            prev_len,
+            revision,
+            reason,
+        );
+    }
+
+    /// True when a track is loaded and playing, buffering or paused: the
+    /// track agents must not replace or remove without `replace_current`.
+    pub fn has_active_current_track(&self) -> bool {
+        self.current_track().is_some()
+            && matches!(
+                self.playback.status,
+                PlaybackStatus::Playing | PlaybackStatus::Buffering | PlaybackStatus::Paused
+            )
+    }
+
     pub fn play_track_now(&mut self, track: Track) {
-        self.play_track_with_options_and_source(track, true, QueueSource::User);
+        let origin = self.ui_queue_origin();
+        self.play_track_with_options_and_source(track, true, origin);
     }
 
     pub fn play_track_with_options(&mut self, track: Track, populate_radio: bool) {
-        self.play_track_with_options_and_source(track, populate_radio, QueueSource::User);
+        let origin = self.ui_queue_origin();
+        self.play_track_with_options_and_source(track, populate_radio, origin);
     }
 
     pub fn play_track_with_options_and_source(
         &mut self,
         track: Track,
         populate_radio: bool,
-        source: QueueSource,
+        source: impl Into<QueueOrigin>,
     ) {
+        let origin = source.into();
         self.record_track_switch_or_replay(track.provider, &track.video_id, "track_switch", false);
         if let Some(ref url) = track.thumbnail_url {
             self.artwork.request_url_high(url);
@@ -4323,10 +4491,10 @@ impl AppState {
         let seed_playlist_id = track.playlist_id.clone();
         self.queue_seq = self.queue_seq.wrapping_add(1);
         let queue_seq = self.queue_seq;
-        self.queue = vec![track];
-        self.queue_sources = vec![source];
+        let prev_len = self.replace_queue_entries(vec![track], &origin);
         self.queue_index = Some(0);
         self.sync_current_track_source();
+        self.log_queue_replaced(&origin, prev_len, "play_track");
         self.start_playback_for_current();
 
         if populate_radio && !self.is_demo_scene {
@@ -4368,15 +4536,21 @@ impl AppState {
     }
 
     pub fn enqueue_track(&mut self, track: Track) -> usize {
-        self.enqueue_track_with_source(track, QueueSource::User)
+        let origin = self.ui_queue_origin();
+        self.enqueue_track_with_source(track, origin)
     }
 
-    pub fn enqueue_track_with_source(&mut self, track: Track, source: QueueSource) -> usize {
+    pub fn enqueue_track_with_source(
+        &mut self,
+        track: Track,
+        source: impl Into<QueueOrigin>,
+    ) -> usize {
+        let origin = source.into();
         if let Some(ref url) = track.thumbnail_url {
             self.artwork.request_url(url);
         }
-        self.queue.push(track);
-        self.queue_sources.push(source);
+        let at = self.queue.len();
+        self.insert_queue_entries(at, vec![track], &origin);
         self.sync_current_track_source();
         let idx = self.queue.len() - 1;
         if self.queue_index.is_some_and(|cur| cur + 1 == idx) {
@@ -4385,10 +4559,15 @@ impl AppState {
         idx
     }
 
-    pub fn enqueue_tracks_with_source(&mut self, tracks: Vec<Track>, source: QueueSource) -> usize {
+    pub fn enqueue_tracks_with_source(
+        &mut self,
+        tracks: Vec<Track>,
+        source: impl Into<QueueOrigin>,
+    ) -> usize {
         if tracks.is_empty() {
             return 0;
         }
+        let origin = source.into();
         let urls: Vec<String> = tracks
             .iter()
             .filter_map(|t| t.thumbnail_url.clone())
@@ -4398,8 +4577,7 @@ impl AppState {
         }
         let first_added_idx = self.queue.len();
         let added = tracks.len();
-        self.queue.extend(tracks);
-        self.queue_sources.extend(std::iter::repeat_n(source, added));
+        self.insert_queue_entries(first_added_idx, tracks, &origin);
         self.sync_current_track_source();
         if self.queue_index.is_some_and(|cur| cur + 1 == first_added_idx) {
             self.prefetch_next_track();
@@ -4408,10 +4586,12 @@ impl AppState {
     }
 
     pub fn play_next(&mut self, track: Track) -> bool {
-        self.play_next_with_source(track, QueueSource::User)
+        let origin = self.ui_queue_origin();
+        self.play_next_with_source(track, origin)
     }
 
-    pub fn play_next_with_source(&mut self, track: Track, source: QueueSource) -> bool {
+    pub fn play_next_with_source(&mut self, track: Track, source: impl Into<QueueOrigin>) -> bool {
+        let origin = source.into();
         let will_play_now = self.queue.is_empty() || self.queue_index.is_none();
         if let Some(ref url) = track.thumbnail_url {
             if will_play_now {
@@ -4421,18 +4601,16 @@ impl AppState {
             }
         }
         if self.queue.is_empty() {
-            self.play_track_with_options_and_source(track, true, source);
+            self.play_track_with_options_and_source(track, true, origin);
             true
         } else if let Some(cur) = self.queue_index {
             let insert_at = (cur + 1).min(self.queue.len());
-            self.queue.insert(insert_at, track);
-            self.queue_sources.insert(insert_at, source);
+            self.insert_queue_entries(insert_at, vec![track], &origin);
             self.sync_current_track_source();
             self.prefetch_next_track();
             false
         } else {
-            self.queue.insert(0, track);
-            self.queue_sources.insert(0, source);
+            self.insert_queue_entries(0, vec![track], &origin);
             self.sync_current_track_source();
             self.play_queue_index(0);
             true
@@ -4442,12 +4620,13 @@ impl AppState {
     pub fn play_next_many_with_source(
         &mut self,
         tracks: Vec<Track>,
-        source: QueueSource,
+        source: impl Into<QueueOrigin>,
         play_now: bool,
     ) -> usize {
         if tracks.is_empty() {
             return 0;
         }
+        let origin = source.into();
         if play_now && let Some(ref url) = tracks[0].thumbnail_url {
             self.artwork.request_url_high(url);
         }
@@ -4462,8 +4641,7 @@ impl AppState {
         let count = tracks.len();
         if self.queue.is_empty() {
             self.queue_seq = self.queue_seq.wrapping_add(1);
-            self.queue = tracks;
-            self.queue_sources = vec![source; count];
+            self.replace_queue_entries(tracks, &origin);
             if play_now {
                 self.queue_index = Some(0);
                 self.sync_current_track_source();
@@ -4475,9 +4653,7 @@ impl AppState {
             }
         } else if let Some(cur) = self.queue_index {
             let insert_at = (cur + 1).min(self.queue.len());
-            self.queue.splice(insert_at..insert_at, tracks);
-            self.queue_sources
-                .splice(insert_at..insert_at, std::iter::repeat_n(source, count));
+            self.insert_queue_entries(insert_at, tracks, &origin);
             self.sync_current_track_source();
             if play_now {
                 self.play_queue_index(insert_at);
@@ -4485,9 +4661,7 @@ impl AppState {
                 self.prefetch_next_track();
             }
         } else {
-            self.queue.splice(0..0, tracks);
-            self.queue_sources
-                .splice(0..0, std::iter::repeat_n(source, count));
+            self.insert_queue_entries(0, tracks, &origin);
             self.sync_current_track_source();
             if play_now {
                 self.play_queue_index(0);
@@ -4539,24 +4713,37 @@ impl AppState {
     }
 
     pub fn play_tracks_from(&mut self, tracks: Vec<Track>, start_index: usize) {
-        self.play_tracks_from_with_source(tracks, start_index, QueueSource::User);
+        let origin = self.ui_queue_origin();
+        self.play_tracks_from_with_source(tracks, start_index, origin);
     }
 
     pub fn play_tracks_from_with_source(
         &mut self,
         tracks: Vec<Track>,
         start_index: usize,
-        source: QueueSource,
+        source: impl Into<QueueOrigin>,
     ) {
-        self.set_queue_with_source(tracks, start_index, true, source);
+        self.set_queue_inner(tracks, start_index, true, source.into(), "play_tracks");
     }
 
+    #[allow(dead_code)]
     pub fn set_queue_with_source(
         &mut self,
         tracks: Vec<Track>,
         start_index: usize,
         play_now: bool,
-        source: QueueSource,
+        source: impl Into<QueueOrigin>,
+    ) {
+        self.set_queue_inner(tracks, start_index, play_now, source.into(), "set");
+    }
+
+    fn set_queue_inner(
+        &mut self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        play_now: bool,
+        origin: QueueOrigin,
+        reason: &str,
     ) {
         if tracks.is_empty() {
             return;
@@ -4584,22 +4771,96 @@ impl AppState {
                 false,
             );
             self.queue_seq = self.queue_seq.wrapping_add(1);
-            let count = tracks.len();
-            self.queue = tracks;
-            self.queue_sources = vec![source; count];
+            let prev_len = self.replace_queue_entries(tracks, &origin);
             self.queue_index = Some(idx);
             self.sync_current_track_source();
+            self.log_queue_replaced(&origin, prev_len, reason);
             self.start_playback_for_current();
             self.prefetch_next_track();
         } else {
             self.record_current_track_departure(false, false, "queue_replaced");
             self.queue_seq = self.queue_seq.wrapping_add(1);
-            let count = tracks.len();
-            self.queue = tracks;
-            self.queue_sources = vec![source; count];
+            let prev_len = self.replace_queue_entries(tracks, &origin);
             self.queue_index = Some(idx);
             self.sync_current_track_source();
+            self.log_queue_replaced(&origin, prev_len, reason);
             self.stop();
+        }
+    }
+
+    /// Agent-facing `set`. When a track is actively playing (or paused) and
+    /// `replace_current` is false, the playing track is kept and not
+    /// interrupted: the new queue becomes `tracks[..start_index]`, the
+    /// playing track, then `tracks[start_index..]`, with the queue index on
+    /// the playing track. If `tracks` contains the playing track, that
+    /// duplicate is dropped. `play_now` is ignored in that case. Otherwise
+    /// this behaves exactly like `set_queue_with_source`.
+    pub fn agent_set_queue(
+        &mut self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        play_now: bool,
+        origin: QueueOrigin,
+        replace_current: bool,
+    ) -> QueueSetOutcome {
+        if tracks.is_empty() {
+            return QueueSetOutcome {
+                added: 0,
+                kept_current: false,
+                deduped_current: false,
+            };
+        }
+        let current = self
+            .queue_index
+            .filter(|_| !replace_current && self.has_active_current_track())
+            .and_then(|idx| Some((self.queue.get(idx)?.clone(), self.queue_meta.get(idx)?.clone())));
+        let Some((current_track, current_meta)) = current else {
+            let added = tracks.len();
+            let clamped = start_index.min(added - 1);
+            self.set_queue_inner(tracks, clamped, play_now, origin, "set");
+            return QueueSetOutcome {
+                added,
+                kept_current: false,
+                deduped_current: false,
+            };
+        };
+
+        let mut tracks = tracks;
+        let mut insert_at = start_index.min(tracks.len());
+        let mut deduped_current = false;
+        if let Some(pos) = tracks.iter().position(|t| {
+            t.provider == current_track.provider && t.video_id == current_track.video_id
+        }) {
+            tracks.remove(pos);
+            if pos < insert_at {
+                insert_at -= 1;
+            }
+            deduped_current = true;
+        }
+        let added = tracks.len();
+        let urls: Vec<String> = tracks
+            .iter()
+            .filter_map(|t| t.thumbnail_url.clone())
+            .collect();
+        if !urls.is_empty() {
+            self.artwork.request_urls(urls);
+        }
+
+        self.queue_seq = self.queue_seq.wrapping_add(1);
+        let prev_len = self.replace_queue_entries(tracks, &origin);
+        // Re-insert the playing track with its original provenance.
+        self.queue.insert(insert_at, current_track);
+        self.queue_meta.insert(insert_at, current_meta);
+        self.queue_index = Some(insert_at);
+        self.pending_queue_prebuffer = None;
+        self.queue_end_rearm_done_for_track = None;
+        self.sync_current_track_source();
+        self.log_queue_replaced(&origin, prev_len, "set");
+        self.prefetch_next_track();
+        QueueSetOutcome {
+            added,
+            kept_current: true,
+            deduped_current,
         }
     }
 
@@ -4640,15 +4901,14 @@ impl AppState {
         } else {
             self.queue[index].duration_secs
         };
-        let removed_track = self.queue.remove(index);
-        let removed_source = self.queue_sources.remove(index);
+        let (removed_track, removed_meta) = self.remove_queue_entry(index);
         self.session_signals.record(
             SessionSignalKind::QueueRemoved,
             removed_track,
             played_secs,
             duration_secs,
             Some(reason),
-            Some(removed_source),
+            Some(removed_meta.source()),
         );
         if is_removing_current {
             self.last_departed_play_seq = self.current_play_seq;
@@ -4694,31 +4954,105 @@ impl AppState {
         }
     }
 
-    pub fn clear_upcoming_queue(&mut self) {
-        self.queue_seq = self.queue_seq.wrapping_add(1);
-        if let Some(cur) = self.queue_index {
-            if cur + 1 < self.queue.len() {
-                self.queue.truncate(cur + 1);
-                self.queue_sources.truncate(cur + 1);
-            }
-        } else {
-            self.queue.clear();
-            self.queue_sources.clear();
+    /// Moves the entry at `from` to position `to` (both indexes in the
+    /// current queue). The playing track keeps playing; `queue_index`
+    /// follows it. Returns false when either index is out of range.
+    pub fn move_queue_entry(&mut self, from: usize, to: usize) -> bool {
+        let len = self.queue.len();
+        if from >= len || to >= len {
+            return false;
         }
+        if from == to {
+            return true;
+        }
+        let track = self.queue.remove(from);
+        let meta = self.queue_meta.remove(from);
+        self.queue.insert(to, track);
+        self.queue_meta.insert(to, meta);
+        self.bump_queue_revision();
+        if let Some(cur) = self.queue_index {
+            let new_cur = if cur == from {
+                to
+            } else if from < cur && to >= cur {
+                cur - 1
+            } else if from > cur && to <= cur {
+                cur + 1
+            } else {
+                cur
+            };
+            self.queue_index = Some(new_cur);
+        }
+        self.queue_seq = self.queue_seq.wrapping_add(1);
         self.pending_queue_prebuffer = None;
         self.queue_end_rearm_done_for_track = None;
         self.sync_current_track_source();
+        self.prefetch_next_track();
+        true
     }
 
-    pub fn clear_entire_queue(&mut self) {
+    pub fn clear_upcoming_queue(&mut self) {
+        self.clear_upcoming_queue_with_origin(QueueOrigin::User);
+    }
+
+    pub fn clear_upcoming_queue_with_origin(&mut self, origin: impl Into<QueueOrigin>) {
+        let origin = origin.into();
+        let prev_len = self.queue.len();
+        let prev_revision = self.queue_revision;
         self.queue_seq = self.queue_seq.wrapping_add(1);
-        self.queue.clear();
-        self.queue_sources.clear();
+        let keep = self.queue_index.map_or(0, |cur| cur + 1);
+        self.truncate_queue_entries(keep);
+        self.pending_queue_prebuffer = None;
+        self.queue_end_rearm_done_for_track = None;
+        self.sync_current_track_source();
+        if self.queue_revision != prev_revision {
+            self.log_queue_replaced(&origin, prev_len, "clear_upcoming");
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_entire_queue(&mut self) {
+        self.clear_entire_queue_with_origin(QueueOrigin::User);
+    }
+
+    pub fn clear_entire_queue_with_origin(&mut self, origin: impl Into<QueueOrigin>) {
+        let origin = origin.into();
+        let prev_len = self.queue.len();
+        self.queue_seq = self.queue_seq.wrapping_add(1);
+        self.truncate_queue_entries(0);
         self.queue_index = None;
         self.current_track_source = None;
         self.pending_queue_prebuffer = None;
         self.queue_end_rearm_done_for_track = None;
         self.stop();
+        if prev_len > 0 {
+            self.log_queue_replaced(&origin, prev_len, "clear");
+        }
+    }
+
+    /// Clears every entry except the current one (the queue becomes just the
+    /// current track, which keeps playing). Used for agent `clear` with
+    /// `include_current` when the current track is protected.
+    pub fn clear_queue_keeping_current(&mut self, origin: impl Into<QueueOrigin>) {
+        let Some(cur) = self.queue_index.filter(|&cur| cur < self.queue.len()) else {
+            self.clear_entire_queue_with_origin(origin);
+            return;
+        };
+        let origin = origin.into();
+        let prev_len = self.queue.len();
+        if prev_len == 1 {
+            return;
+        }
+        self.queue_seq = self.queue_seq.wrapping_add(1);
+        self.queue.truncate(cur + 1);
+        self.queue_meta.truncate(cur + 1);
+        self.queue.drain(..cur);
+        self.queue_meta.drain(..cur);
+        self.bump_queue_revision();
+        self.queue_index = Some(0);
+        self.pending_queue_prebuffer = None;
+        self.queue_end_rearm_done_for_track = None;
+        self.sync_current_track_source();
+        self.log_queue_replaced(&origin, prev_len, "clear");
     }
 
     pub fn has_next_track(&self) -> bool {
@@ -4765,8 +5099,9 @@ impl AppState {
                 let span = (i - start + 1) as u64;
                 let j = start + (rng % span) as usize;
                 self.queue.swap(i, j);
-                self.queue_sources.swap(i, j);
+                self.queue_meta.swap(i, j);
             }
+            self.bump_queue_revision();
             self.queue_seq = self.queue_seq.wrapping_add(1);
             self.prefetch_next_track();
         }
@@ -6598,11 +6933,27 @@ impl AppState {
         self.rebuild_merged_history();
     }
 
+    #[allow(dead_code)]
     pub fn apply_external_collection(
         &mut self,
         detail: CollectionDetail,
         play: bool,
         start_index: usize,
+    ) {
+        self.apply_external_collection_with_origin(
+            detail,
+            play,
+            start_index,
+            QueueOrigin::Agent(None),
+        );
+    }
+
+    pub fn apply_external_collection_with_origin(
+        &mut self,
+        detail: CollectionDetail,
+        play: bool,
+        start_index: usize,
+        origin: QueueOrigin,
     ) {
         self.context_menu = None;
         self.hovered_share_target = None;
@@ -6629,7 +6980,7 @@ impl AppState {
         let urls = collect_collection_artwork(&detail);
         self.artwork.request_urls_high(urls);
         if play && !detail.tracks.is_empty() {
-            self.play_tracks_from_with_source(detail.tracks.clone(), start_index, QueueSource::Mcp);
+            self.play_tracks_from_with_source(detail.tracks.clone(), start_index, origin);
         } else if !play && detail.provider == MusicProvider::YouTubeMusic {
             self.prewarm_visible_tracks(detail.tracks.iter().map(|t| t.video_id.clone()));
         }
@@ -7549,8 +7900,7 @@ impl AppState {
             recently_played[3].clone(),
         ];
 
-        self.queue = mixed_queue;
-        self.queue_sources = vec![QueueSource::User; self.queue.len()];
+        self.replace_queue_entries(mixed_queue, &QueueOrigin::User);
         self.queue_index = Some(0);
         self.sync_current_track_source();
         self.playback = PlaybackSnapshot {
@@ -8067,8 +8417,7 @@ impl AppState {
     }
 
     fn seed_demo_playback(&mut self, tracks: Vec<Track>) {
-        self.queue = tracks;
-        self.queue_sources = vec![QueueSource::User; self.queue.len()];
+        self.replace_queue_entries(tracks, &QueueOrigin::User);
         self.queue_index = Some(0);
         self.sync_current_track_source();
         self.playback = PlaybackSnapshot {
@@ -8252,7 +8601,7 @@ impl AppState {
             self.queue
                 .iter()
                 .position(|t| t.provider == provider && t.video_id == video_id)
-                .and_then(|idx| self.queue_sources.get(idx).copied())
+                .and_then(|idx| self.queue_meta.get(idx).map(QueueEntryMeta::source))
         };
         let kind = if liked {
             SessionSignalKind::Liked
@@ -14649,7 +14998,7 @@ mod tests {
         assert!(state.handle_track_ended("t1"));
         assert_eq!(state.queue_index, Some(1));
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 1);
         assert_eq!(snap.signals[0].kind, SessionSignalKind::Completed);
         assert_eq!(snap.signals[0].track.video_id, "t1");
@@ -14661,7 +15010,7 @@ mod tests {
         state.playback.position_secs = 10.0;
         state.next_track();
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 2);
         assert_eq!(snap.signals[1].kind, SessionSignalKind::SkippedEarly);
         assert_eq!(snap.signals[1].track.video_id, "t2");
@@ -14686,7 +15035,7 @@ mod tests {
         state.playback.position_secs = 100.0;
         state.next_track();
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 2);
         assert_eq!(snap.signals[0].kind, SessionSignalKind::SkippedEarly);
         assert_eq!(snap.signals[0].track.video_id, "t1");
@@ -14714,7 +15063,7 @@ mod tests {
         state.prev_track();
         assert!(state.playback.position_secs <= f64::EPSILON);
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 1);
         assert_eq!(snap.signals[0].kind, SessionSignalKind::Replayed);
         assert_eq!(snap.signals[0].track.video_id, "t1");
@@ -14725,14 +15074,14 @@ mod tests {
         // Immediate backward seek within the 5-second cooldown must not emit a duplicate replay.
         state.playback.position_secs = 40.0;
         state.seek_to(10.0);
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 1);
 
         // Clearing cooldown allows the next large backward seek to record a seek_back replay.
         state.last_replay_signal_at = None;
         state.playback.position_secs = 50.0;
         state.seek_to(20.0);
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 2);
         assert_eq!(snap.signals[1].kind, SessionSignalKind::Replayed);
         assert_eq!(snap.signals[1].track.video_id, "t1");
@@ -14761,7 +15110,7 @@ mod tests {
         let epoch = state.provider_epoch(MusicProvider::YouTubeMusic);
         state.apply_external_like_for(MusicProvider::YouTubeMusic, epoch, "unknown-track", true);
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 3);
 
         assert_eq!(snap.signals[0].kind, SessionSignalKind::Liked);
@@ -14811,7 +15160,7 @@ mod tests {
             Some("t4")
         );
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 3);
 
         assert_eq!(snap.signals[0].kind, SessionSignalKind::QueueRemoved);
@@ -14858,7 +15207,7 @@ mod tests {
         state.playback.position_secs = 200.0;
         assert!(state.handle_track_ended("t1"));
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 3);
         assert_eq!(snap.signals[0].kind, SessionSignalKind::Completed);
         assert_eq!(snap.signals[1].kind, SessionSignalKind::Replayed);
@@ -14879,7 +15228,7 @@ mod tests {
         assert!(state.handle_track_ended("dup1"));
         assert_eq!(state.queue_index, Some(1));
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 1);
         assert_eq!(snap.signals[0].kind, SessionSignalKind::Completed);
         assert_eq!(snap.signals[0].reason.as_deref(), Some("ended"));
@@ -14900,7 +15249,7 @@ mod tests {
         state.playback.position_secs = 60.0;
         state.seek_to(10.0);
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 1);
         assert_eq!(snap.signals[0].kind, SessionSignalKind::Replayed);
         assert_eq!(snap.signals[0].reason.as_deref(), Some("same_track"));
@@ -14926,12 +15275,12 @@ mod tests {
 
         state.play_track_with_options_and_source(t1.clone(), false, QueueSource::Mcp);
         state.assert_queue_sources_in_sync();
-        assert_eq!(state.queue_sources, vec![QueueSource::Mcp]);
+        assert_eq!(state.queue_source_kinds(), vec![QueueSource::Mcp]);
         assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
 
         assert_eq!(state.enqueue_track_with_source(t2.clone(), QueueSource::User), 1);
         state.assert_queue_sources_in_sync();
-        assert_eq!(state.queue_sources, vec![QueueSource::Mcp, QueueSource::User]);
+        assert_eq!(state.queue_source_kinds(), vec![QueueSource::Mcp, QueueSource::User]);
 
         assert_eq!(state.enqueue_tracks_with_source(Vec::new(), QueueSource::Mcp), 0);
         assert_eq!(
@@ -14940,7 +15289,7 @@ mod tests {
         );
         state.assert_queue_sources_in_sync();
         assert_eq!(
-            state.queue_sources,
+            state.queue_source_kinds(),
             vec![
                 QueueSource::Mcp,
                 QueueSource::User,
@@ -14952,7 +15301,7 @@ mod tests {
         assert!(!state.play_next_with_source(t5.clone(), QueueSource::User));
         state.assert_queue_sources_in_sync();
         assert_eq!(
-            state.queue_sources,
+            state.queue_source_kinds(),
             vec![
                 QueueSource::Mcp,
                 QueueSource::User,
@@ -14970,7 +15319,7 @@ mod tests {
         assert_eq!(state.queue_index, Some(0));
         assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
         assert_eq!(
-            state.queue_sources,
+            state.queue_source_kinds(),
             vec![
                 QueueSource::Mcp,
                 QueueSource::Mcp,
@@ -15002,9 +15351,9 @@ mod tests {
             .expect("send UpNextLoaded");
         assert!(state.poll(&mut tx));
         state.assert_queue_sources_in_sync();
-        let len = state.queue_sources.len();
-        assert_eq!(state.queue_sources[len - 2], QueueSource::Radio);
-        assert_eq!(state.queue_sources[len - 1], QueueSource::Radio);
+        let len = state.queue_meta.len();
+        assert_eq!(state.queue_meta[len - 2].source(), QueueSource::Radio);
+        assert_eq!(state.queue_meta[len - 1].source(), QueueSource::Radio);
 
         // Remove before queue_index (index 0 while current is 1).
         state.remove_from_queue(0);
@@ -15026,17 +15375,17 @@ mod tests {
         assert_eq!(state.queue[0].video_id, "t9");
         assert_eq!(state.current_track_source, Some(QueueSource::User));
 
-        // clear_upcoming_queue truncates queue and queue_sources together.
+        // clear_upcoming_queue truncates queue and queue_meta together.
         state.clear_upcoming_queue();
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue.len(), 1);
-        assert_eq!(state.queue_sources, vec![QueueSource::User]);
+        assert_eq!(state.queue_source_kinds(), vec![QueueSource::User]);
 
         // clear_entire_queue empties everything.
         state.clear_entire_queue();
         state.assert_queue_sources_in_sync();
         assert!(state.queue.is_empty());
-        assert!(state.queue_sources.is_empty());
+        assert!(state.queue_meta.is_empty());
         assert_eq!(state.queue_index, None);
         assert_eq!(state.current_track_source, None);
 
@@ -15048,7 +15397,7 @@ mod tests {
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, None);
         assert_eq!(state.current_track_source, None);
-        assert_eq!(state.queue_sources, vec![QueueSource::Mcp, QueueSource::Mcp]);
+        assert_eq!(state.queue_source_kinds(), vec![QueueSource::Mcp, QueueSource::Mcp]);
 
         // play_next_many_with_source when queue_index is None and play_now: true.
         assert_eq!(
@@ -15059,7 +15408,7 @@ mod tests {
         assert_eq!(state.queue_index, Some(0));
         assert_eq!(state.current_track_source, Some(QueueSource::User));
         assert_eq!(
-            state.queue_sources,
+            state.queue_source_kinds(),
             vec![QueueSource::User, QueueSource::Mcp, QueueSource::Mcp]
         );
 
@@ -15174,7 +15523,7 @@ mod tests {
         state.remove_from_queue(4);
         state.assert_queue_sources_in_sync();
 
-        let snap = state.session_signals.query(None, None, None);
+        let snap = listening_signals_snapshot(&state);
         assert_eq!(snap.signals.len(), 10);
 
         assert_eq!(snap.signals[0].kind, SessionSignalKind::Replayed);
@@ -15312,7 +15661,10 @@ mod tests {
         let t0 = Instant::now();
 
         state.queue = vec![make_track("playingNow1", "Playing Now")];
-        state.queue_sources = vec![QueueSource::User];
+        state.queue_meta = vec![QueueSource::User]
+            .into_iter()
+            .map(QueueEntryMeta::from)
+            .collect();
         state.queue_index = Some(0);
 
         state.set_hover_prebuffer_state(
@@ -15389,7 +15741,10 @@ mod tests {
             make_track("curTrack001", "Current"),
             make_track("nextTrack02", "Next"),
         ];
-        state.queue_sources = vec![QueueSource::User, QueueSource::User];
+        state.queue_meta = vec![QueueSource::User, QueueSource::User]
+            .into_iter()
+            .map(QueueEntryMeta::from)
+            .collect();
         state.queue_index = Some(0);
         state.playback.provider = MusicProvider::YouTubeMusic;
         state.playback.track_id = Some("curTrack001".to_string());
@@ -15473,7 +15828,10 @@ mod tests {
             make_track("curTrack001", "Current"),
             make_track("nextTrack02", "Next"),
         ];
-        state.queue_sources = vec![QueueSource::User, QueueSource::User];
+        state.queue_meta = vec![QueueSource::User, QueueSource::User]
+            .into_iter()
+            .map(QueueEntryMeta::from)
+            .collect();
         state.queue_index = Some(0);
         state.playback.provider = MusicProvider::YouTubeMusic;
         state.playback.track_id = Some("curTrack001".to_string());
@@ -15558,7 +15916,10 @@ mod tests {
                 make_track("curTrack001", "Current"),
                 make_track("nextTrack02", "Next"),
             ];
-            state.queue_sources = vec![QueueSource::User, QueueSource::User];
+            state.queue_meta = vec![QueueSource::User, QueueSource::User]
+            .into_iter()
+            .map(QueueEntryMeta::from)
+            .collect();
             state.queue_index = Some(0);
             state.playback.provider = MusicProvider::YouTubeMusic;
             state.playback.track_id = Some("curTrack001".to_string());
@@ -15702,19 +16063,22 @@ mod tests {
         let mut state = test_state();
         let make = |id: &str| make_track_for(MusicProvider::YouTubeMusic, id, &format!("Track {id}"));
         state.queue = vec![make("a"), make("b"), make("c"), make("d"), make("e")];
-        state.queue_sources = vec![
+        state.queue_meta = vec![
             QueueSource::User,
             QueueSource::Mcp,
             QueueSource::Radio,
             QueueSource::User,
             QueueSource::Mcp,
-        ];
+        ]
+            .into_iter()
+            .map(QueueEntryMeta::from)
+            .collect();
         state.queue_index = Some(1);
         state.sync_current_track_source();
 
         let before_pairs: Vec<(String, QueueSource)> = state.queue[2..]
             .iter()
-            .zip(state.queue_sources[2..].iter().copied())
+            .zip(state.queue_source_kinds()[2..].to_vec())
             .map(|(t, s)| (t.video_id.clone(), s))
             .collect();
 
@@ -15723,12 +16087,12 @@ mod tests {
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue[0].video_id, "a");
         assert_eq!(state.queue[1].video_id, "b");
-        assert_eq!(state.queue_sources[0], QueueSource::User);
-        assert_eq!(state.queue_sources[1], QueueSource::Mcp);
+        assert_eq!(state.queue_meta[0].source(), QueueSource::User);
+        assert_eq!(state.queue_meta[1].source(), QueueSource::Mcp);
 
         let mut after_pairs: Vec<(String, QueueSource)> = state.queue[2..]
             .iter()
-            .zip(state.queue_sources[2..].iter().copied())
+            .zip(state.queue_source_kinds()[2..].to_vec())
             .map(|(t, s)| (t.video_id.clone(), s))
             .collect();
         let mut expected = before_pairs;
@@ -15745,7 +16109,10 @@ mod tests {
         let mut state = test_state();
         let make = |id: &str| make_track_for(MusicProvider::YouTubeMusic, id, &format!("Track {id}"));
         state.queue = vec![make("t1"), make("t2")];
-        state.queue_sources = vec![QueueSource::User, QueueSource::User];
+        state.queue_meta = vec![QueueSource::User, QueueSource::User]
+            .into_iter()
+            .map(QueueEntryMeta::from)
+            .collect();
         state.queue_index = Some(1);
 
         assert_eq!(state.repeat_mode, RepeatMode::Off);
@@ -15771,4 +16138,305 @@ mod tests {
         assert!(state.handle_track_ended("t2"));
         assert_eq!(state.playback.status, PlaybackStatus::Ended);
     }
+
+    /// Session signals excluding `queue_replaced` bookkeeping rows.
+    fn listening_signals_snapshot(
+        state: &AppState,
+    ) -> crate::session_signals::SessionSignalsSnapshot {
+        let kinds: Vec<SessionSignalKind> = SessionSignalKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| *kind != SessionSignalKind::QueueReplaced)
+            .collect();
+        state.session_signals.query(None, None, Some(&kinds))
+    }
+
+    fn queue_ids(state: &AppState) -> Vec<String> {
+        state.queue.iter().map(|t| t.video_id.clone()).collect()
+    }
+
+    fn queue_labels(state: &AppState) -> Vec<String> {
+        state.queue_meta.iter().map(|m| m.origin.label()).collect()
+    }
+
+    fn tracks(ids: &[&str]) -> Vec<Track> {
+        ids.iter().map(|id| make_track(id, &format!("Track {id}"))).collect()
+    }
+
+    fn queue_replaced_signals(state: &AppState) -> Vec<crate::session_signals::SessionSignal> {
+        state
+            .session_signals
+            .query(None, Some(200), Some(&[SessionSignalKind::QueueReplaced]))
+            .signals
+    }
+
+    #[test]
+    fn queue_revision_bumps_on_content_changes_but_not_index_moves() {
+        let mut state = test_state();
+        let mut last = state.queue_revision();
+        let mut expect_bump = |state: &AppState, what: &str| {
+            let now = state.queue_revision();
+            assert!(now > last, "{what} should bump revision ({last} -> {now})");
+            last = now;
+        };
+
+        state.play_tracks_from(tracks(&["a", "b", "c"]), 0);
+        expect_bump(&state, "play_tracks_from");
+        state.enqueue_track(make_track("d", "D"));
+        expect_bump(&state, "enqueue_track");
+        state.enqueue_tracks_with_source(tracks(&["e", "f"]), QueueOrigin::agent(Some("dj")));
+        expect_bump(&state, "enqueue_tracks_with_source");
+        state.play_next(make_track("g", "G"));
+        expect_bump(&state, "play_next");
+        state.play_next_many_with_source(tracks(&["h", "i"]), QueueSource::Mcp, false);
+        expect_bump(&state, "play_next_many_with_source");
+        state.move_queue_entry(5, 1);
+        expect_bump(&state, "move_queue_entry");
+        state.remove_from_queue(4);
+        expect_bump(&state, "remove_from_queue");
+        state.shuffle_enabled = false;
+        state.toggle_shuffle();
+        expect_bump(&state, "toggle_shuffle");
+        let shuffled_rev = state.queue_revision();
+        state.toggle_shuffle();
+        assert_eq!(state.queue_revision(), shuffled_rev, "un-shuffle keeps order");
+        state.set_queue_with_source(tracks(&["s1", "s2"]), 0, true, QueueSource::Mcp);
+        expect_bump(&state, "set_queue_with_source");
+        state.play_track_with_options(make_track("p", "P"), false);
+        expect_bump(&state, "play_track_with_options");
+        state.enqueue_tracks_with_source(tracks(&["x", "y", "z"]), QueueSource::User);
+        expect_bump(&state, "enqueue_tracks_with_source");
+
+        // Index-only changes do not bump.
+        let before = state.queue_revision();
+        state.next_track();
+        state.play_queue_index(3);
+        state.prev_track();
+        let current_id = state.current_track().unwrap().video_id.clone();
+        state.handle_track_ended(&current_id);
+        assert_eq!(state.queue_revision(), before);
+
+        state.play_queue_index(1);
+        state.clear_upcoming_queue();
+        let mut last = before;
+        assert!(state.queue_revision() > last);
+        last = state.queue_revision();
+        state.clear_upcoming_queue();
+        assert_eq!(state.queue_revision(), last, "no-op clear keeps revision");
+        state.clear_queue_keeping_current(QueueOrigin::agent(None));
+        assert!(state.queue_revision() > last);
+        last = state.queue_revision();
+        state.clear_entire_queue();
+        assert!(state.queue_revision() > last);
+        state.assert_queue_sources_in_sync();
+    }
+
+    #[test]
+    fn queue_provenance_tracks_origin_and_added_at_through_mutations() {
+        let mut state = test_state();
+        state.active_tab = NavTab::LikedSongs;
+        let before_ms = now_epoch_ms();
+        state.play_tracks_from(tracks(&["l1", "l2", "l3"]), 0);
+        assert_eq!(queue_labels(&state), vec!["liked"; 3]);
+        assert!(state.queue_meta.iter().all(|m| m.added_at_ms >= before_ms));
+
+        state.enqueue_tracks_with_source(tracks(&["a1", "a2"]), QueueOrigin::agent(Some("dj")));
+        state.play_next_many_with_source(
+            tracks(&["n1"]),
+            QueueOrigin::agent(Some("  discovery\n")),
+            false,
+        );
+        assert_eq!(
+            queue_labels(&state),
+            vec!["liked", "agent:discovery", "liked", "liked", "agent:dj", "agent:dj"]
+        );
+        assert_eq!(state.queue_meta[1].source(), QueueSource::Mcp);
+
+        // Move carries metadata with the track and keeps the index on the
+        // playing track.
+        assert!(state.move_queue_entry(5, 0));
+        assert_eq!(queue_ids(&state), vec!["a2", "l1", "n1", "l2", "l3", "a1"]);
+        assert_eq!(queue_labels(&state)[0], "agent:dj");
+        assert_eq!(state.queue_index, Some(1));
+        assert_eq!(state.current_track().unwrap().video_id, "l1");
+        assert!(state.move_queue_entry(1, 4));
+        assert_eq!(state.queue_index, Some(4));
+        assert_eq!(state.current_track().unwrap().video_id, "l1");
+        assert!(!state.move_queue_entry(0, 99));
+        state.assert_queue_sources_in_sync();
+
+        // Remove keeps meta aligned.
+        state.remove_from_queue(0);
+        assert_eq!(queue_ids(&state), vec!["n1", "l2", "l3", "l1", "a1"]);
+        assert_eq!(
+            queue_labels(&state),
+            vec!["agent:discovery", "liked", "liked", "liked", "agent:dj"]
+        );
+        assert_eq!(state.queue_index, Some(3));
+
+        // Shuffle keeps (track, meta) pairs together.
+        let pairs_before: HashSet<(String, String)> = queue_ids(&state)
+            .into_iter()
+            .zip(queue_labels(&state))
+            .collect();
+        state.queue_index = Some(0);
+        state.sync_current_track_source();
+        state.shuffle_enabled = false;
+        state.toggle_shuffle();
+        let pairs_after: HashSet<(String, String)> = queue_ids(&state)
+            .into_iter()
+            .zip(queue_labels(&state))
+            .collect();
+        assert_eq!(pairs_before, pairs_after);
+        state.assert_queue_sources_in_sync();
+
+        // UI origin follows the open collection kind.
+        state.active_tab = NavTab::Collection;
+        state.active_collection_kind = Some(BrowseKind::Album);
+        state.play_tracks_from(tracks(&["al1"]), 0);
+        assert_eq!(queue_labels(&state), vec!["album"]);
+        state.active_tab = NavTab::History;
+        state.enqueue_track(make_track("h1", "H1"));
+        assert_eq!(queue_labels(&state), vec!["album", "history"]);
+    }
+
+    #[test]
+    fn agent_set_keeps_playing_track_unless_replace_current() {
+        let mut state = test_state();
+        state.active_tab = NavTab::Queue;
+        state.play_tracks_from(tracks(&["old1", "cur", "old2"]), 1);
+        state.playback.status = PlaybackStatus::Playing;
+        assert!(state.has_active_current_track());
+        let rev = state.queue_revision();
+
+        let outcome = state.agent_set_queue(
+            tracks(&["n1", "n2", "n3"]),
+            0,
+            true,
+            QueueOrigin::agent(Some("dj")),
+            false,
+        );
+        assert!(outcome.kept_current);
+        assert!(!outcome.deduped_current);
+        assert_eq!(outcome.added, 3);
+        assert_eq!(queue_ids(&state), vec!["cur", "n1", "n2", "n3"]);
+        assert_eq!(state.queue_index, Some(0));
+        assert_eq!(state.current_track().unwrap().video_id, "cur");
+        assert_eq!(state.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            queue_labels(&state),
+            vec!["user", "agent:dj", "agent:dj", "agent:dj"],
+            "the kept track keeps its original provenance"
+        );
+        assert!(state.queue_revision() > rev);
+        state.assert_queue_sources_in_sync();
+
+        // start_index places the playing track there; a duplicate of the
+        // playing track in the new list is dropped.
+        let outcome = state.agent_set_queue(
+            tracks(&["p1", "cur", "p2", "p3"]),
+            2,
+            true,
+            QueueOrigin::agent(None),
+            false,
+        );
+        assert!(outcome.kept_current);
+        assert!(outcome.deduped_current);
+        assert_eq!(outcome.added, 3);
+        assert_eq!(queue_ids(&state), vec!["p1", "cur", "p2", "p3"]);
+        assert_eq!(state.queue_index, Some(1));
+
+        // Paused also counts as protected.
+        state.playback.status = PlaybackStatus::Paused;
+        let outcome =
+            state.agent_set_queue(tracks(&["q1"]), 0, true, QueueOrigin::agent(None), false);
+        assert!(outcome.kept_current);
+        assert_eq!(queue_ids(&state), vec!["cur", "q1"]);
+
+        // replace_current replaces the playing track.
+        state.playback.status = PlaybackStatus::Playing;
+        let outcome =
+            state.agent_set_queue(tracks(&["r1", "r2"]), 1, true, QueueOrigin::agent(None), true);
+        assert!(!outcome.kept_current);
+        assert_eq!(queue_ids(&state), vec!["r1", "r2"]);
+        assert_eq!(state.current_track().unwrap().video_id, "r2");
+
+        // Nothing playing: set behaves as before.
+        state.playback.status = PlaybackStatus::Stopped;
+        let outcome =
+            state.agent_set_queue(tracks(&["s1", "s2"]), 5, true, QueueOrigin::agent(None), false);
+        assert!(!outcome.kept_current);
+        assert_eq!(queue_ids(&state), vec!["s1", "s2"]);
+        assert_eq!(state.queue_index, Some(1));
+        state.assert_queue_sources_in_sync();
+    }
+
+    #[test]
+    fn clear_queue_keeping_current_leaves_only_the_playing_track() {
+        let mut state = test_state();
+        state.active_tab = NavTab::Queue;
+        state.play_tracks_from(tracks(&["a", "b", "c", "d"]), 2);
+        state.clear_queue_keeping_current(QueueOrigin::agent(Some("dj")));
+        assert_eq!(queue_ids(&state), vec!["c"]);
+        assert_eq!(state.queue_index, Some(0));
+        assert_eq!(queue_labels(&state), vec!["user"]);
+        state.assert_queue_sources_in_sync();
+
+        // Current is the last entry: everything before it is dropped too.
+        state.enqueue_tracks_with_source(tracks(&["e"]), QueueSource::User);
+        state.move_queue_entry(0, 1);
+        assert_eq!(state.queue_index, Some(1));
+        let rev = state.queue_revision();
+        state.clear_queue_keeping_current(QueueOrigin::agent(None));
+        assert_eq!(queue_ids(&state), vec!["c"]);
+        assert!(state.queue_revision() > rev);
+    }
+
+    #[test]
+    fn whole_queue_replacements_are_logged_as_session_signals() {
+        let mut state = test_state();
+        state.active_tab = NavTab::LikedSongs;
+        state.play_tracks_from(tracks(&["l1", "l2", "l3"]), 1);
+        state.enqueue_tracks_with_source(tracks(&["a1", "a2"]), QueueOrigin::agent(Some("dj")));
+        state.active_tab = NavTab::History;
+        state.play_tracks_from(tracks(&["h1"]), 0);
+        state.set_queue_with_source(tracks(&["s1", "s2"]), 0, true, QueueOrigin::agent(Some("dj")));
+        state.clear_upcoming_queue();
+        state.clear_entire_queue_with_origin(QueueOrigin::agent(None));
+        // Clearing an empty queue logs nothing.
+        state.clear_entire_queue();
+
+        let signals = queue_replaced_signals(&state);
+        let summary: Vec<(String, String, u64, u64)> = signals
+            .iter()
+            .map(|sig| {
+                let change = sig.queue_change.as_ref().expect("queue_change");
+                (
+                    sig.reason.clone().unwrap_or_default(),
+                    change.origin.clone(),
+                    change.new_len,
+                    change.prev_len,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("play_tracks".to_string(), "liked".to_string(), 3, 0),
+                ("play_tracks".to_string(), "history".to_string(), 1, 5),
+                ("set".to_string(), "agent:dj".to_string(), 2, 1),
+                ("clear_upcoming".to_string(), "user".to_string(), 1, 2),
+                ("clear".to_string(), "agent".to_string(), 0, 1),
+            ]
+        );
+        assert_eq!(signals[0].track.video_id, "l2", "track is the new current");
+        assert_eq!(signals[2].queued_by, Some(QueueSource::Mcp));
+        assert!(signals[4].track.video_id.is_empty());
+        let revisions: Vec<u64> = signals
+            .iter()
+            .map(|s| s.queue_change.as_ref().unwrap().revision)
+            .collect();
+        assert!(revisions.windows(2).all(|w| w[0] < w[1]));
+    }
+
 }

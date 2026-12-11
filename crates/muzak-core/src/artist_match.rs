@@ -95,7 +95,7 @@ pub fn artist_key_matches_query(key: &str, norm_query: &str) -> bool {
             .any(|word| word.starts_with(norm_query))
 }
 
-fn split_bracketed_groups_tagged(raw: &str) -> Vec<(&str, bool)> {
+pub(crate) fn split_bracketed_groups_tagged(raw: &str) -> Vec<(&str, bool)> {
     let mut groups = Vec::new();
     let mut start = 0usize;
     let bytes = raw.as_bytes();
@@ -306,6 +306,22 @@ fn staged_artist_credits(raw: &str) -> StagedArtistCredits {
         strong_with_comma,
         weak,
     }
+}
+
+/// Split a credit string ("A, B & C feat. D") into display-cased artist
+/// names, without normalizing them.
+pub fn split_artist_credits(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for credit in staged_artist_credits(raw).weak {
+        let trimmed = credit.trim();
+        if !trimmed.is_empty() && !out.iter().any(|seen| seen == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.is_empty() && !raw.trim().is_empty() {
+        out.push(raw.trim().to_string());
+    }
+    out
 }
 
 pub fn artist_match_keys(raw: &str) -> Vec<String> {

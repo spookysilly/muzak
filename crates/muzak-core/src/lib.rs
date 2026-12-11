@@ -8,3 +8,4 @@ pub mod innertube;
 pub mod ios_player;
 pub mod models;
 pub mod spotify;
+pub mod track_match;

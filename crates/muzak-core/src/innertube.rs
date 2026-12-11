@@ -37,6 +37,8 @@ const WEB_REMIX_CLIENT_NAME_ID: &str = "67";
 const MAX_LIKED_PAGES: usize = 50;
 const MAX_LIBRARY_SHELF_PAGES: usize = 20;
 const MAX_COLLECTION_PAGES: usize = 25;
+/// InnerTube `params` for the YouTube Music "Videos" search chip.
+const VIDEOS_SEARCH_PARAMS: &str = "EgWKAQIQAWoKEAMQBBAJEAoQBQ%3D%3D";
 
 pub const YTM_SESSION_EXPIRED_ERROR: &str =
     "Your YouTube Music session has expired. Sign in again to restore your library.";
@@ -210,6 +212,30 @@ impl InnerTubeClient {
 
         let resp = self.post_endpoint("search", Value::Object(payload))?;
         Ok(parse_search_response(trimmed, filter, &resp))
+    }
+
+    /// Video-only search (the "Videos" chip). Results are parsed as tracks;
+    /// video titles often carry "Artist - Title (Official Video)" and the
+    /// artist field may be an uploader channel.
+    pub fn search_videos(&self, query: &str) -> Result<Vec<Track>, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resp = self.post_endpoint(
+            "search",
+            json!({ "query": trimmed, "params": VIDEOS_SEARCH_PARAMS }),
+        )?;
+        Ok(parse_search_response(trimmed, SearchFilter::Songs, &resp).songs)
+    }
+
+    /// Browse a collection without following continuations (one request).
+    /// Used for an artist's "all songs" playlist when only the first page
+    /// is needed.
+    pub fn browse_collection_first_page(&self, browse_id: &str) -> Result<CollectionDetail, String> {
+        let browse_id = normalize_artist_browse_id(browse_id);
+        let resp = self.post_endpoint("browse", json!({ "browseId": browse_id }))?;
+        Ok(parse_collection_response(browse_id, &resp))
     }
 
     pub fn browse_collection(&self, browse_id: &str) -> Result<CollectionDetail, String> {

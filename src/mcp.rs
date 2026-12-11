@@ -4,13 +4,14 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, choosing the Mac's audio output (speakers, headphones, AirPods) via list_outputs/set_outputs, 10-band equalizer, search, single and batch queue management via queue_modify set/add_many/play_next_many, library, creating and managing playlists, listening history, persistent listening signals (get_session_signals), pre-aggregated DJ taste profiles (get_taste_profile), collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
+const SERVER_INSTRUCTIONS: &str = "Controls the live Muzak desktop app across both YouTube Music and Spotify (provider switching, playback, choosing the Mac's audio output (speakers, headphones, AirPods) via list_outputs/set_outputs, 10-band equalizer, search, track matching via resolve_tracks (returns exact/version/weak/none confidence; queue_modify only queues confident text matches and returns the rest in 'unmatched'), artist-scoped search (search with artist), single and batch queue management via queue_modify set/add_many/play_next_many (pass expected_revision from queue_get), library, creating and managing playlists, listening history, persistent listening signals (get_session_signals), pre-aggregated DJ taste profiles (get_taste_profile), collections, likes, navigation, and OpenCode themes). Automatically launches the Muzak app if it is not running, while playlist tools can also run standalone when the app is not open.";
 
 const KNOWN_TOOLS: &[&str] = &[
     "get_status",
     "set_provider",
     "playback_control",
     "search",
+    "resolve_tracks",
     "play_track",
     "queue_get",
     "queue_modify",
@@ -283,11 +284,35 @@ fn provider_property_schema() -> Value {
     })
 }
 
+fn expected_revision_property_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optimistic concurrency guard: pass the 'revision' from your last queue_get (or previous queue write). If the queue changed since (the user, radio or another agent job edited it), the call is rejected without changes and the error includes the current revision, length, index and now playing; re-read with queue_get and retry. Radio/autoplay appending tracks (for example ~1s after a play_track) also changes the revision, so a quick re-read and retry is normal."
+    })
+}
+
+fn source_label_property_schema() -> Value {
+    json!({
+        "type": "string",
+        "maxLength": 48,
+        "description": "Short label for who is writing (for example 'dj' or 'discovery-rebuild'). Tracks you add show source 'agent:<label>' in queue_get, and queue replacements are logged with it in get_session_signals. Defaults to 'agent'. Alias: 'agent'."
+    })
+}
+
+fn replace_current_property_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Allow this write to replace, remove or interrupt the currently playing (or paused) track. Without it, 'set' keeps the playing track and places the new tracks around it (response kept_current: true), 'remove' of the playing index is rejected, and 'clear' with include_current keeps the playing track."
+    })
+}
+
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "get_status",
-            "description": "Get live Muzak app status snapshot (is_authenticated, youtube_music_authenticated, active_provider, spotify_authenticated, connected_providers, now_playing including now_playing.provider, playback including playback.codec and playback.bitrate_kbps, queue_len, queue_index, active_tab, theme_id, theme_name, theme_mode, audio_quality, eq, active_outputs).",
+            "description": "Get live Muzak app status snapshot (is_authenticated, youtube_music_authenticated, active_provider, spotify_authenticated, connected_providers, now_playing including now_playing.provider, playback including playback.codec and playback.bitrate_kbps, queue_len, queue_index, queue_revision, active_tab, theme_id, theme_name, theme_mode, audio_quality, eq, active_outputs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -340,13 +365,24 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search",
-            "description": "Search YouTube Music and Spotify for songs, albums, artists, or playlists (automatically pools across all connected services when provider is omitted).",
+            "description": "Search YouTube Music and Spotify for songs, albums, artists, or playlists (automatically pools across all connected services when provider is omitted). Results are raw search hits, not verified matches. Pass 'artist' to get only that artist's tracks (YouTube Music; query then narrows by title and is optional). To turn 'Artist - Title' ideas into tracks, use resolve_tracks instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search query string."
+                        "description": "Search query string. Required unless 'artist' is given; with 'artist' it is a title to look for."
+                    },
+                    "artist": {
+                        "type": "string",
+                        "description": "Artist-scoped search: return tracks credited to this exact artist (from their artist page plus credited song hits), best title match first when query is given. Returns {artist, tracks, searched}. YouTube Music only."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 30,
+                        "description": "With 'artist': maximum tracks to return."
                     },
                     "filter": {
                         "type": "string",
@@ -360,13 +396,48 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Show search results in the app UI."
                     },
                     "provider": provider_property_schema()
+                }
+            }
+        }),
+        json!({
+            "name": "resolve_tracks",
+            "description": "Match 'artist + title' ideas to real tracks before queueing. Each item is a string ('Artist Title') or {artist, title, album?, query?, allow_versions?}; {artist, title} is more reliable than free text. Returns per item: confidence ('exact' = right artist and title; 'version' = right song but a live/remix/cover/edit/slowed version you didn't ask for; 'weak' = partial, e.g. different artist or similar title; 'none' = nothing plausible), best {video_id, title, artists, album, duration_secs, confidence, score, reasons, source}, up to 3 alternatives, and the searches tried; plus a summary count per confidence. Queue the best video_id of exact (or acceptable version) items; treat weak/none as not found. Max 25 items per call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tracks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 25,
+                        "items": {
+                            "type": ["object", "string"],
+                            "properties": {
+                                "artist": { "type": "string", "description": "Artist name." },
+                                "title": { "type": "string", "description": "Track title." },
+                                "album": { "type": "string", "description": "Optional album, used as a tie-breaker." },
+                                "query": { "type": "string", "description": "Free text when artist/title are unknown (also accepted as a plain string item)." },
+                                "allow_versions": { "type": "boolean", "description": "Treat live/remix/cover/edit versions as exact for this item." }
+                            }
+                        },
+                        "description": "1-25 items: plain strings or {artist, title, album?, query?, allow_versions?} objects."
+                    },
+                    "allow_versions": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Default allow_versions for every item."
+                    },
+                    "provider": {
+                        "type": "string",
+                        "enum": ["youtube_music", "spotify"],
+                        "description": "Service to resolve on. Defaults to YouTube Music, or Spotify when it is the only connected service (Spotify matching uses song search only)."
+                    }
                 },
-                "required": ["query"]
+                "required": ["tracks"]
             }
         }),
         json!({
             "name": "play_track",
-            "description": "Immediately play a track by YouTube Music video_id, Spotify track ID/URI/URL, or by searching with query (automatically pools across all connected services when provider is omitted).",
+            "description": "Immediately play a track by YouTube Music video_id, Spotify track ID/URI/URL, or by text ({artist, title} or query), matched like resolve_tracks: only an 'exact' match (or 'version' with allow_versions) plays; otherwise nothing changes and the response has played: false with 'unmatched' {request, confidence, best, alternatives}. Pass allow_weak: true to play the best weak match anyway. This is an explicit 'play now': it replaces the whole queue and the playing track (no replace_current needed). To add without interrupting, use queue_modify play_next_many or add_many instead. Returns revision, queue_len and previous_queue_len.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -376,20 +447,44 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Search query to find and immediately play the top matching song; provide either video_id or query."
+                        "description": "Search text for the song to play (video_id, query, or artist + title)."
+                    },
+                    "artist": {
+                        "type": "string",
+                        "description": "Artist name (with title); more reliable than query."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Track title (with artist)."
+                    },
+                    "album": {
+                        "type": "string",
+                        "description": "Optional album tie-breaker."
+                    },
+                    "allow_versions": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Accept a live/remix/cover/edit version as the match."
+                    },
+                    "allow_weak": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Play the best weak match instead of returning it in 'unmatched'."
                     },
                     "populate_radio": {
                         "type": "boolean",
                         "default": true,
                         "description": "Load the Up Next radio queue after starting playback."
                     },
-                    "provider": provider_property_schema()
+                    "provider": provider_property_schema(),
+                    "expected_revision": expected_revision_property_schema(),
+                    "source_label": source_label_property_schema()
                 }
             }
         }),
         json!({
             "name": "queue_get",
-            "description": "Return the current playback queue tracks (including provider and queued_by) and active queue_index.",
+            "description": "Return the current playback queue: revision (pass it as expected_revision on your next queue write), queue_index, queue_len, current_protected (true when a track is playing or paused, so writes keep it unless replace_current is set), and tracks with index, is_current, provider, video_id, title, artist, album, duration, is_liked, queued_by ('user', 'mcp', 'radio'), source (who added it: 'user', 'liked', 'history', 'playlist', 'album', 'artist', 'search', 'home', 'clipboard', 'radio', 'agent' or 'agent:<label>') and added_at_ms. The revision changes on every content or order change from any source; moving to the next/previous track does not change it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -397,13 +492,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "queue_modify",
-            "description": "Modify the playback queue by adding one or many tracks (add, add_many), inserting tracks up next (play_next_many), replacing the queue atomically (set), playing a queue index, removing an item, or clearing tracks.",
+            "description": "Modify the playback queue by adding one or many tracks (add, add_many), inserting tracks up next (play_next_many), replacing the queue atomically (set), playing a queue index, removing an item, moving an item (move), or clearing tracks. Text items (query, plain strings, or {artist, title}) are run through the same matcher as resolve_tracks: only 'exact' matches (and 'version' when the item asks for a version or allow_versions is set) are queued, each reported in 'matched' {index, video_id, title, artists, confidence}; weaker items are NOT queued and come back in 'unmatched' {index, request, confidence, best, alternatives} (pass allow_weak: true to queue weak matches, flagged weak: true). If nothing matched, the queue is left unchanged (queue_unchanged: true). video_id items are trusted as given; 'failed' lists invalid items and real errors. Prefer resolve_tracks first, or pass {artist, title}. Every action accepts expected_revision (from your last queue_get; rejected without changes if the queue changed), source_label (recorded as source 'agent:<label>'), and replace_current. The currently playing track is protected: unless replace_current is true, 'set' keeps it playing and places the new tracks around it (kept_current: true), 'remove' of its index is rejected, and 'clear' with include_current keeps it. Every response includes the new revision.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["add", "add_many", "play_next_many", "set", "play_index", "remove", "clear"],
+                        "enum": ["add", "add_many", "play_next_many", "set", "play_index", "remove", "move", "clear"],
                         "description": "Queue action to perform."
                     },
                     "video_id": {
@@ -412,7 +507,29 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Search query for a song to enqueue (for action 'add')."
+                        "description": "Search text for a song to enqueue (for action 'add'); matched with confidence like resolve_tracks."
+                    },
+                    "artist": {
+                        "type": "string",
+                        "description": "For action 'add' without video_id: artist name (with title), more reliable than query."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "For action 'add' without video_id: track title (with artist)."
+                    },
+                    "album": {
+                        "type": "string",
+                        "description": "For action 'add': optional album tie-breaker."
+                    },
+                    "allow_versions": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Queue live/remix/cover/edit versions of text items too (default for every item in 'tracks')."
+                    },
+                    "allow_weak": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Queue 'weak' text matches instead of returning them in 'unmatched' (flagged weak: true). Default for every item in 'tracks'."
                     },
                     "provider": {
                         "type": "string",
@@ -424,7 +541,7 @@ fn tool_definitions() -> Vec<Value> {
                         "minItems": 1,
                         "maxItems": 50,
                         "items": {
-                            "type": "object",
+                            "type": ["object", "string"],
                             "properties": {
                                 "video_id": {
                                     "type": "string",
@@ -432,7 +549,15 @@ fn tool_definitions() -> Vec<Value> {
                                 },
                                 "query": {
                                     "type": "string",
-                                    "description": "Search query for a song when video_id is omitted."
+                                    "description": "Search text for a song when video_id is omitted (a plain string item works too). Matched with confidence; see 'unmatched'."
+                                },
+                                "allow_versions": {
+                                    "type": "boolean",
+                                    "description": "Per-item override of allow_versions."
+                                },
+                                "allow_weak": {
+                                    "type": "boolean",
+                                    "description": "Per-item override of allow_weak."
                                 },
                                 "provider": {
                                     "type": "string",
@@ -441,11 +566,11 @@ fn tool_definitions() -> Vec<Value> {
                                 },
                                 "title": {
                                     "type": "string",
-                                    "description": "Track title; providing video_id, title, and artist constructs the track directly without network lookup."
+                                    "description": "Track title. With video_id and artist: builds the track directly without lookup. Without video_id: {artist, title} is resolved with confidence."
                                 },
                                 "artist": {
                                     "type": "string",
-                                    "description": "Track artist; providing video_id, title, and artist constructs the track directly without network lookup."
+                                    "description": "Track artist. With video_id and title: builds the track directly without lookup. Without video_id: {artist, title} is resolved with confidence."
                                 },
                                 "album": {
                                     "type": "string",
@@ -466,28 +591,45 @@ fn tool_definitions() -> Vec<Value> {
                                 }
                             }
                         },
-                        "description": "Batch of 1-50 track specifications (for actions 'add_many', 'play_next_many', and 'set')."
+                        "description": "Batch of 1-50 items for 'add_many', 'play_next_many' and 'set': {video_id} (trusted), {artist, title, album?}, {query}, or a plain search string. Matched order is preserved."
                     },
                     "play_now": {
                         "type": "boolean",
-                        "description": "Start playing immediately after updating the queue (defaults to true for 'set' and false for 'add_many' and 'play_next_many')."
+                        "description": "Start playing immediately after updating the queue (defaults to true for 'set' and false for 'add_many' and 'play_next_many'). On 'set' this only applies when nothing is playing or replace_current is true. An explicit true on add_many/play_next_many interrupts the playing track but keeps it in the queue."
                     },
                     "start_index": {
                         "type": "integer",
                         "minimum": 0,
                         "default": 0,
-                        "description": "Zero-based index in the new queue to start playback from on action 'set'."
+                        "description": "Zero-based index in the new queue to start playback from on action 'set'. When the playing track is kept, it is placed at this position and the tracks from here on follow it."
                     },
                     "index": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Zero-based queue index (for actions 'play_index' and 'remove')."
+                        "description": "Zero-based queue index (for actions 'play_index' and 'remove'; also accepted as the source index for 'move')."
+                    },
+                    "from": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "For action 'move': zero-based index of the entry to move."
+                    },
+                    "to": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "For action 'move': zero-based destination index in the current queue. The playing track keeps playing; queue_index follows it."
                     },
                     "include_current": {
                         "type": "boolean",
                         "default": false,
-                        "description": "For action 'clear': if true, clears the entire queue and stops playback; if false, clears upcoming tracks only."
-                    }
+                        "description": "For action 'clear': if true, clears the entire queue (a playing or paused track is kept unless replace_current is true; when nothing is playing, playback stops); if false, clears upcoming tracks only."
+                    },
+                    "expected_revision": expected_revision_property_schema(),
+                    "source_label": source_label_property_schema(),
+                    "agent": {
+                        "type": "string",
+                        "description": "Alias for source_label."
+                    },
+                    "replace_current": replace_current_property_schema()
                 },
                 "required": ["action"]
             }
@@ -688,7 +830,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_session_signals",
-            "description": "Fetch timestamped listening signals persisted in SQLite across app restarts (likes/unlikes, early/mid skips, full completions, replays, and queue removals) with cumulative summary counts, queued_by provenance ('user', 'mcp', 'radio'), scope ('session' vs 'all'), and incremental since_id or since_ms cursors for DJ and queue-steering workflows.",
+            "description": "Fetch timestamped listening signals persisted in SQLite across app restarts (likes/unlikes, early/mid skips, full completions, replays, queue removals, and queue_replaced events) with cumulative summary counts, queued_by provenance ('user', 'mcp', 'radio'), scope ('session' vs 'all'), and incremental since_id or since_ms cursors for DJ and queue-steering workflows. A queue_replaced signal is logged whenever the whole queue is replaced (set, playing from Liked Songs/history/a playlist/an album, play_track, clear); it has reason ('set', 'play_tracks', 'play_track', 'clear', 'clear_upcoming'), track (the first/current track of the new queue, or null) and queue_change {source (for example 'liked', 'history', 'user' or 'agent:<label>'), new_len, prev_len, revision}, so you can see who swapped the queue and when.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -719,7 +861,7 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "items": {
                             "type": "string",
-                            "enum": ["liked", "unliked", "completed", "skipped_early", "skipped_mid", "replayed", "queue_removed"]
+                            "enum": ["liked", "unliked", "completed", "skipped_early", "skipped_mid", "replayed", "queue_removed", "queue_replaced"]
                         },
                         "description": "Optional filter limiting returned signals to specific event kinds."
                     }
@@ -759,7 +901,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "open_collection",
-            "description": "Open an album, playlist, or artist collection by browse_id (YouTube Music browse ID or Spotify URI/URL/ID) and optionally start playback.",
+            "description": "Open an album, playlist, or artist collection by browse_id (YouTube Music browse ID or Spotify URI/URL/ID) and optionally start playback. With play: true this explicitly replaces the whole queue and the playing track; expected_revision guards it. Returns revision.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -787,7 +929,9 @@ fn tool_definitions() -> Vec<Value> {
                         "minimum": 0,
                         "default": 0,
                         "description": "Zero-based track index to start playing when play is true."
-                    }
+                    },
+                    "expected_revision": expected_revision_property_schema(),
+                    "source_label": source_label_property_schema()
                 },
                 "required": ["browse_id"]
             }
@@ -1185,6 +1329,7 @@ mod tests {
                 "set",
                 "play_index",
                 "remove",
+                "move",
                 "clear"
             ])
         );
@@ -1299,7 +1444,8 @@ mod tests {
                 "skipped_early",
                 "skipped_mid",
                 "replayed",
-                "queue_removed"
+                "queue_removed",
+                "queue_replaced"
             ])
         );
         assert!(get_session_signals["inputSchema"]["required"].is_null());
@@ -1360,6 +1506,45 @@ mod tests {
     }
 
     #[test]
+    fn resolve_tracks_and_search_artist_schema() {
+        let defs = tool_definitions();
+        assert!(SERVER_INSTRUCTIONS.contains("resolve_tracks"));
+        let resolve = defs.iter().find(|d| d["name"] == "resolve_tracks").unwrap();
+        let schema = &resolve["inputSchema"];
+        assert_eq!(schema["required"], json!(["tracks"]));
+        assert_eq!(schema["properties"]["tracks"]["maxItems"], json!(25));
+        for key in ["artist", "title", "album", "query", "allow_versions"] {
+            assert!(schema["properties"]["tracks"]["items"]["properties"][key].is_object(), "{key}");
+        }
+        let desc = resolve["description"].as_str().unwrap();
+        for word in ["exact", "version", "weak", "none"] {
+            assert!(desc.contains(word), "{word}");
+        }
+
+        let search = defs.iter().find(|d| d["name"] == "search").unwrap();
+        assert_eq!(search["inputSchema"]["properties"]["artist"]["type"], json!("string"));
+        assert!(search["inputSchema"]["required"].is_null());
+
+        assert_eq!(
+            schema["properties"]["tracks"]["items"]["type"],
+            json!(["object", "string"])
+        );
+        let play_track = defs.iter().find(|d| d["name"] == "play_track").unwrap();
+        for key in ["artist", "title", "allow_weak", "allow_versions"] {
+            assert!(play_track["inputSchema"]["properties"][key].is_object(), "{key}");
+        }
+        let queue_modify = defs.iter().find(|d| d["name"] == "queue_modify").unwrap();
+        let props = &queue_modify["inputSchema"]["properties"];
+        assert_eq!(props["tracks"]["items"]["type"], json!(["object", "string"]));
+        assert!(props["expected_revision"]["description"].as_str().unwrap().contains("Radio"));
+        assert_eq!(props["allow_weak"]["type"], json!("boolean"));
+        assert_eq!(props["allow_versions"]["type"], json!("boolean"));
+        assert_eq!(props["tracks"]["items"]["properties"]["allow_weak"]["type"], json!("boolean"));
+        let qdesc = queue_modify["description"].as_str().unwrap();
+        assert!(qdesc.contains("unmatched") && qdesc.contains("resolve_tracks"));
+    }
+
+    #[test]
     fn jsonrpc_tools_list_roundtrip_exposes_playlist_and_output_tools() {
         let req = json!({
             "jsonrpc": "2.0",
@@ -1413,4 +1598,39 @@ mod tests {
         assert!(instructions.contains("Muzak"));
         assert!(instructions.contains("YouTube Music"));
     }
+
+    #[test]
+    fn queue_write_tools_expose_revision_provenance_and_protection_params() {
+        let defs = tool_definitions();
+        let find = |name: &str| defs.iter().find(|d| d["name"] == name).unwrap().clone();
+        let queue_modify = find("queue_modify");
+        let props = &queue_modify["inputSchema"]["properties"];
+        assert_eq!(props["expected_revision"]["type"], json!("integer"));
+        assert_eq!(props["expected_revision"]["minimum"], json!(0));
+        assert_eq!(props["source_label"]["type"], json!("string"));
+        assert_eq!(props["agent"]["type"], json!("string"));
+        assert_eq!(props["replace_current"]["type"], json!("boolean"));
+        assert_eq!(props["replace_current"]["default"], json!(false));
+        assert_eq!(props["from"]["type"], json!("integer"));
+        assert_eq!(props["to"]["type"], json!("integer"));
+        assert_eq!(queue_modify["inputSchema"]["required"], json!(["action"]));
+        let desc = queue_modify["description"].as_str().unwrap();
+        assert!(desc.contains("expected_revision"));
+        assert!(desc.contains("replace_current"));
+
+        for name in ["play_track", "open_collection"] {
+            let def = find(name);
+            let props = &def["inputSchema"]["properties"];
+            assert_eq!(props["expected_revision"]["type"], json!("integer"), "{name}");
+            assert_eq!(props["source_label"]["type"], json!("string"), "{name}");
+        }
+        let queue_get = find("queue_get");
+        let desc = queue_get["description"].as_str().unwrap();
+        for field in ["revision", "source", "added_at_ms", "current_protected"] {
+            assert!(desc.contains(field), "queue_get description mentions {field}");
+        }
+        let status = find("get_status");
+        assert!(status["description"].as_str().unwrap().contains("queue_revision"));
+    }
+
 }

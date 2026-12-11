@@ -47,12 +47,56 @@ CREATE TABLE IF NOT EXISTS session_signals (
     played_secs REAL,
     completion_ratio REAL,
     reason TEXT,
-    queued_by TEXT
+    queued_by TEXT,
+    queue_origin TEXT,
+    queue_len INTEGER,
+    prev_queue_len INTEGER,
+    queue_revision INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_signals_session_id ON session_signals(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_signals_ts ON session_signals(timestamp_ms);
 CREATE INDEX IF NOT EXISTS idx_signals_track ON session_signals(provider, video_id, timestamp_ms);
 ";
+
+/// Columns added after the first release of the signals table. Databases
+/// created by older builds lack them; `migrate_schema` adds them in place so
+/// existing rows keep parsing (the new columns are NULL for old rows).
+const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("queue_origin", "TEXT"),
+    ("queue_len", "INTEGER"),
+    ("prev_queue_len", "INTEGER"),
+    ("queue_revision", "INTEGER"),
+];
+
+fn migrate_schema(conn: &Connection) -> Result<(), String> {
+    let mut existing = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(session_signals)")
+            .map_err(|err| format!("failed to read session_signals schema: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|err| format!("failed to read session_signals columns: {err}"))?;
+        for name in rows.flatten() {
+            existing.push(name);
+        }
+    }
+    for (column, ty) in ADDED_COLUMNS {
+        if existing.iter().any(|name| name.eq_ignore_ascii_case(column)) {
+            continue;
+        }
+        if let Err(err) = conn.execute_batch(&format!(
+            "ALTER TABLE session_signals ADD COLUMN {column} {ty};"
+        )) {
+            // Another process (the app vs. the MCP server) may have added
+            // it between our schema read and the ALTER.
+            if !err.to_string().to_ascii_lowercase().contains("duplicate column name") {
+                return Err(format!("failed to add session_signals.{column}: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionSignalKind {
@@ -63,6 +107,10 @@ pub enum SessionSignalKind {
     SkippedMid,
     Replayed,
     QueueRemoved,
+    /// The whole queue was replaced (set, play from Liked Songs / history /
+    /// a playlist / an album, play a single track, clear). Carries a
+    /// [`QueueChange`] with who did it and the before/after sizes.
+    QueueReplaced,
 }
 
 impl SessionSignalKind {
@@ -74,6 +122,7 @@ impl SessionSignalKind {
         Self::SkippedMid,
         Self::Replayed,
         Self::QueueRemoved,
+        Self::QueueReplaced,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -85,6 +134,7 @@ impl SessionSignalKind {
             Self::SkippedMid => "skipped_mid",
             Self::Replayed => "replayed",
             Self::QueueRemoved => "queue_removed",
+            Self::QueueReplaced => "queue_replaced",
         }
     }
 
@@ -97,6 +147,7 @@ impl SessionSignalKind {
             "skipped_mid" => Ok(Self::SkippedMid),
             "replayed" => Ok(Self::Replayed),
             "queue_removed" => Ok(Self::QueueRemoved),
+            "queue_replaced" => Ok(Self::QueueReplaced),
             _ => {
                 let valid = Self::ALL
                     .iter()
@@ -135,6 +186,121 @@ impl QueueSource {
             _ => None,
         }
     }
+}
+
+/// Maximum length of an agent label in `agent:<label>` origins.
+pub const MAX_AGENT_LABEL_LEN: usize = 48;
+
+/// Fine-grained provenance of a queue entry or a queue replacement.
+///
+/// `QueueSource` stays the coarse, persisted `queued_by` value (user / mcp /
+/// radio) that taste-profile feedback is computed from; `QueueOrigin` adds
+/// where in the app (or which agent) a track came from. Serialized as
+/// `user`, `liked`, `history`, `playlist`, `album`, `artist`, `search`,
+/// `home`, `clipboard`, `radio`, `agent` or `agent:<label>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QueueOrigin {
+    User,
+    Liked,
+    History,
+    Playlist,
+    Album,
+    Artist,
+    Search,
+    Home,
+    Clipboard,
+    Radio,
+    Agent(Option<String>),
+}
+
+impl QueueOrigin {
+    /// An agent origin with an optional caller-supplied label. The label is
+    /// trimmed, stripped of control characters and capped at
+    /// [`MAX_AGENT_LABEL_LEN`] characters; an empty label means plain `agent`.
+    pub fn agent(label: Option<&str>) -> Self {
+        let cleaned = label.map(|raw| {
+            raw.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_AGENT_LABEL_LEN)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        });
+        Self::Agent(cleaned.filter(|l| !l.is_empty()))
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::User => "user".to_string(),
+            Self::Liked => "liked".to_string(),
+            Self::History => "history".to_string(),
+            Self::Playlist => "playlist".to_string(),
+            Self::Album => "album".to_string(),
+            Self::Artist => "artist".to_string(),
+            Self::Search => "search".to_string(),
+            Self::Home => "home".to_string(),
+            Self::Clipboard => "clipboard".to_string(),
+            Self::Radio => "radio".to_string(),
+            Self::Agent(None) => "agent".to_string(),
+            Self::Agent(Some(label)) => format!("agent:{label}"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("agent:") {
+            // ASCII lowercasing keeps byte offsets, so slicing `trimmed` is safe.
+            return Some(Self::agent(Some(&trimmed["agent:".len()..])));
+        }
+        match lower.as_str() {
+            "user" => Some(Self::User),
+            "liked" => Some(Self::Liked),
+            "history" => Some(Self::History),
+            "playlist" => Some(Self::Playlist),
+            "album" => Some(Self::Album),
+            "artist" => Some(Self::Artist),
+            "search" => Some(Self::Search),
+            "home" => Some(Self::Home),
+            "clipboard" => Some(Self::Clipboard),
+            "radio" => Some(Self::Radio),
+            "agent" | "mcp" | "ipc" => Some(Self::Agent(None)),
+            _ => None,
+        }
+    }
+
+    /// Coarse persisted source: agents map to `mcp`, radio to `radio`, and
+    /// every in-app action to `user`.
+    pub const fn source(&self) -> QueueSource {
+        match self {
+            Self::Agent(_) => QueueSource::Mcp,
+            Self::Radio => QueueSource::Radio,
+            _ => QueueSource::User,
+        }
+    }
+}
+
+impl From<QueueSource> for QueueOrigin {
+    fn from(source: QueueSource) -> Self {
+        match source {
+            QueueSource::User => Self::User,
+            QueueSource::Mcp => Self::Agent(None),
+            QueueSource::Radio => Self::Radio,
+        }
+    }
+}
+
+/// Details attached to a `queue_replaced` signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueChange {
+    /// `QueueOrigin::label()` of whoever replaced the queue.
+    pub origin: String,
+    pub new_len: u64,
+    pub prev_len: u64,
+    /// Queue revision after the replacement.
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -176,6 +342,8 @@ pub struct SessionSignal {
     pub completion_ratio: Option<f64>,
     pub reason: Option<String>,
     pub queued_by: Option<QueueSource>,
+    /// Present only on `queue_replaced` signals.
+    pub queue_change: Option<QueueChange>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,6 +355,7 @@ pub struct SessionSignalsSummary {
     pub skipped_mid_count: u64,
     pub replayed_count: u64,
     pub queue_removed_count: u64,
+    pub queue_replaced_count: u64,
 }
 
 impl SessionSignalsSummary {
@@ -199,6 +368,7 @@ impl SessionSignalsSummary {
             SessionSignalKind::SkippedMid => &mut self.skipped_mid_count,
             SessionSignalKind::Replayed => &mut self.replayed_count,
             SessionSignalKind::QueueRemoved => &mut self.queue_removed_count,
+            SessionSignalKind::QueueReplaced => &mut self.queue_replaced_count,
         };
         *counter = counter.saturating_add(count);
     }
@@ -378,6 +548,7 @@ impl SessionSignalsLog {
             .expect("failed to open in-memory sqlite database for session_signals");
         conn.execute_batch(SCHEMA_SQL)
             .expect("failed to initialize in-memory session_signals schema");
+        migrate_schema(&conn).expect("failed to migrate in-memory session_signals schema");
         Self {
             conn,
             is_in_memory: true,
@@ -419,6 +590,8 @@ impl SessionSignalsLog {
             .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| format!("failed to initialize schema in {}: {err}", path.display()))?;
+        migrate_schema(&conn)
+            .map_err(|err| format!("failed to migrate schema in {}: {err}", path.display()))?;
 
         let log = Self {
             conn,
@@ -538,6 +711,106 @@ impl SessionSignalsLog {
         reason: Option<impl Into<String>>,
         queued_by: Option<QueueSource>,
     ) -> u64 {
+        self.insert_row(
+            timestamp_ms,
+            local_hour,
+            kind,
+            &track,
+            played_secs,
+            duration_secs,
+            reason.map(Into::into),
+            queued_by,
+            None,
+        )
+    }
+
+    /// Records that the whole queue was replaced. `track` is the entry that
+    /// is current (or first) in the new queue, if any.
+    pub fn record_queue_replaced(
+        &mut self,
+        track: Option<&Track>,
+        origin: &QueueOrigin,
+        new_len: usize,
+        prev_len: usize,
+        revision: u64,
+        reason: &str,
+    ) -> u64 {
+        self.record_queue_replaced_at(
+            now_epoch_ms(),
+            track,
+            origin,
+            new_len,
+            prev_len,
+            revision,
+            reason,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_queue_replaced_at(
+        &mut self,
+        timestamp_ms: u64,
+        track: Option<&Track>,
+        origin: &QueueOrigin,
+        new_len: usize,
+        prev_len: usize,
+        revision: u64,
+        reason: &str,
+    ) -> u64 {
+        let blank;
+        let track = match track {
+            Some(track) => track,
+            None => {
+                blank = Track {
+                    provider: MusicProvider::YouTubeMusic,
+                    video_id: String::new(),
+                    title: String::new(),
+                    artist: String::new(),
+                    artist_browse_id: None,
+                    album: None,
+                    album_browse_id: None,
+                    duration_text: None,
+                    duration_secs: None,
+                    thumbnail_url: None,
+                    playlist_id: None,
+                    set_video_id: None,
+                    is_liked: false,
+                };
+                &blank
+            }
+        };
+        let change = QueueChange {
+            origin: origin.label(),
+            new_len: new_len as u64,
+            prev_len: prev_len as u64,
+            revision,
+        };
+        self.insert_row(
+            timestamp_ms,
+            None,
+            SessionSignalKind::QueueReplaced,
+            track,
+            None,
+            None,
+            Some(reason.to_string()),
+            Some(origin.source()),
+            Some(&change),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_row(
+        &mut self,
+        timestamp_ms: u64,
+        local_hour: Option<u8>,
+        kind: SessionSignalKind,
+        track: &Track,
+        played_secs: Option<f64>,
+        duration_secs: Option<f64>,
+        reason_str: Option<String>,
+        queued_by: Option<QueueSource>,
+        queue_change: Option<&QueueChange>,
+    ) -> u64 {
         let played_secs = played_secs.filter(|v| v.is_finite() && *v >= 0.0);
         let duration_secs = duration_secs.filter(|v| v.is_finite() && *v > 0.0);
         let completion_ratio = match (played_secs, duration_secs) {
@@ -545,7 +818,6 @@ impl SessionSignalsLog {
             _ => None,
         };
         let duration = track.display_duration();
-        let reason_str = reason.map(Into::into);
         let local_hour_param = local_hour.map(|h| i64::from(h % 24));
 
         let result = self.conn.execute(
@@ -565,7 +837,11 @@ impl SessionSignalsLog {
                 played_secs,
                 completion_ratio,
                 reason,
-                queued_by
+                queued_by,
+                queue_origin,
+                queue_len,
+                prev_queue_len,
+                queue_revision
             ) VALUES (
                 ?1,
                 ?2,
@@ -582,7 +858,11 @@ impl SessionSignalsLog {
                 ?13,
                 ?14,
                 ?15,
-                ?16
+                ?16,
+                ?17,
+                ?18,
+                ?19,
+                ?20
             )",
             params![
                 &self.session_id,
@@ -601,6 +881,10 @@ impl SessionSignalsLog {
                 completion_ratio,
                 reason_str.as_deref(),
                 queued_by.map(QueueSource::as_str),
+                queue_change.map(|c| c.origin.as_str()),
+                queue_change.map(|c| u64_to_i64(c.new_len)),
+                queue_change.map(|c| u64_to_i64(c.prev_len)),
+                queue_change.map(|c| u64_to_i64(c.revision)),
             ],
         );
 
@@ -676,7 +960,8 @@ impl SessionSignalsLog {
 
         let sql = format!(
             "SELECT id, timestamp_ms, kind, provider, video_id, title, artist, album, \
-             duration, duration_secs, is_liked, played_secs, completion_ratio, reason, queued_by \
+             duration, duration_secs, is_liked, played_secs, completion_ratio, reason, queued_by, \
+             queue_origin, queue_len, prev_queue_len, queue_revision \
              FROM session_signals{where_clause} ORDER BY id DESC LIMIT ?{limit_placeholder}"
         );
 
@@ -698,6 +983,10 @@ impl SessionSignalsLog {
                 let completion_ratio: Option<f64> = row.get(12)?;
                 let reason: Option<String> = row.get(13)?;
                 let queued_by_raw: Option<String> = row.get(14)?;
+                let queue_origin: Option<String> = row.get(15)?;
+                let queue_len: Option<i64> = row.get(16)?;
+                let prev_queue_len: Option<i64> = row.get(17)?;
+                let queue_revision: Option<i64> = row.get(18)?;
 
                 let Ok(kind) = SessionSignalKind::parse(&kind_raw) else {
                     return Ok(None);
@@ -705,6 +994,14 @@ impl SessionSignalsLog {
                 let provider =
                     MusicProvider::parse(&provider_raw).unwrap_or(MusicProvider::YouTubeMusic);
                 let queued_by = queued_by_raw.as_deref().and_then(QueueSource::parse);
+                let queue_change = (kind == SessionSignalKind::QueueReplaced).then(|| QueueChange {
+                    origin: queue_origin.unwrap_or_else(|| {
+                        queued_by.map_or("unknown", QueueSource::as_str).to_string()
+                    }),
+                    new_len: queue_len.map_or(0, i64_to_u64),
+                    prev_len: prev_queue_len.map_or(0, i64_to_u64),
+                    revision: queue_revision.map_or(0, i64_to_u64),
+                });
 
                 let track = Track {
                     provider,
@@ -732,6 +1029,7 @@ impl SessionSignalsLog {
                     completion_ratio,
                     reason,
                     queued_by,
+                    queue_change,
                 }))
             }) {
                 Ok(rows) => {
@@ -894,6 +1192,7 @@ impl SessionSignalsLog {
              FROM session_signals
              WHERE timestamp_ms >= ?1
                AND (?2 IS NULL OR provider = ?2)
+               AND kind != 'queue_replaced'
              GROUP BY kind",
         ) {
             Ok(stmt) => stmt,
@@ -954,6 +1253,7 @@ impl SessionSignalsLog {
                 FROM session_signals
                 WHERE timestamp_ms >= ?1
                   AND (?2 IS NULL OR provider = ?2)
+                  AND kind != 'queue_replaced'
                 GROUP BY provider, video_id
             )
             SELECT
@@ -1004,6 +1304,7 @@ impl SessionSignalsLog {
                 FROM session_signals
                 WHERE timestamp_ms >= ?1
                   AND (?2 IS NULL OR provider = ?2)
+                  AND kind != 'queue_replaced'
                 GROUP BY provider, video_id
             )
             SELECT
@@ -1108,6 +1409,7 @@ impl SessionSignalsLog {
                 FROM session_signals
                 WHERE timestamp_ms >= ?1
                   AND (?2 IS NULL OR provider = ?2)
+                  AND kind != 'queue_replaced'
                   AND TRIM(artist) != ''
                 GROUP BY LOWER(TRIM(artist))
             )
@@ -1152,6 +1454,7 @@ impl SessionSignalsLog {
                 FROM session_signals
                 WHERE timestamp_ms >= ?1
                   AND (?2 IS NULL OR provider = ?2)
+                  AND kind != 'queue_replaced'
                   AND TRIM(artist) != ''
                 GROUP BY LOWER(TRIM(artist))
             )
@@ -1437,7 +1740,8 @@ impl SessionSignalsLog {
              FROM session_signals
              WHERE timestamp_ms >= ?1
                AND (?2 IS NULL OR provider = ?2)
-               AND queued_by = 'mcp'",
+               AND queued_by = 'mcp'
+               AND kind != 'queue_replaced'",
             params![u64_to_i64(window_cutoff_ms), provider_id],
             |row| {
                 Ok((
@@ -1600,6 +1904,7 @@ mod tests {
             (SessionSignalKind::SkippedMid, "skipped_mid"),
             (SessionSignalKind::Replayed, "replayed"),
             (SessionSignalKind::QueueRemoved, "queue_removed"),
+            (SessionSignalKind::QueueReplaced, "queue_replaced"),
         ];
 
         assert_eq!(SessionSignalKind::ALL.len(), expected_names.len());
@@ -1623,7 +1928,7 @@ mod tests {
         let err = SessionSignalKind::parse("disliked").expect_err("unknown kind should fail");
         assert_eq!(
             err,
-            "Unknown session signal kind 'disliked'. Expected one of: liked, unliked, completed, skipped_early, skipped_mid, replayed, queue_removed."
+            "Unknown session signal kind 'disliked'. Expected one of: liked, unliked, completed, skipped_early, skipped_mid, replayed, queue_removed, queue_replaced."
         );
     }
 
@@ -1886,6 +2191,7 @@ mod tests {
                 skipped_mid_count: 1,
                 replayed_count: 1,
                 queue_removed_count: 1,
+                queue_replaced_count: 0,
             }
         );
 
@@ -2557,4 +2863,179 @@ mod tests {
         assert!(mid_profile.hard_vetoes.tracks.is_empty());
         assert!(mid_profile.hard_vetoes.artists.is_empty());
     }
+
+    #[test]
+    fn queue_origin_labels_roundtrip_and_map_to_coarse_sources() {
+        let cases = [
+            (QueueOrigin::User, "user", QueueSource::User),
+            (QueueOrigin::Liked, "liked", QueueSource::User),
+            (QueueOrigin::History, "history", QueueSource::User),
+            (QueueOrigin::Playlist, "playlist", QueueSource::User),
+            (QueueOrigin::Album, "album", QueueSource::User),
+            (QueueOrigin::Artist, "artist", QueueSource::User),
+            (QueueOrigin::Search, "search", QueueSource::User),
+            (QueueOrigin::Home, "home", QueueSource::User),
+            (QueueOrigin::Clipboard, "clipboard", QueueSource::User),
+            (QueueOrigin::Radio, "radio", QueueSource::Radio),
+            (QueueOrigin::Agent(None), "agent", QueueSource::Mcp),
+            (
+                QueueOrigin::Agent(Some("DJ Night".to_string())),
+                "agent:DJ Night",
+                QueueSource::Mcp,
+            ),
+        ];
+        for (origin, label, source) in cases {
+            assert_eq!(origin.label(), label);
+            assert_eq!(QueueOrigin::parse(label), Some(origin.clone()));
+            assert_eq!(origin.source(), source);
+        }
+        assert_eq!(QueueOrigin::parse("mcp"), Some(QueueOrigin::Agent(None)));
+        assert_eq!(QueueOrigin::parse("Agent:"), Some(QueueOrigin::Agent(None)));
+        assert_eq!(QueueOrigin::parse("autoplay"), None);
+        assert_eq!(QueueOrigin::agent(Some("   ")), QueueOrigin::Agent(None));
+        assert_eq!(
+            QueueOrigin::agent(Some(" dj\u{7}\n ")),
+            QueueOrigin::Agent(Some("dj".to_string()))
+        );
+        let long = "x".repeat(200);
+        match QueueOrigin::agent(Some(&long)) {
+            QueueOrigin::Agent(Some(label)) => assert_eq!(label.len(), MAX_AGENT_LABEL_LEN),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(QueueOrigin::from(QueueSource::Mcp), QueueOrigin::Agent(None));
+        assert_eq!(QueueOrigin::from(QueueSource::Radio), QueueOrigin::Radio);
+    }
+
+    #[test]
+    fn queue_replaced_signal_roundtrips_and_is_excluded_from_taste() {
+        let mut log = SessionSignalsLog::with_started_at(1_000);
+        let now = now_epoch_ms();
+        let track = sample_track("first", Some(200.0));
+        let id = log.record_queue_replaced_at(
+            now,
+            Some(&track),
+            &QueueOrigin::Liked,
+            700,
+            9,
+            42,
+            "play_tracks",
+        );
+        assert!(id > 0);
+        log.record_queue_replaced_at(
+            now + 1,
+            None,
+            &QueueOrigin::agent(Some("dj")),
+            0,
+            700,
+            43,
+            "clear",
+        );
+
+        let snap = log.query(None, None, Some(&[SessionSignalKind::QueueReplaced]));
+        assert_eq!(snap.returned_count, 2);
+        assert_eq!(snap.summary.queue_replaced_count, 2);
+        let first = &snap.signals[0];
+        assert_eq!(first.kind, SessionSignalKind::QueueReplaced);
+        assert_eq!(first.track.video_id, "first");
+        assert_eq!(first.reason.as_deref(), Some("play_tracks"));
+        assert_eq!(first.queued_by, Some(QueueSource::User));
+        assert_eq!(
+            first.queue_change,
+            Some(QueueChange {
+                origin: "liked".to_string(),
+                new_len: 700,
+                prev_len: 9,
+                revision: 42,
+            })
+        );
+        let second = &snap.signals[1];
+        assert!(second.track.video_id.is_empty());
+        assert_eq!(second.queued_by, Some(QueueSource::Mcp));
+        assert_eq!(second.queue_change.as_ref().unwrap().origin, "agent:dj");
+
+        // Non-replacement signals carry no queue_change.
+        log.record_at(
+            now + 2,
+            SessionSignalKind::Completed,
+            sample_track("first", Some(200.0)),
+            Some(200.0),
+            Some(200.0),
+            None::<String>,
+            Some(QueueSource::Mcp),
+        );
+        let all = log.query(None, None, None);
+        assert!(all.signals[2].queue_change.is_none());
+
+        // Taste aggregates ignore queue_replaced rows.
+        let profile = log.taste_profile_at(now + 10, 30, 48, 20, None);
+        assert_eq!(profile.total_signals, 1);
+        assert_eq!(profile.summary.queue_replaced_count, 0);
+        assert_eq!(profile.mcp_feedback.total_signals, 1);
+        assert_eq!(profile.top_tracks.len(), 1);
+        assert_eq!(profile.top_tracks[0].completions, 1);
+    }
+
+    #[test]
+    fn legacy_database_without_queue_columns_is_migrated_and_still_parses() {
+        let dir = unique_temp_db_dir("legacy-migrate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("signals.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    local_hour INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    video_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT,
+                    duration TEXT NOT NULL,
+                    duration_secs REAL,
+                    is_liked INTEGER NOT NULL,
+                    played_secs REAL,
+                    completion_ratio REAL,
+                    reason TEXT,
+                    queued_by TEXT
+                );
+                INSERT INTO session_signals (session_id, timestamp_ms, local_hour, kind, provider,
+                    video_id, title, artist, album, duration, duration_secs, is_liked, played_secs,
+                    completion_ratio, reason, queued_by)
+                VALUES ('old', 5000, 3, 'completed', 'youtube_music', 'legacy', 'Legacy', 'Old Artist',
+                    NULL, '3:00', 180.0, 0, 180.0, 1.0, 'ended', 'mcp');",
+            )
+            .unwrap();
+        }
+
+        let mut log = SessionSignalsLog::open_path_with_started_at(&path, 10_000).unwrap();
+        let all = log.query_with_options(SessionSignalsScope::All, None, None, None, None);
+        assert_eq!(all.returned_count, 1);
+        assert_eq!(all.signals[0].track.video_id, "legacy");
+        assert_eq!(all.signals[0].queued_by, Some(QueueSource::Mcp));
+        assert!(all.signals[0].queue_change.is_none());
+
+        log.record_queue_replaced_at(
+            11_000,
+            None,
+            &QueueOrigin::History,
+            12,
+            3,
+            7,
+            "play_tracks",
+        );
+        drop(log);
+
+        // Reopening an already-migrated database is a no-op.
+        let log = SessionSignalsLog::open_path_with_started_at(&path, 12_000).unwrap();
+        let all = log.query_with_options(SessionSignalsScope::All, None, None, None, None);
+        assert_eq!(all.returned_count, 2);
+        assert_eq!(all.signals[1].queue_change.as_ref().unwrap().origin, "history");
+        assert_eq!(all.signals[1].queue_change.as_ref().unwrap().new_len, 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
