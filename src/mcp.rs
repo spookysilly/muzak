@@ -295,7 +295,7 @@ fn expected_revision_property_schema() -> Value {
 fn source_label_property_schema() -> Value {
     json!({
         "type": "string",
-        "maxLength": 48,
+        "maxLength": crate::session_signals::MAX_AGENT_LABEL_LEN,
         "description": "Short label for who is writing (for example 'dj' or 'discovery-rebuild'). Tracks you add show source 'agent:<label>' in queue_get, and queue replacements are logged with it in get_session_signals. Defaults to 'agent'. Alias: 'agent'."
     })
 }

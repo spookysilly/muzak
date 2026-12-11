@@ -18,7 +18,6 @@ enum MuzakTheme {
 
     // OpenCode neutral palette (Paper "Palette · Neutral"): greys step 8 → 12 → 24.
     // Ember is reserved for the now-playing signal and the liked heart.
-    static let deep: Color = adaptive(dark: 0x080808, light: 0xF0F0F0)
     static let canvas: Color = adaptive(dark: 0x121212, light: 0xFFFFFF)
     static let surface: Color = adaptive(dark: 0x1C1C1C, light: 0xF5F5F5)
     static let raised: Color = adaptive(dark: 0x242424, light: 0xF0F0F0)
@@ -53,12 +52,6 @@ enum MuzakTheme {
     // Kept for sheets that still group content; never used as a line under headers.
     static let hairline: Color = glassRing
     static let divider: Color = glassRing
-    static let scrim: Color = Color(uiColor: UIColor { traits in
-        if traits.userInterfaceStyle == .dark {
-            return UIColor.black.withAlphaComponent(0.45)
-        }
-        return UIColor.black.withAlphaComponent(0.32)
-    })
 
     // Layout spacing
     static let horizontalPadding: CGFloat = 18

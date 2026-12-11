@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -349,7 +350,6 @@ pub struct AppState {
     /// `queue`/`queue_meta` through the `*_queue_entries` helpers, which
     /// bump it.
     queue_revision: u64,
-    pub current_track_source: Option<QueueSource>,
     pub shuffle_enabled: bool,
     pub repeat_mode: RepeatMode,
     queue_seq: u64,
@@ -556,7 +556,6 @@ impl AppState {
             queue_meta: Vec::new(),
             queue_revision: 0,
             queue_index: None,
-            current_track_source: None,
             shuffle_enabled: false,
             repeat_mode: RepeatMode::Off,
             queue_seq: 0,
@@ -974,17 +973,9 @@ impl AppState {
         if self.is_demo_scene {
             return;
         }
-        let eq = self.eq.normalized();
-        self.saved_settings.eq = eq.clone();
+        self.saved_settings.eq = self.eq.normalized();
         self.saved_settings.audio_quality = self.audio_quality;
-        let settings = AppSettings {
-            theme_id: self.saved_settings.theme_id.clone(),
-            mode: self.saved_settings.mode,
-            eq,
-            active_provider: self.saved_settings.active_provider,
-            audio_quality: self.saved_settings.audio_quality,
-        };
-        let _ = settings::save_settings(&settings);
+        let _ = settings::save_settings(&self.saved_settings);
     }
 
     pub fn select_theme(&mut self, id: &str, tx: &mut Tx) {
@@ -1547,10 +1538,6 @@ impl AppState {
                         Ok(shelves) => {
                             let urls = collect_shelf_artwork(&shelves);
                             self.artwork.request_urls(urls);
-                            if provider == MusicProvider::YouTubeMusic {
-                                let prewarm_ids = collect_shelf_track_ids(&shelves);
-                                self.prewarm_visible_tracks(prewarm_ids);
-                            }
                             let cache = self.cache_mut(provider);
                             cache.home_error = None;
                             cache.home_shelves = shelves;
@@ -1583,10 +1570,6 @@ impl AppState {
                         Ok(results) => {
                             let urls = collect_search_artwork(&results);
                             self.artwork.request_urls_high(urls);
-                            if provider == MusicProvider::YouTubeMusic {
-                                let prewarm_ids = collect_search_track_ids(&results);
-                                self.prewarm_visible_tracks(prewarm_ids);
-                            }
                             let cache = self.cache_mut(provider);
                             cache.search_error = None;
                             cache.search_results = Some(results);
@@ -1621,11 +1604,6 @@ impl AppState {
                                 self.collection_error = None;
                                 let urls = collect_collection_artwork(&detail);
                                 self.artwork.request_urls_high(urls);
-                                if detail.provider == MusicProvider::YouTubeMusic {
-                                    self.prewarm_visible_tracks(
-                                        detail.tracks.iter().map(|t| t.video_id.clone()),
-                                    );
-                                }
                                 self.active_collection_provider = Some(detail.provider);
                                 self.active_collection_id = Some(detail.browse_id.clone());
                                 self.active_collection_kind = Some(detail.kind);
@@ -1661,11 +1639,7 @@ impl AppState {
                                 &artist_browse_id,
                                 BrowseKind::Artist,
                             );
-                            let mut active_added: Option<(
-                                Vec<String>,
-                                Vec<String>,
-                                CollectionDetail,
-                            )> = None;
+                            let mut active_added: Option<(Vec<String>, CollectionDetail)> = None;
                             if !self.is_loading_collection
                                 && let Some(ref mut detail) = self.collection
                                 && detail.kind == BrowseKind::Artist
@@ -1681,14 +1655,11 @@ impl AppState {
                                     .iter()
                                     .filter_map(|t| t.thumbnail_url.clone())
                                     .collect();
-                                let video_ids: Vec<String> =
-                                    added.into_iter().map(|t| t.video_id).collect();
-                                active_added = Some((urls, video_ids, detail.clone()));
+                                active_added = Some((urls, detail.clone()));
                             }
-                            if let Some((urls, video_ids, detail_snapshot)) = active_added {
+                            if let Some((urls, detail_snapshot)) = active_added {
                                 self.is_loading_artist_more_tracks = false;
                                 self.artwork.request_urls_high(urls);
-                                self.prewarm_visible_tracks(video_ids);
                                 self.store_cached_collection(&detail_snapshot);
                             } else if let Some((_, cached)) = self
                                 .collection_cache
@@ -1740,11 +1711,6 @@ impl AppState {
                         Ok(library) => {
                             let urls = collect_library_artwork(&library);
                             self.artwork.request_urls(urls);
-                            if provider == MusicProvider::YouTubeMusic {
-                                self.prewarm_visible_tracks(
-                                    library.liked_songs.iter().map(|t| t.video_id.clone()),
-                                );
-                            }
                             let cache = self.cache_mut(provider);
                             cache.library_error = None;
                             cache.has_loaded_library = true;
@@ -1782,10 +1748,6 @@ impl AppState {
                         Ok(sections) => {
                             let urls = collect_history_artwork(&sections);
                             self.artwork.request_urls(urls);
-                            if provider == MusicProvider::YouTubeMusic {
-                                let prewarm_ids = collect_history_track_ids(&sections);
-                                self.prewarm_visible_tracks(prewarm_ids);
-                            }
                             let cache = self.cache_mut(provider);
                             cache.history_error = None;
                             cache.has_loaded_cloud_history = true;
@@ -1841,7 +1803,6 @@ impl AppState {
                             let at = self.queue.len();
                             self.insert_queue_entries(at, new_tracks, &QueueOrigin::Radio);
                         }
-                        self.sync_current_track_source();
                         if !new_urls.is_empty() {
                             self.artwork.request_urls(new_urls);
                         }
@@ -2375,13 +2336,8 @@ impl AppState {
         {
             return true;
         }
-        self.find_known_track_for(provider, video_id)
+        self.find_track_by_id(provider, video_id)
             .map_or(fallback, |t| t.is_liked)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_track_liked(&self, video_id: &str, fallback: bool) -> bool {
-        self.is_track_liked_for(self.active_provider, video_id, fallback)
     }
 
     pub fn show_toast(
@@ -2885,9 +2841,6 @@ impl AppState {
             self.store_cached_collection(&playlist);
             let urls = collect_collection_artwork(&playlist);
             self.artwork.request_urls_high(urls);
-            if playlist.provider == MusicProvider::YouTubeMusic {
-                self.prewarm_visible_tracks(playlist.tracks.iter().map(|t| t.video_id.clone()));
-            }
             self.collection = Some(playlist);
         } else if let ClipboardMediaTarget::Playlist {
             provider,
@@ -3134,11 +3087,6 @@ impl AppState {
 
     pub fn history_track_count(&self) -> usize {
         self.history_sections.iter().map(|s| s.tracks.len()).sum()
-    }
-
-    #[allow(dead_code)]
-    pub fn has_loaded_cloud_history(&self) -> bool {
-        self.has_loaded_cloud_history_for(MusicProvider::YouTubeMusic)
     }
 
     pub fn has_loaded_cloud_history_for(&self, provider: MusicProvider) -> bool {
@@ -3578,11 +3526,6 @@ impl AppState {
     pub fn toggle_artist_liked_songs_expanded(&mut self) {
         self.clear_inline_nav_hover();
         self.artist_liked_songs_expanded = !self.artist_liked_songs_expanded;
-    }
-
-    #[allow(dead_code)]
-    pub fn open_collection(&mut self, browse_id: String) {
-        self.open_collection_for(self.active_provider, browse_id, BrowseKind::Playlist);
     }
 
     pub fn open_collection_for(
@@ -4340,21 +4283,14 @@ impl AppState {
         }
     }
 
-    fn sync_current_track_source(&mut self) {
-        self.current_track_source = self
-            .queue_index
-            .and_then(|idx| self.queue_meta.get(idx).map(QueueEntryMeta::source));
-        debug_assert_eq!(self.queue.len(), self.queue_meta.len());
+    pub fn current_track_source(&self) -> Option<QueueSource> {
+        self.queue_index
+            .and_then(|i| self.queue_meta.get(i).map(QueueEntryMeta::source))
     }
 
     #[cfg(test)]
     pub(crate) fn assert_queue_sources_in_sync(&self) {
         assert_eq!(self.queue.len(), self.queue_meta.len());
-        assert_eq!(
-            self.current_track_source,
-            self.queue_index
-                .and_then(|idx| self.queue_meta.get(idx).map(QueueEntryMeta::source))
-        );
     }
 
     #[cfg(test)]
@@ -4366,8 +4302,7 @@ impl AppState {
     //
     // Every change to the queue's contents or order goes through one of the
     // `*_queue_entries` helpers below. They keep `queue_meta` parallel to
-    // `queue` and bump `queue_revision`. Callers still own `queue_index`
-    // and must call `sync_current_track_source` afterwards.
+    // `queue` and bump `queue_revision`. Callers still own `queue_index`.
 
     pub fn queue_revision(&self) -> u64 {
         self.queue_revision
@@ -4493,7 +4428,6 @@ impl AppState {
         let queue_seq = self.queue_seq;
         let prev_len = self.replace_queue_entries(vec![track], &origin);
         self.queue_index = Some(0);
-        self.sync_current_track_source();
         self.log_queue_replaced(&origin, prev_len, "play_track");
         self.start_playback_for_current();
 
@@ -4551,7 +4485,6 @@ impl AppState {
         }
         let at = self.queue.len();
         self.insert_queue_entries(at, vec![track], &origin);
-        self.sync_current_track_source();
         let idx = self.queue.len() - 1;
         if self.queue_index.is_some_and(|cur| cur + 1 == idx) {
             self.prefetch_next_track();
@@ -4578,7 +4511,6 @@ impl AppState {
         let first_added_idx = self.queue.len();
         let added = tracks.len();
         self.insert_queue_entries(first_added_idx, tracks, &origin);
-        self.sync_current_track_source();
         if self.queue_index.is_some_and(|cur| cur + 1 == first_added_idx) {
             self.prefetch_next_track();
         }
@@ -4606,12 +4538,10 @@ impl AppState {
         } else if let Some(cur) = self.queue_index {
             let insert_at = (cur + 1).min(self.queue.len());
             self.insert_queue_entries(insert_at, vec![track], &origin);
-            self.sync_current_track_source();
             self.prefetch_next_track();
             false
         } else {
             self.insert_queue_entries(0, vec![track], &origin);
-            self.sync_current_track_source();
             self.play_queue_index(0);
             true
         }
@@ -4644,17 +4574,14 @@ impl AppState {
             self.replace_queue_entries(tracks, &origin);
             if play_now {
                 self.queue_index = Some(0);
-                self.sync_current_track_source();
                 self.start_playback_for_current();
                 self.prefetch_next_track();
             } else {
                 self.queue_index = None;
-                self.sync_current_track_source();
             }
         } else if let Some(cur) = self.queue_index {
             let insert_at = (cur + 1).min(self.queue.len());
             self.insert_queue_entries(insert_at, tracks, &origin);
-            self.sync_current_track_source();
             if play_now {
                 self.play_queue_index(insert_at);
             } else {
@@ -4662,20 +4589,11 @@ impl AppState {
             }
         } else {
             self.insert_queue_entries(0, tracks, &origin);
-            self.sync_current_track_source();
             if play_now {
                 self.play_queue_index(0);
             }
         }
         count
-    }
-
-    #[allow(dead_code)]
-    pub fn valid_upcoming_queue_index(&self, queue_index: usize, video_id: &str) -> bool {
-        self.queue
-            .get(queue_index)
-            .is_some_and(|t| t.video_id == video_id)
-            && self.queue_index.is_none_or(|cur| queue_index > cur)
     }
 
     pub fn valid_upcoming_queue_index_for(
@@ -4688,15 +4606,6 @@ impl AppState {
             .get(queue_index)
             .is_some_and(|t| t.provider == provider && t.video_id == video_id)
             && self.queue_index.is_none_or(|cur| queue_index > cur)
-    }
-
-    #[allow(dead_code)]
-    pub fn remove_upcoming_queue_track(&mut self, queue_index: usize, video_id: &str) -> bool {
-        if !self.valid_upcoming_queue_index(queue_index, video_id) {
-            return false;
-        }
-        self.remove_from_queue(queue_index);
-        true
     }
 
     pub fn remove_upcoming_queue_track_for(
@@ -4726,7 +4635,7 @@ impl AppState {
         self.set_queue_inner(tracks, start_index, true, source.into(), "play_tracks");
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_queue_with_source(
         &mut self,
         tracks: Vec<Track>,
@@ -4773,7 +4682,6 @@ impl AppState {
             self.queue_seq = self.queue_seq.wrapping_add(1);
             let prev_len = self.replace_queue_entries(tracks, &origin);
             self.queue_index = Some(idx);
-            self.sync_current_track_source();
             self.log_queue_replaced(&origin, prev_len, reason);
             self.start_playback_for_current();
             self.prefetch_next_track();
@@ -4782,7 +4690,6 @@ impl AppState {
             self.queue_seq = self.queue_seq.wrapping_add(1);
             let prev_len = self.replace_queue_entries(tracks, &origin);
             self.queue_index = Some(idx);
-            self.sync_current_track_source();
             self.log_queue_replaced(&origin, prev_len, reason);
             self.stop();
         }
@@ -4854,7 +4761,6 @@ impl AppState {
         self.queue_index = Some(insert_at);
         self.pending_queue_prebuffer = None;
         self.queue_end_rearm_done_for_track = None;
-        self.sync_current_track_source();
         self.log_queue_replaced(&origin, prev_len, "set");
         self.prefetch_next_track();
         QueueSetOutcome {
@@ -4876,7 +4782,6 @@ impl AppState {
         let next_video_id = self.queue[index].video_id.clone();
         self.record_track_switch_or_replay(next_provider, &next_video_id, reason, explicit_skip);
         self.queue_index = Some(index);
-        self.sync_current_track_source();
         self.start_playback_for_current();
         self.prefetch_next_track();
     }
@@ -4916,13 +4821,11 @@ impl AppState {
         match self.queue_index {
             Some(cur) if index < cur => {
                 self.queue_index = Some(cur - 1);
-                self.sync_current_track_source();
             }
             Some(cur) if index == cur => {
                 self.queue_seq = self.queue_seq.wrapping_add(1);
                 if self.queue.is_empty() {
                     self.queue_index = None;
-                    self.sync_current_track_source();
                     self.pending_queue_prebuffer = None;
                     self.queue_end_rearm_done_for_track = None;
                     self.audio.stop();
@@ -4939,18 +4842,14 @@ impl AppState {
                 } else {
                     let next = cur.min(self.queue.len() - 1);
                     self.queue_index = Some(next);
-                    self.sync_current_track_source();
                     self.start_playback_for_current();
                     self.prefetch_next_track();
                 }
             }
             Some(cur) if index == cur + 1 => {
-                self.sync_current_track_source();
                 self.prefetch_next_track();
             }
-            _ => {
-                self.sync_current_track_source();
-            }
+            _ => {}
         }
     }
 
@@ -4985,7 +4884,6 @@ impl AppState {
         self.queue_seq = self.queue_seq.wrapping_add(1);
         self.pending_queue_prebuffer = None;
         self.queue_end_rearm_done_for_track = None;
-        self.sync_current_track_source();
         self.prefetch_next_track();
         true
     }
@@ -5003,15 +4901,9 @@ impl AppState {
         self.truncate_queue_entries(keep);
         self.pending_queue_prebuffer = None;
         self.queue_end_rearm_done_for_track = None;
-        self.sync_current_track_source();
         if self.queue_revision != prev_revision {
             self.log_queue_replaced(&origin, prev_len, "clear_upcoming");
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn clear_entire_queue(&mut self) {
-        self.clear_entire_queue_with_origin(QueueOrigin::User);
     }
 
     pub fn clear_entire_queue_with_origin(&mut self, origin: impl Into<QueueOrigin>) {
@@ -5020,7 +4912,6 @@ impl AppState {
         self.queue_seq = self.queue_seq.wrapping_add(1);
         self.truncate_queue_entries(0);
         self.queue_index = None;
-        self.current_track_source = None;
         self.pending_queue_prebuffer = None;
         self.queue_end_rearm_done_for_track = None;
         self.stop();
@@ -5051,7 +4942,6 @@ impl AppState {
         self.queue_index = Some(0);
         self.pending_queue_prebuffer = None;
         self.queue_end_rearm_done_for_track = None;
-        self.sync_current_track_source();
         self.log_queue_replaced(&origin, prev_len, "clear");
     }
 
@@ -5075,7 +4965,6 @@ impl AppState {
     pub fn toggle_shuffle(&mut self) {
         self.shuffle_enabled = !self.shuffle_enabled;
         if !self.shuffle_enabled {
-            self.sync_current_track_source();
             return;
         }
         let start = self.queue_index.map(|idx| idx + 1).unwrap_or(0);
@@ -5105,7 +4994,6 @@ impl AppState {
             self.queue_seq = self.queue_seq.wrapping_add(1);
             self.prefetch_next_track();
         }
-        self.sync_current_track_source();
     }
 
     pub fn cycle_repeat_mode(&mut self) {
@@ -5330,20 +5218,6 @@ impl AppState {
             snap.duration_secs = self.effective_duration();
         }
         snap
-    }
-
-    #[allow(dead_code)]
-    pub fn toggle_like_current(&mut self) {
-        let Some(track) = self.current_track().cloned() else {
-            return;
-        };
-        let is_liked = self.is_track_liked_for(track.provider, &track.video_id, track.is_liked);
-        self.toggle_like_track_for(track.provider, track.video_id, is_liked);
-    }
-
-    #[allow(dead_code)]
-    pub fn toggle_like_track(&mut self, video_id: String, current_liked: bool) {
-        self.toggle_like_track_for(self.active_provider, video_id, current_liked);
     }
 
     pub fn toggle_like_track_for(
@@ -6716,35 +6590,13 @@ impl AppState {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn is_track_current(&self, video_id: &str) -> bool {
-        self.current_track()
-            .is_some_and(|t| t.video_id == video_id)
-    }
-
     pub fn is_track_current_for(&self, provider: MusicProvider, video_id: &str) -> bool {
         self.current_track()
             .is_some_and(|t| t.provider == provider && t.video_id == video_id)
     }
 
-    #[allow(dead_code)]
-    pub fn find_known_track(&self, video_id: &str) -> Option<Track> {
-        self.find_known_track_for(MusicProvider::YouTubeMusic, video_id)
-            .or_else(|| self.find_known_track_for(MusicProvider::Spotify, video_id))
-    }
-
     pub fn find_known_track_for(&self, provider: MusicProvider, video_id: &str) -> Option<Track> {
-        self.find_track_by_id(provider, video_id)
-    }
-
-    #[allow(dead_code)]
-    pub fn apply_external_search_results(
-        &mut self,
-        query: &str,
-        filter: SearchFilter,
-        results: SearchResults,
-    ) {
-        self.apply_external_search_results_for(MusicProvider::YouTubeMusic, query, filter, results);
+        self.find_track_by_id(provider, video_id).cloned()
     }
 
     pub fn apply_external_search_results_for(
@@ -6754,36 +6606,11 @@ impl AppState {
         filter: SearchFilter,
         results: SearchResults,
     ) {
-        self.context_menu = None;
-        self.hovered_share_target = None;
-        self.clear_inline_nav_hover();
-        self.close_theme_picker();
-        self.close_accounts_modal();
-        self.close_create_playlist_modal();
-        self.close_add_to_playlist_modal();
-        self.search_input = TextEdit::new(query);
-        self.search_filter = filter;
-        self.search_liked_songs_expanded = false;
-        self.search_seq = self.search_seq.wrapping_add(1);
-        let seq = self.search_seq;
-        for cache in [&mut self.ytm_cache, &mut self.spotify_cache] {
-            cache.search_results = None;
-            cache.search_error = None;
-            cache.is_searching = false;
-        }
-        let urls = collect_search_artwork(&results);
-        self.artwork.request_urls_high(urls);
-        if provider == MusicProvider::YouTubeMusic {
-            let prewarm_ids = collect_search_track_ids(&results);
-            self.prewarm_visible_tracks(prewarm_ids);
-        }
-        {
-            let cache = self.cache_mut(provider);
-            cache.search_seq = seq;
-            cache.search_results = Some(results);
-        }
-        self.rebuild_pooled_search();
-        self.select_tab(NavTab::Search);
+        let (ytm, spotify) = match provider {
+            MusicProvider::YouTubeMusic => (Some(results), None),
+            MusicProvider::Spotify => (None, Some(results)),
+        };
+        self.apply_external_pooled_search(query, filter, ytm, spotify);
     }
 
     pub fn apply_external_pooled_search(
@@ -6813,8 +6640,6 @@ impl AppState {
         if let Some(results) = ytm {
             let urls = collect_search_artwork(&results);
             self.artwork.request_urls_high(urls);
-            let prewarm_ids = collect_search_track_ids(&results);
-            self.prewarm_visible_tracks(prewarm_ids);
             self.ytm_cache.search_seq = seq;
             self.ytm_cache.search_results = Some(results);
         }
@@ -6832,11 +6657,6 @@ impl AppState {
         self.auth_epoch
     }
 
-    #[allow(dead_code)]
-    pub fn apply_external_home(&mut self, epoch: u64, shelves: Vec<HomeShelf>, show_in_ui: bool) {
-        self.apply_external_home_for(MusicProvider::YouTubeMusic, epoch, shelves, show_in_ui);
-    }
-
     pub fn apply_external_home_for(
         &mut self,
         provider: MusicProvider,
@@ -6850,10 +6670,6 @@ impl AppState {
         if epoch == self.provider_epoch(provider) {
             let urls = collect_shelf_artwork(&shelves);
             self.artwork.request_urls(urls);
-            if provider == MusicProvider::YouTubeMusic {
-                let prewarm_ids = collect_shelf_track_ids(&shelves);
-                self.prewarm_visible_tracks(prewarm_ids);
-            }
             {
                 let cache = self.cache_mut(provider);
                 cache.home_seq = cache.home_seq.wrapping_add(1);
@@ -6872,11 +6688,6 @@ impl AppState {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn apply_external_library(&mut self, epoch: u64, library: LibraryData) {
-        self.apply_external_library_for(MusicProvider::YouTubeMusic, epoch, library);
-    }
-
     pub fn apply_external_library_for(
         &mut self,
         provider: MusicProvider,
@@ -6888,9 +6699,6 @@ impl AppState {
         }
         let urls = collect_library_artwork(&library);
         self.artwork.request_urls(urls);
-        if provider == MusicProvider::YouTubeMusic {
-            self.prewarm_visible_tracks(library.liked_songs.iter().map(|t| t.video_id.clone()));
-        }
         {
             let cache = self.cache_mut(provider);
             cache.library_seq = cache.library_seq.wrapping_add(1);
@@ -6900,11 +6708,6 @@ impl AppState {
             cache.library = library;
         }
         self.rebuild_pooled_library();
-    }
-
-    #[allow(dead_code)]
-    pub fn apply_external_history(&mut self, epoch: u64, sections: Vec<HistorySection>) {
-        self.apply_external_history_for(MusicProvider::YouTubeMusic, epoch, sections);
     }
 
     pub fn apply_external_history_for(
@@ -6918,10 +6721,6 @@ impl AppState {
         }
         let urls = collect_history_artwork(&sections);
         self.artwork.request_urls(urls);
-        if provider == MusicProvider::YouTubeMusic {
-            let prewarm_ids = collect_history_track_ids(&sections);
-            self.prewarm_visible_tracks(prewarm_ids);
-        }
         {
             let cache = self.cache_mut(provider);
             cache.history_seq = cache.history_seq.wrapping_add(1);
@@ -6931,21 +6730,6 @@ impl AppState {
             cache.cloud_history = sections;
         }
         self.rebuild_merged_history();
-    }
-
-    #[allow(dead_code)]
-    pub fn apply_external_collection(
-        &mut self,
-        detail: CollectionDetail,
-        play: bool,
-        start_index: usize,
-    ) {
-        self.apply_external_collection_with_origin(
-            detail,
-            play,
-            start_index,
-            QueueOrigin::Agent(None),
-        );
     }
 
     pub fn apply_external_collection_with_origin(
@@ -6981,15 +6765,8 @@ impl AppState {
         self.artwork.request_urls_high(urls);
         if play && !detail.tracks.is_empty() {
             self.play_tracks_from_with_source(detail.tracks.clone(), start_index, origin);
-        } else if !play && detail.provider == MusicProvider::YouTubeMusic {
-            self.prewarm_visible_tracks(detail.tracks.iter().map(|t| t.video_id.clone()));
         }
         self.collection = Some(detail);
-    }
-
-    #[allow(dead_code)]
-    pub fn apply_external_like(&mut self, epoch: u64, video_id: &str, liked: bool) {
-        self.apply_external_like_for(MusicProvider::YouTubeMusic, epoch, video_id, liked);
     }
 
     pub fn apply_external_like_for(
@@ -7902,7 +7679,6 @@ impl AppState {
 
         self.replace_queue_entries(mixed_queue, &QueueOrigin::User);
         self.queue_index = Some(0);
-        self.sync_current_track_source();
         self.playback = PlaybackSnapshot {
             provider: MusicProvider::Spotify,
             track_id: Some("6GyFP1nfCDB8lbD2bG0Hq9".to_string()),
@@ -8419,7 +8195,6 @@ impl AppState {
     fn seed_demo_playback(&mut self, tracks: Vec<Track>) {
         self.replace_queue_entries(tracks, &QueueOrigin::User);
         self.queue_index = Some(0);
-        self.sync_current_track_source();
         self.playback = PlaybackSnapshot {
             provider: MusicProvider::YouTubeMusic,
             track_id: Some("demo-instant-crush".to_string()),
@@ -8478,7 +8253,7 @@ impl AppState {
             Some(played_secs),
             duration_secs,
             Some(reason),
-            self.current_track_source,
+            self.current_track_source(),
         );
         self.last_replay_signal_at = Some(Instant::now());
         true
@@ -8522,7 +8297,7 @@ impl AppState {
                 Some(played_secs),
                 duration_secs,
                 Some(reason),
-                self.current_track_source,
+                self.current_track_source(),
             );
         }
     }
@@ -8596,7 +8371,7 @@ impl AppState {
             (None, track.duration_secs)
         };
         let queued_by = if self.is_track_current_for(provider, video_id) {
-            self.current_track_source
+            self.current_track_source()
         } else {
             self.queue
                 .iter()
@@ -8633,12 +8408,10 @@ impl AppState {
             && idx + 1 < self.queue.len()
         {
             self.queue_index = Some(idx + 1);
-            self.sync_current_track_source();
             self.start_playback_for_current();
             self.prefetch_next_track();
         } else if self.repeat_mode == RepeatMode::All && !self.queue.is_empty() {
             self.queue_index = Some(0);
-            self.sync_current_track_source();
             self.start_playback_for_current();
             self.prefetch_next_track();
         } else {
@@ -8942,37 +8715,6 @@ impl AppState {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn prewarm_track_head(&self, provider: MusicProvider, video_id: &str) {
-        if self.is_demo_scene || provider != MusicProvider::YouTubeMusic {
-            return;
-        }
-        let trimmed = video_id.trim();
-        if !trimmed.is_empty() && !self.is_track_current_for(provider, trimmed) {
-            self.audio.prewarm_head(trimmed.to_string(), true);
-        }
-    }
-
-    fn prewarm_visible_tracks<I>(&self, video_ids: I)
-    where
-        I: IntoIterator<Item = String>,
-    {
-        if self.is_demo_scene {
-            return;
-        }
-        let mut seen = HashSet::new();
-        for id in video_ids {
-            let trimmed = id.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
-                continue;
-            }
-            self.audio.prewarm_head(trimmed.to_string(), false);
-            if seen.len() >= 4 {
-                break;
-            }
-        }
-    }
-
     fn prefetch_next_track(&mut self) {
         self.prefetch_next_track_at(Instant::now());
     }
@@ -9002,13 +8744,13 @@ impl AppState {
         }
     }
 
-    fn find_track_by_id(&self, provider: MusicProvider, video_id: &str) -> Option<Track> {
+    fn find_track_by_id(&self, provider: MusicProvider, video_id: &str) -> Option<&Track> {
         if let Some(t) = self
             .queue
             .iter()
             .find(|t| t.provider == provider && t.video_id == video_id)
         {
-            return Some(t.clone());
+            return Some(t);
         }
         let cache = self.cache(provider);
         for shelf in &cache.home_shelves {
@@ -9017,7 +8759,7 @@ impl AppState {
                     && t.provider == provider
                     && t.video_id == video_id
                 {
-                    return Some(t.clone());
+                    return Some(t);
                 }
             }
         }
@@ -9026,14 +8768,14 @@ impl AppState {
                 && t.provider == provider
                 && t.video_id == video_id
             {
-                return Some(t.clone());
+                return Some(t);
             }
             if let Some(t) = res
                 .songs
                 .iter()
                 .find(|t| t.provider == provider && t.video_id == video_id)
             {
-                return Some(t.clone());
+                return Some(t);
             }
         }
         if let Some(ref col) = self.collection
@@ -9043,7 +8785,7 @@ impl AppState {
                 .iter()
                 .find(|t| t.provider == provider && t.video_id == video_id)
         {
-            return Some(t.clone());
+            return Some(t);
         }
         if let Some(t) = cache
             .library
@@ -9051,7 +8793,7 @@ impl AppState {
             .iter()
             .find(|t| t.provider == provider && t.video_id == video_id)
         {
-            return Some(t.clone());
+            return Some(t);
         }
         for section in &cache.cloud_history {
             if let Some(t) = section
@@ -9059,12 +8801,12 @@ impl AppState {
                 .iter()
                 .find(|t| t.provider == provider && t.video_id == video_id)
             {
-                return Some(t.clone());
+                return Some(t);
             }
         }
         for entry in &self.local_history {
             if entry.track.provider == provider && entry.track.video_id == video_id {
-                return Some(entry.track.clone());
+                return Some(&entry.track);
             }
         }
         for shelf in &self.home_shelves {
@@ -9073,7 +8815,7 @@ impl AppState {
                     && t.provider == provider
                     && t.video_id == video_id
                 {
-                    return Some(t.clone());
+                    return Some(t);
                 }
             }
         }
@@ -9082,14 +8824,14 @@ impl AppState {
                 && t.provider == provider
                 && t.video_id == video_id
             {
-                return Some(t.clone());
+                return Some(t);
             }
             if let Some(t) = res
                 .songs
                 .iter()
                 .find(|t| t.provider == provider && t.video_id == video_id)
             {
-                return Some(t.clone());
+                return Some(t);
             }
         }
         if let Some(t) = self
@@ -9098,7 +8840,7 @@ impl AppState {
             .iter()
             .find(|t| t.provider == provider && t.video_id == video_id)
         {
-            return Some(t.clone());
+            return Some(t);
         }
         for section in &self.history_sections {
             if let Some(t) = section
@@ -9106,7 +8848,7 @@ impl AppState {
                 .iter()
                 .find(|t| t.provider == provider && t.video_id == video_id)
             {
-                return Some(t.clone());
+                return Some(t);
             }
         }
         None
@@ -9301,58 +9043,20 @@ fn shelf_item_dedup_key(item: &ShelfItem) -> (MusicProvider, u8, String) {
     }
 }
 
-fn interleave_shelf_items(a: &[ShelfItem], b: &[ShelfItem]) -> Vec<ShelfItem> {
+fn interleave_dedup<T: Clone, K: Eq + Hash>(a: &[T], b: &[T], key: impl Fn(&T) -> K) -> Vec<T> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     let mut seen = HashSet::new();
     let max_len = a.len().max(b.len());
     for idx in 0..max_len {
         if let Some(item) = a.get(idx)
-            && seen.insert(shelf_item_dedup_key(item))
+            && seen.insert(key(item))
         {
             out.push(item.clone());
         }
         if let Some(item) = b.get(idx)
-            && seen.insert(shelf_item_dedup_key(item))
+            && seen.insert(key(item))
         {
             out.push(item.clone());
-        }
-    }
-    out
-}
-
-fn interleave_tracks(a: &[Track], b: &[Track]) -> Vec<Track> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut seen = HashSet::new();
-    let max_len = a.len().max(b.len());
-    for idx in 0..max_len {
-        if let Some(track) = a.get(idx)
-            && seen.insert((track.provider, track.video_id.trim().to_string()))
-        {
-            out.push(track.clone());
-        }
-        if let Some(track) = b.get(idx)
-            && seen.insert((track.provider, track.video_id.trim().to_string()))
-        {
-            out.push(track.clone());
-        }
-    }
-    out
-}
-
-fn interleave_browses(a: &[BrowseSummary], b: &[BrowseSummary]) -> Vec<BrowseSummary> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut seen = HashSet::new();
-    let max_len = a.len().max(b.len());
-    for idx in 0..max_len {
-        if let Some(browse) = a.get(idx)
-            && seen.insert((browse.provider, browse.browse_id.trim().to_string()))
-        {
-            out.push(browse.clone());
-        }
-        if let Some(browse) = b.get(idx)
-            && seen.insert((browse.provider, browse.browse_id.trim().to_string()))
-        {
-            out.push(browse.clone());
         }
     }
     out
@@ -9369,7 +9073,7 @@ fn push_or_merge_shelf(out: &mut Vec<HomeShelf>, shelf: HomeShelf) {
                 .trim()
                 .eq_ignore_ascii_case(shelf.title.trim())
     }) {
-        existing.items = interleave_shelf_items(&existing.items, &shelf.items);
+        existing.items = interleave_dedup(&existing.items, &shelf.items, shelf_item_dedup_key);
     } else {
         out.push(shelf);
     }
@@ -9501,13 +9205,13 @@ pub fn pool_home_shelves(ytm: &[HomeShelf], spotify: &[HomeShelf]) -> Vec<HomeSh
                 HomeShelf {
                     title: shelf.title.clone(),
                     layout: shelf.layout,
-                    items: interleave_shelf_items(&shelf.items, &sp_rem[j].items),
+                    items: interleave_dedup(&shelf.items, &sp_rem[j].items, shelf_item_dedup_key),
                 }
             } else {
                 HomeShelf {
                     title: shelf.title.clone(),
                     layout: shelf.layout,
-                    items: interleave_shelf_items(&shelf.items, &[]),
+                    items: interleave_dedup(&shelf.items, &[], shelf_item_dedup_key),
                 }
             };
             push_or_merge_shelf(&mut out, combined);
@@ -9525,13 +9229,13 @@ pub fn pool_home_shelves(ytm: &[HomeShelf], spotify: &[HomeShelf]) -> Vec<HomeSh
                 HomeShelf {
                     title: yt_rem[j].title.clone(),
                     layout: shelf.layout,
-                    items: interleave_shelf_items(&yt_rem[j].items, &shelf.items),
+                    items: interleave_dedup(&yt_rem[j].items, &shelf.items, shelf_item_dedup_key),
                 }
             } else {
                 HomeShelf {
                     title: shelf.title.clone(),
                     layout: shelf.layout,
-                    items: interleave_shelf_items(&shelf.items, &[]),
+                    items: interleave_dedup(&shelf.items, &[], shelf_item_dedup_key),
                 }
             };
             push_or_merge_shelf(&mut out, combined);
@@ -9587,10 +9291,26 @@ pub fn pool_search_results(
                 query: query.to_string(),
                 filter,
                 top_result,
-                songs: interleave_tracks(&yt.songs, &sp.songs),
-                albums: interleave_browses(&yt.albums, &sp.albums),
-                artists: interleave_browses(&yt.artists, &sp.artists),
-                playlists: interleave_browses(&yt.playlists, &sp.playlists),
+                songs: interleave_dedup(
+                    &yt.songs,
+                    &sp.songs,
+                    |t| (t.provider, t.video_id.trim().to_string()),
+                ),
+                albums: interleave_dedup(
+                    &yt.albums,
+                    &sp.albums,
+                    |b| (b.provider, b.browse_id.trim().to_string()),
+                ),
+                artists: interleave_dedup(
+                    &yt.artists,
+                    &sp.artists,
+                    |b| (b.provider, b.browse_id.trim().to_string()),
+                ),
+                playlists: interleave_dedup(
+                    &yt.playlists,
+                    &sp.playlists,
+                    |b| (b.provider, b.browse_id.trim().to_string()),
+                ),
             })
         }
     }
@@ -9598,10 +9318,26 @@ pub fn pool_search_results(
 
 pub fn pool_library_data(ytm: &LibraryData, spotify: &LibraryData) -> LibraryData {
     LibraryData {
-        liked_songs: interleave_tracks(&ytm.liked_songs, &spotify.liked_songs),
-        playlists: interleave_browses(&ytm.playlists, &spotify.playlists),
-        albums: interleave_browses(&ytm.albums, &spotify.albums),
-        artists: interleave_browses(&ytm.artists, &spotify.artists),
+        liked_songs: interleave_dedup(
+            &ytm.liked_songs,
+            &spotify.liked_songs,
+            |t| (t.provider, t.video_id.trim().to_string()),
+        ),
+        playlists: interleave_dedup(
+            &ytm.playlists,
+            &spotify.playlists,
+            |b| (b.provider, b.browse_id.trim().to_string()),
+        ),
+        albums: interleave_dedup(
+            &ytm.albums,
+            &spotify.albums,
+            |b| (b.provider, b.browse_id.trim().to_string()),
+        ),
+        artists: interleave_dedup(
+            &ytm.artists,
+            &spotify.artists,
+            |b| (b.provider, b.browse_id.trim().to_string()),
+        ),
     }
 }
 
@@ -9672,29 +9408,6 @@ fn wake_ui(waker: &Option<Waker>) {
     if let Some(w) = waker {
         w();
     }
-}
-
-fn collect_shelf_track_ids(shelves: &[HomeShelf]) -> Vec<String> {
-    let mut ids = Vec::new();
-    for layout in [ShelfLayout::TrackList, ShelfLayout::CardGrid] {
-        for shelf in shelves.iter().filter(|s| s.layout == layout) {
-            for item in &shelf.items {
-                if let ShelfItem::Track(track) = item {
-                    ids.push(track.video_id.clone());
-                }
-            }
-        }
-    }
-    ids
-}
-
-fn collect_search_track_ids(results: &SearchResults) -> Vec<String> {
-    let mut ids = Vec::new();
-    if let Some(ShelfItem::Track(track)) = &results.top_result {
-        ids.push(track.video_id.clone());
-    }
-    ids.extend(results.songs.iter().map(|t| t.video_id.clone()));
-    ids
 }
 
 fn collect_shelf_artwork(shelves: &[HomeShelf]) -> Vec<String> {
@@ -10065,15 +9778,6 @@ fn collect_library_artwork(library: &LibraryData) -> Vec<String> {
         }
     }
     urls
-}
-
-fn collect_history_track_ids(sections: &[HistorySection]) -> Vec<String> {
-    sections
-        .iter()
-        .flat_map(|s| s.tracks.iter())
-        .take(8)
-        .map(|t| t.video_id.clone())
-        .collect()
 }
 
 fn collect_history_artwork(sections: &[HistorySection]) -> Vec<String> {
@@ -11137,25 +10841,25 @@ mod tests {
         );
 
         // Past and current indices are not valid upcoming tracks.
-        assert!(!state.valid_upcoming_queue_index(0, "t0"));
-        assert!(!state.valid_upcoming_queue_index(1, "t1"));
-        assert!(!state.remove_upcoming_queue_track(1, "t1"));
+        assert!(!state.valid_upcoming_queue_index_for(0, MusicProvider::YouTubeMusic, "t0"));
+        assert!(!state.valid_upcoming_queue_index_for(1, MusicProvider::YouTubeMusic, "t1"));
+        assert!(!state.remove_upcoming_queue_track_for(1, MusicProvider::YouTubeMusic, "t1"));
 
         // Mismatched video_id or out-of-bounds index are rejected.
-        assert!(!state.valid_upcoming_queue_index(2, "t3"));
-        assert!(!state.valid_upcoming_queue_index(9, "t2"));
-        assert!(!state.remove_upcoming_queue_track(2, "t3"));
+        assert!(!state.valid_upcoming_queue_index_for(2, MusicProvider::YouTubeMusic, "t3"));
+        assert!(!state.valid_upcoming_queue_index_for(9, MusicProvider::YouTubeMusic, "t2"));
+        assert!(!state.remove_upcoming_queue_track_for(2, MusicProvider::YouTubeMusic, "t3"));
 
         // Valid upcoming index succeeds and shifts later tracks.
-        assert!(state.valid_upcoming_queue_index(2, "t2"));
-        assert!(state.remove_upcoming_queue_track(2, "t2"));
+        assert!(state.valid_upcoming_queue_index_for(2, MusicProvider::YouTubeMusic, "t2"));
+        assert!(state.remove_upcoming_queue_track_for(2, MusicProvider::YouTubeMusic, "t2"));
         let ids: Vec<&str> = state.queue.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(ids, vec!["t0", "t1", "t3"]);
         assert_eq!(state.queue_index, Some(1));
 
         // Previously valid index for t3 (3) is now stale after shift.
-        assert!(!state.valid_upcoming_queue_index(3, "t3"));
-        assert!(state.valid_upcoming_queue_index(2, "t3"));
+        assert!(!state.valid_upcoming_queue_index_for(3, MusicProvider::YouTubeMusic, "t3"));
+        assert!(state.valid_upcoming_queue_index_for(2, MusicProvider::YouTubeMusic, "t3"));
     }
 
     #[test]
@@ -11163,7 +10867,7 @@ mod tests {
         let mut state = test_state();
         let unliked_copy = make_track("v1", "Song");
         state.play_track_now(unliked_copy.clone());
-        assert!(!state.is_track_liked("v1", false));
+        assert!(!state.is_track_liked_for(MusicProvider::YouTubeMusic, "v1", false));
 
         let mut liked_copy = unliked_copy;
         liked_copy.is_liked = true;
@@ -11171,9 +10875,9 @@ mod tests {
 
         // Even though the queue still holds a stale `is_liked: false` copy,
         // `library.liked_songs` takes precedence.
-        assert!(state.is_track_liked("v1", false));
-        assert!(!state.is_track_liked("unknown", false));
-        assert!(state.is_track_liked("unknown", true));
+        assert!(state.is_track_liked_for(MusicProvider::YouTubeMusic, "v1", false));
+        assert!(!state.is_track_liked_for(MusicProvider::YouTubeMusic, "unknown", false));
+        assert!(state.is_track_liked_for(MusicProvider::YouTubeMusic, "unknown", true));
     }
 
     #[test]
@@ -13567,7 +13271,12 @@ mod tests {
             albums: Vec::new(),
             more_tracks_browse_id: None,
         };
-        state.apply_external_collection(detail.clone(), false, 0);
+        state.apply_external_collection_with_origin(
+            detail.clone(),
+            false,
+            0,
+            QueueOrigin::Agent(None),
+        );
         state.remove_track_from_playlist("VLPL_evening".to_string(), seed, &mut tx);
         let remove_seq = state.playlist_op_seq;
         assert!(
@@ -13702,7 +13411,12 @@ mod tests {
             albums: Vec::new(),
             more_tracks_browse_id: None,
         };
-        state.apply_external_collection(detail.clone(), false, 0);
+        state.apply_external_collection_with_origin(
+            detail.clone(),
+            false,
+            0,
+            QueueOrigin::Agent(None),
+        );
         state.remove_track_from_playlist("VLPL_ghost".to_string(), t1.clone(), &mut tx);
         let first_remove_seq = state.playlist_op_seq;
         // Concurrent second removal bumps playlist_op_seq.
@@ -13748,7 +13462,7 @@ mod tests {
             albums: Vec::new(),
             more_tracks_browse_id: None,
         };
-        state.apply_external_collection(sp_detail, false, 0);
+        state.apply_external_collection_with_origin(sp_detail, false, 0, QueueOrigin::Agent(None));
         state.remove_track_from_playlist(
             "spotify:playlist:sp_mix".to_string(),
             sp_dup.clone(),
@@ -14858,7 +14572,12 @@ mod tests {
             more_tracks_browse_id: Some("VLOLAK5uy_more".to_string()),
         };
 
-        state.apply_external_collection(artist_detail, false, 0);
+        state.apply_external_collection_with_origin(
+            artist_detail,
+            false,
+            0,
+            QueueOrigin::Agent(None),
+        );
         let seq = state.collection_seq;
         let epoch = state.provider_epoch(MusicProvider::YouTubeMusic);
         assert!(!state.artist_top_songs_expanded);
@@ -14950,7 +14669,12 @@ mod tests {
             more_tracks_browse_id: Some("VLOLAK5uy_retry".to_string()),
         };
 
-        state.apply_external_collection(artist_detail, false, 0);
+        state.apply_external_collection_with_origin(
+            artist_detail,
+            false,
+            0,
+            QueueOrigin::Agent(None),
+        );
         let seq = state.collection_seq;
         let epoch = state.provider_epoch(MusicProvider::YouTubeMusic);
 
@@ -15276,7 +15000,7 @@ mod tests {
         state.play_track_with_options_and_source(t1.clone(), false, QueueSource::Mcp);
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_source_kinds(), vec![QueueSource::Mcp]);
-        assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Mcp));
 
         assert_eq!(state.enqueue_track_with_source(t2.clone(), QueueSource::User), 1);
         state.assert_queue_sources_in_sync();
@@ -15317,7 +15041,7 @@ mod tests {
         );
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
-        assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Mcp));
         assert_eq!(
             state.queue_source_kinds(),
             vec![
@@ -15337,7 +15061,7 @@ mod tests {
         );
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(1));
-        assert_eq!(state.current_track_source, Some(QueueSource::User));
+        assert_eq!(state.current_track_source(), Some(QueueSource::User));
         assert_eq!(state.queue[1].video_id, "t8");
 
         state
@@ -15359,21 +15083,21 @@ mod tests {
         state.remove_from_queue(0);
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
-        assert_eq!(state.current_track_source, Some(QueueSource::User));
+        assert_eq!(state.current_track_source(), Some(QueueSource::User));
         assert_eq!(state.queue[0].video_id, "t8");
 
         // Remove after queue_index (index 2).
         state.remove_from_queue(2);
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
-        assert_eq!(state.current_track_source, Some(QueueSource::User));
+        assert_eq!(state.current_track_source(), Some(QueueSource::User));
 
         // Remove at queue_index (index 0) advances to next track (t9, User).
         state.remove_from_queue(0);
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
         assert_eq!(state.queue[0].video_id, "t9");
-        assert_eq!(state.current_track_source, Some(QueueSource::User));
+        assert_eq!(state.current_track_source(), Some(QueueSource::User));
 
         // clear_upcoming_queue truncates queue and queue_meta together.
         state.clear_upcoming_queue();
@@ -15382,12 +15106,12 @@ mod tests {
         assert_eq!(state.queue_source_kinds(), vec![QueueSource::User]);
 
         // clear_entire_queue empties everything.
-        state.clear_entire_queue();
+        state.clear_entire_queue_with_origin(QueueOrigin::User);
         state.assert_queue_sources_in_sync();
         assert!(state.queue.is_empty());
         assert!(state.queue_meta.is_empty());
         assert_eq!(state.queue_index, None);
-        assert_eq!(state.current_track_source, None);
+        assert_eq!(state.current_track_source(), None);
 
         // play_next_many_with_source on empty queue with play_now: false.
         assert_eq!(
@@ -15396,7 +15120,7 @@ mod tests {
         );
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, None);
-        assert_eq!(state.current_track_source, None);
+        assert_eq!(state.current_track_source(), None);
         assert_eq!(state.queue_source_kinds(), vec![QueueSource::Mcp, QueueSource::Mcp]);
 
         // play_next_many_with_source when queue_index is None and play_now: true.
@@ -15406,33 +15130,33 @@ mod tests {
         );
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
-        assert_eq!(state.current_track_source, Some(QueueSource::User));
+        assert_eq!(state.current_track_source(), Some(QueueSource::User));
         assert_eq!(
             state.queue_source_kinds(),
             vec![QueueSource::User, QueueSource::Mcp, QueueSource::Mcp]
         );
 
         // play_next_many_with_source on empty queue with play_now: true.
-        state.clear_entire_queue();
+        state.clear_entire_queue_with_origin(QueueOrigin::User);
         assert_eq!(
             state.play_next_many_with_source(vec![t4.clone(), t5.clone()], QueueSource::Mcp, true),
             2
         );
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
-        assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Mcp));
 
         // set_queue_with_source with play_now: true.
         state.set_queue_with_source(vec![t1.clone(), t2.clone()], 1, true, QueueSource::Mcp);
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(1));
-        assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Mcp));
 
         // set_queue_with_source with play_now: false.
         state.set_queue_with_source(vec![t3.clone(), t4.clone()], 0, false, QueueSource::User);
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
-        assert_eq!(state.current_track_source, Some(QueueSource::User));
+        assert_eq!(state.current_track_source(), Some(QueueSource::User));
         assert_eq!(state.playback.status, PlaybackStatus::Stopped);
 
         // Remove all remaining items until queue is empty.
@@ -15442,13 +15166,13 @@ mod tests {
         state.assert_queue_sources_in_sync();
         assert!(state.queue.is_empty());
         assert_eq!(state.queue_index, None);
-        assert_eq!(state.current_track_source, None);
+        assert_eq!(state.current_track_source(), None);
 
         // play_next_with_source on empty queue starts playback with source.
         assert!(state.play_next_with_source(t5, QueueSource::Mcp));
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(0));
-        assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Mcp));
     }
 
     #[test]
@@ -15484,13 +15208,13 @@ mod tests {
         state.playback.position_secs = 200.0;
         assert!(state.handle_track_ended("u1"));
         assert_eq!(state.queue_index, Some(1));
-        assert_eq!(state.current_track_source, Some(QueueSource::User));
+        assert_eq!(state.current_track_source(), Some(QueueSource::User));
 
         // User track early skip -> advances to m1 (Mcp).
         state.playback.position_secs = 10.0;
         state.next_track();
         assert_eq!(state.queue_index, Some(2));
-        assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Mcp));
 
         // Likes/unlikes: current track (Mcp), queued-not-current track (Radio), unqueued track (None).
         state.toggle_like_track_for(MusicProvider::YouTubeMusic, "m1".to_string(), false);
@@ -15505,19 +15229,19 @@ mod tests {
         state.playback.position_secs = 10.0;
         state.next_track();
         assert_eq!(state.queue_index, Some(3));
-        assert_eq!(state.current_track_source, Some(QueueSource::Mcp));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Mcp));
 
         // MCP track queue removal -> advances to r1 (Radio).
         state.remove_from_queue_with_reason(3, "mcp_removed");
         state.assert_queue_sources_in_sync();
         assert_eq!(state.queue_index, Some(3));
-        assert_eq!(state.current_track_source, Some(QueueSource::Radio));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Radio));
 
         // Radio track completion -> advances to r2 (Radio).
         state.playback.position_secs = 200.0;
         assert!(state.handle_track_ended("r1"));
         assert_eq!(state.queue_index, Some(4));
-        assert_eq!(state.current_track_source, Some(QueueSource::Radio));
+        assert_eq!(state.current_track_source(), Some(QueueSource::Radio));
 
         // Radio track queue removal.
         state.remove_from_queue(4);
@@ -16074,7 +15798,6 @@ mod tests {
             .map(QueueEntryMeta::from)
             .collect();
         state.queue_index = Some(1);
-        state.sync_current_track_source();
 
         let before_pairs: Vec<(String, QueueSource)> = state.queue[2..]
             .iter()
@@ -16226,7 +15949,7 @@ mod tests {
         state.clear_queue_keeping_current(QueueOrigin::agent(None));
         assert!(state.queue_revision() > last);
         last = state.queue_revision();
-        state.clear_entire_queue();
+        state.clear_entire_queue_with_origin(QueueOrigin::User);
         assert!(state.queue_revision() > last);
         state.assert_queue_sources_in_sync();
     }
@@ -16280,7 +16003,6 @@ mod tests {
             .zip(queue_labels(&state))
             .collect();
         state.queue_index = Some(0);
-        state.sync_current_track_source();
         state.shuffle_enabled = false;
         state.toggle_shuffle();
         let pairs_after: HashSet<(String, String)> = queue_ids(&state)
@@ -16404,7 +16126,7 @@ mod tests {
         state.clear_upcoming_queue();
         state.clear_entire_queue_with_origin(QueueOrigin::agent(None));
         // Clearing an empty queue logs nothing.
-        state.clear_entire_queue();
+        state.clear_entire_queue_with_origin(QueueOrigin::User);
 
         let signals = queue_replaced_signals(&state);
         let summary: Vec<(String, String, u64, u64)> = signals

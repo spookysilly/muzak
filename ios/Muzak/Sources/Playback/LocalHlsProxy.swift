@@ -146,7 +146,6 @@ final class LocalHlsProxy: @unchecked Sendable {
     private static let diskCacheLimitBytes: UInt64 = 300 * 1024 * 1024
     private static let diskSweepWriteThresholdBytes: UInt64 = 4 * 1024 * 1024
     private static let maxHeaderRequestBytes = 16 * 1024
-    private static let defaultUserAgent = WebIdentity.safariUserAgent
 
     private let serverLock = NSLock()
     private let sessionLock = NSLock()
@@ -354,9 +353,7 @@ final class LocalHlsProxy: @unchecked Sendable {
     // MARK: - Prepare fMP4 Stream (ISO BMFF sidx -> HLS)
 
     func prepareFmp4Stream(
-        _ stream: DecipheredPremiumStream,
-        fallbackUrl: String? = nil,
-        prewarmSegment0: Bool = true
+        _ stream: DecipheredPremiumStream
     ) async throws -> ProxyPreparedStream {
         let port = try ensureStarted()
         guard let sourceUrl = URL(string: stream.url) else {
@@ -373,8 +370,6 @@ final class LocalHlsProxy: @unchecked Sendable {
                 return try await self.performPrepareFmp4(
                     stream: stream,
                     sourceUrl: sourceUrl,
-                    fallbackUrl: fallbackUrl,
-                    prewarmSegment0: prewarmSegment0,
                     port: port,
                     expectedGeneration: expectedGeneration
                 )
@@ -386,8 +381,6 @@ final class LocalHlsProxy: @unchecked Sendable {
     private func performPrepareFmp4(
         stream: DecipheredPremiumStream,
         sourceUrl: URL,
-        fallbackUrl: String?,
-        prewarmSegment0: Bool,
         port: UInt16,
         expectedGeneration: UInt64
     ) async throws -> ProxyPreparedStream {
@@ -443,7 +436,7 @@ final class LocalHlsProxy: @unchecked Sendable {
         let maxSegDur = parsed.segments.map(\.duration).max() ?? 10.0
         let targetDuration = max(1, Int(ceil(maxSegDur)))
 
-        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let token = Self.newSessionToken()
         let session = ProxySession(
             token: token,
             videoId: stream.videoId,
@@ -452,7 +445,7 @@ final class LocalHlsProxy: @unchecked Sendable {
             isFmp4: true,
             hasInitSegment: true,
             initSourceUrl: nil,
-            fallbackUrl: fallbackUrl,
+            fallbackUrl: nil,
             userAgent: stream.userAgent,
             codec: stream.codec,
             bitrateKbps: stream.bitrateKbps,
@@ -476,7 +469,7 @@ final class LocalHlsProxy: @unchecked Sendable {
             totalBytesHint: stream.contentLength
         )
 
-        if prewarmSegment0 && !segments.isEmpty {
+        if !segments.isEmpty {
             _ = try await fetchSegmentData(session: session, index: 0)
         }
 
@@ -499,8 +492,7 @@ final class LocalHlsProxy: @unchecked Sendable {
         userAgent: String,
         codec: String,
         bitrateKbps: Int?,
-        durationSecs: Double?,
-        prewarmInitialSegments: Bool = true
+        durationSecs: Double?
     ) async throws -> ProxyPreparedStream {
         let port = try ensureStarted()
         guard let initialUrl = URL(string: playlistUrl) else {
@@ -527,7 +519,6 @@ final class LocalHlsProxy: @unchecked Sendable {
                     codec: codec,
                     bitrateKbps: bitrateKbps,
                     durationSecs: durationSecs,
-                    prewarmInitialSegments: prewarmInitialSegments,
                     port: port,
                     expectedGeneration: expectedGeneration
                 )
@@ -546,7 +537,6 @@ final class LocalHlsProxy: @unchecked Sendable {
         codec: String,
         bitrateKbps: Int?,
         durationSecs: Double?,
-        prewarmInitialSegments: Bool,
         port: UInt16,
         expectedGeneration: UInt64
     ) async throws -> ProxyPreparedStream {
@@ -587,7 +577,7 @@ final class LocalHlsProxy: @unchecked Sendable {
             || (parsed.segments.first?.url.pathExtension.lowercased() == "mp4")
         let hlsVersion = parsed.version ?? ((hasInit || isFmp4) ? 7 : 3)
 
-        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let token = Self.newSessionToken()
         let session = ProxySession(
             token: token,
             videoId: videoId,
@@ -615,7 +605,7 @@ final class LocalHlsProxy: @unchecked Sendable {
         }
         scheduleDiskMetaWrite(session: session, totalBytesHint: nil)
 
-        if prewarmInitialSegments && !segments.isEmpty {
+        if !segments.isEmpty {
             if hasInit {
                 _ = try await fetchInitData(session: session)
             }
@@ -1252,7 +1242,7 @@ final class LocalHlsProxy: @unchecked Sendable {
         let targetDur = meta.targetDuration ?? max(1, Int(ceil(maxSegDur)))
         let hlsVersion = meta.hlsVersion ?? (requiresInit ? 7 : 3)
         let resolvedQuality = AudioQuality(rawValue: meta.quality) ?? requestedQuality
-        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let token = Self.newSessionToken()
 
         return ProxySession(
             token: token,
@@ -1263,7 +1253,7 @@ final class LocalHlsProxy: @unchecked Sendable {
             hasInitSegment: requiresInit,
             initSourceUrl: nil,
             fallbackUrl: nil,
-            userAgent: meta.userAgent ?? Self.defaultUserAgent,
+            userAgent: meta.userAgent ?? WebIdentity.safariUserAgent,
             codec: meta.codec,
             bitrateKbps: meta.bitrateKbps,
             durationSecs: meta.durationSecs,
@@ -1283,9 +1273,12 @@ final class LocalHlsProxy: @unchecked Sendable {
         }
     }
 
-    private func scheduleDiskMetaWrite(session: ProxySession, totalBytesHint: UInt64?) {
-        let dir = trackDirectoryUrl(videoId: session.videoId, itag: session.itag)
-        let meta = DiskCacheMeta(
+    private static func newSessionToken() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    private static func diskCacheMeta(for session: ProxySession, totalBytesHint: UInt64?) -> DiskCacheMeta {
+        DiskCacheMeta(
             videoId: session.videoId,
             itag: session.itag,
             quality: session.quality.rawValue,
@@ -1302,6 +1295,11 @@ final class LocalHlsProxy: @unchecked Sendable {
             mediaSequence: session.mediaSequence,
             hlsVersion: session.hlsVersion
         )
+    }
+
+    private func scheduleDiskMetaWrite(session: ProxySession, totalBytesHint: UInt64?) {
+        let dir = trackDirectoryUrl(videoId: session.videoId, itag: session.itag)
+        let meta = Self.diskCacheMeta(for: session, totalBytesHint: totalBytesHint)
         diskIoQueue.async { [self] in
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1319,23 +1317,7 @@ final class LocalHlsProxy: @unchecked Sendable {
         totalBytesHint: UInt64?
     ) {
         let dir = trackDirectoryUrl(videoId: session.videoId, itag: session.itag)
-        let meta = DiskCacheMeta(
-            videoId: session.videoId,
-            itag: session.itag,
-            quality: session.quality.rawValue,
-            codec: session.codec,
-            bitrateKbps: session.bitrateKbps,
-            durationSecs: session.durationSecs,
-            isFmp4: session.isFmp4,
-            hasInitSegment: session.hasInitSegment,
-            segmentCount: session.segments.count,
-            segmentDurations: session.segments.map(\.duration),
-            totalBytesHint: totalBytesHint,
-            userAgent: session.userAgent,
-            targetDuration: session.targetDuration,
-            mediaSequence: session.mediaSequence,
-            hlsVersion: session.hlsVersion
-        )
+        let meta = Self.diskCacheMeta(for: session, totalBytesHint: totalBytesHint)
         diskIoQueue.async { [self] in
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)

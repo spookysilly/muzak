@@ -443,13 +443,6 @@ impl SpotifyStreamPlayer {
         Arc::clone(&self.ring)
     }
 
-    pub fn read_pcm(&self, out: &mut [f32]) -> i32 {
-        if self.stopped.load(Ordering::Acquire) {
-            return PCM_READ_EOF;
-        }
-        self.ring.read_nonblocking(out)
-    }
-
     pub fn seek(&self, position_ms: u32) -> bool {
         let control = lock_unpoison(&self.control);
         if self.stopped.load(Ordering::Acquire) {

@@ -513,7 +513,6 @@ private struct YtmSignInWebView: UIViewRepresentable {
     private static let signInURL = URL(
         string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
     )
-    private static let desktopSafariUserAgent = WebIdentity.safariUserAgent
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onCookiesCaptured: onCookiesCaptured)
@@ -526,7 +525,7 @@ private struct YtmSignInWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.customUserAgent = Self.desktopSafariUserAgent
+        webView.customUserAgent = WebIdentity.safariUserAgent
         webView.backgroundColor = UIColor(MuzakTheme.canvas)
         if let url = Self.signInURL {
             webView.load(URLRequest(url: url))

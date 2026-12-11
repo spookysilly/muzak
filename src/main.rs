@@ -257,6 +257,14 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // Every branch below that opens or closes one of these overlays returns, so this stays accurate.
+    let overlay_open = any_auth_modal
+        || any_playlist_modal
+        || s.theme_picker_open
+        || s.eq_panel_open
+        || s.speaker_picker_open
+        || s.clipboard_offer.is_some();
+
     // ⇧⌘C copies the hovered item's or current track's share link.
     let is_copy_link = !tx.key_repeat()
         && ev.is_command('c')
@@ -268,12 +276,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             !ev.mods.logo
         };
     if is_copy_link
-        && !any_auth_modal
-        && !any_playlist_modal
-        && !s.theme_picker_open
-        && !s.eq_panel_open
-        && !s.speaker_picker_open
-        && s.clipboard_offer.is_none()
+        && !overlay_open
         && (!tx.text_focused() || s.context_menu.is_some())
         && s.copy_quick_link(tx)
     {
@@ -286,12 +289,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.shift
         && !ev.mods.alt
         && !tx.text_focused()
-        && !any_auth_modal
-        && !any_playlist_modal
-        && !s.theme_picker_open
-        && !s.eq_panel_open
-        && !s.speaker_picker_open
-        && s.clipboard_offer.is_none()
+        && !overlay_open
         && s.context_menu.is_none()
     {
         s.paste_clipboard_shortcut(tx);
@@ -304,12 +302,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.shift
         && !ev.mods.alt
         && !tx.text_focused()
-        && !any_auth_modal
-        && !any_playlist_modal
-        && !s.theme_picker_open
-        && !s.eq_panel_open
-        && !s.speaker_picker_open
-        && s.clipboard_offer.is_none()
+        && !overlay_open
         && s.context_menu.is_none()
         && s.can_navigate_back()
     {
@@ -324,12 +317,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.shift
         && !ev.mods.alt
         && !tx.text_focused()
-        && !any_auth_modal
-        && !any_playlist_modal
-        && !s.theme_picker_open
-        && !s.eq_panel_open
-        && !s.speaker_picker_open
-        && s.clipboard_offer.is_none()
+        && !overlay_open
         && s.context_menu.is_none()
         && s.can_navigate_forward()
     {
@@ -576,15 +564,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // Do not intercept typing/navigation keys when an editor, modal, popover, or context menu is active.
-    if tx.text_focused()
-        || any_auth_modal
-        || any_playlist_modal
-        || s.theme_picker_open
-        || s.eq_panel_open
-        || s.speaker_picker_open
-        || s.clipboard_offer.is_some()
-        || s.context_menu.is_some()
-    {
+    if tx.text_focused() || overlay_open || s.context_menu.is_some() {
         return false;
     }
 

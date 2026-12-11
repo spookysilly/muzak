@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
@@ -21,13 +21,16 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 use url::Url;
 
+use crate::history::{
+    SECS_PER_DAY, SECS_PER_TWO_DAYS, SECS_PER_WEEK, collapse_consecutive_tracks, now_epoch_secs,
+};
 use crate::models::{
     BrowseKind, BrowseSummary, CollectionDetail, HistorySection, HomeShelf, LibraryData,
     MusicProvider, SearchFilter, SearchResults, ShelfItem, ShelfLayout, Track, format_seconds,
 };
 
 const DEFAULT_SPOTIFY_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
-const DEFAULT_SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
+pub const DEFAULT_SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const SPOTIFY_API_BASE: &str = "https://api.spotify.com/v1";
 const SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const SPOTIFY_OEMBED_URL: &str = "https://open.spotify.com/oembed";
@@ -54,10 +57,6 @@ const OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
 const METADATA_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const SPCLIENT_TRACK_BATCH_TIMEOUT: Duration = Duration::from_secs(10);
 const SPCLIENT_TRACK_CONCURRENCY: usize = 8;
-
-const SECS_PER_DAY: u64 = 86_400;
-const SECS_PER_TWO_DAYS: u64 = 172_800;
-const SECS_PER_WEEK: u64 = 604_800;
 
 const MAX_COLLECTION_TRACKS: usize = 200;
 const MAX_PAGINATION_PAGES: usize = 10;
@@ -173,11 +172,7 @@ pub fn spotify_config_path_in(dir: &Path) -> PathBuf {
 }
 
 pub fn spotify_config_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    spotify_config_path_in(&home.join(".config").join("youtube-rune"))
+    spotify_config_path_in(&crate::auth::config_dir())
 }
 
 pub fn has_saved_credentials_at(path: &Path) -> bool {
@@ -2640,91 +2635,13 @@ pub fn save_spotify_credentials_to(
     path: &Path,
     creds: &SpotifyAuthCredentials,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "Failed to create config directory {}: {err}",
-                parent.display()
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                format!(
-                    "Failed to set permissions on config directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-
     let json = serde_json::to_string_pretty(creds)
         .map_err(|err| format!("Failed to serialize Spotify credentials: {err}"))?;
-
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|err| format!("Failed to open {}: {err}", tmp_path.display()))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "Failed to set permissions on {}: {err}",
-                    tmp_path.display()
-                )
-            })?;
-        if let Err(err) = file
-            .write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to write {}: {err}", tmp_path.display()));
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|err| format!("Failed to open {}: {err}", tmp_path.display()))?;
-        if let Err(err) = file
-            .write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to write {}: {err}", tmp_path.display()));
-        }
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed to commit {}: {err}", path.display()));
-    }
-
-    Ok(())
+    crate::auth::write_private_file_atomic(path, json.as_bytes())
 }
 
 pub fn clear_spotify_credentials_at(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("Failed to remove {}: {err}", path.display())),
-    }
+    crate::auth::remove_file_if_exists(path)
 }
 
 fn parse_spotify_collection_uri(input: &str) -> Option<(BrowseKind, String)> {
@@ -3600,13 +3517,6 @@ fn format_artist_subtitle(value: &Value) -> String {
     "Artist".to_string()
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn parse_iso8601_epoch_secs(ts: &str) -> Option<u64> {
     let trimmed = ts.trim();
     let (date_part, time_and_tz) = trimmed.split_once('T').or_else(|| trimmed.split_once('t'))?;
@@ -3732,20 +3642,6 @@ fn group_recently_played(
         }
     }
     sections
-}
-
-fn collapse_consecutive_tracks(tracks: impl IntoIterator<Item = Track>) -> Vec<Track> {
-    let mut out: Vec<Track> = Vec::new();
-    for track in tracks {
-        if out
-            .last()
-            .is_some_and(|prev| prev.video_id.trim() == track.video_id.trim())
-        {
-            continue;
-        }
-        out.push(track);
-    }
-    out
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use crate::models::{BrowseKind, CollectionDetail, MusicProvider, Track};
+use crate::spotify::is_valid_spotify_id;
 
 const MAX_URL_CHARS: usize = 2048;
 
@@ -26,14 +27,13 @@ impl ClipboardMediaTarget {
         }
     }
 
-    #[allow(dead_code)]
     pub fn provider(&self) -> MusicProvider {
         match self {
             Self::Track { provider, .. } | Self::Playlist { provider, .. } => *provider,
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn kind(&self) -> Option<BrowseKind> {
         match self {
             Self::Track { .. } => None,
@@ -194,7 +194,6 @@ pub fn parse_youtube_url(input: &str) -> Option<ClipboardMediaTarget> {
     }
 }
 
-#[allow(dead_code)]
 pub fn parse_spotify_url(input: &str) -> Option<ClipboardMediaTarget> {
     if input.len() > MAX_URL_CHARS * 4 {
         return None;
@@ -310,7 +309,6 @@ pub fn parse_spotify_url(input: &str) -> Option<ClipboardMediaTarget> {
     }
 }
 
-#[allow(dead_code)]
 pub fn parse_media_url(input: &str) -> Option<ClipboardMediaTarget> {
     parse_youtube_url(input).or_else(|| parse_spotify_url(input))
 }
@@ -353,8 +351,9 @@ fn split_authority(s: &str) -> (&str, &str) {
     }
 }
 
-fn parse_allowed_host(authority: &str) -> Option<&'static str> {
-    let host = match authority.split_once(':') {
+/// Strips a valid numeric port from `authority`; `None` if the port is malformed.
+fn strip_port(authority: &str) -> Option<&str> {
+    match authority.split_once(':') {
         Some((h, port)) => {
             if port.is_empty()
                 || !port.bytes().all(|b| b.is_ascii_digit())
@@ -362,10 +361,14 @@ fn parse_allowed_host(authority: &str) -> Option<&'static str> {
             {
                 return None;
             }
-            h
+            Some(h)
         }
-        None => authority,
-    };
+        None => Some(authority),
+    }
+}
+
+fn parse_allowed_host(authority: &str) -> Option<&'static str> {
+    let host = strip_port(authority)?;
 
     if host.eq_ignore_ascii_case("music.youtube.com") {
         Some("music.youtube.com")
@@ -445,17 +448,8 @@ fn find_query_param(query: &str, name: &str) -> Option<String> {
 }
 
 fn is_allowed_spotify_host(authority: &str) -> bool {
-    let host = match authority.split_once(':') {
-        Some((h, port)) => {
-            if port.is_empty()
-                || !port.bytes().all(|b| b.is_ascii_digit())
-                || port.parse::<u16>().is_err()
-            {
-                return false;
-            }
-            h
-        }
-        None => authority,
+    let Some(host) = strip_port(authority) else {
+        return false;
     };
 
     host.eq_ignore_ascii_case("open.spotify.com") || host.eq_ignore_ascii_case("play.spotify.com")
@@ -480,10 +474,6 @@ fn is_spotify_intl_segment(segment: &str) -> bool {
         && segment[5..]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn is_valid_spotify_id(id: &str) -> bool {
-    id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn is_valid_video_id(id: &str) -> bool {

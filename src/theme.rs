@@ -136,16 +136,12 @@ pub fn all_themes() -> &'static [ThemeInfo] {
             rest = after;
         }
 
-        let default_json = parsed
-            .iter()
-            .find(|(head, _)| head.id == DEFAULT_THEME_ID)
-            .map_or("", |(_, json)| *json);
-
         let mut themes = Vec::with_capacity(parsed.len().max(1));
         themes.push(ThemeInfo {
             id: DEFAULT_THEME_ID.to_string(),
             name: "OpenCode".to_string(),
-            json: default_json,
+            // Never read: swatch_for and build_kit handle the default theme before tokens.
+            json: "",
             tokens: OnceLock::new(),
         });
         for (head, json) in parsed {

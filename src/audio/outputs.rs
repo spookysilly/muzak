@@ -9,7 +9,7 @@
 //! Muzak does not control it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
 use coreaudio::{
@@ -18,31 +18,11 @@ use coreaudio::{
     SYSTEM_DEFAULT_OUTPUT, SYSTEM_DEFAULT_SYSTEM_OUTPUT, SYSTEM_DEVICES, Scope, System,
 };
 
-#[cfg(target_os = "macos")]
-use super::route_monitor::{DATA_SOURCE_HEADPHONES, DATA_SOURCE_LINE_OUT, DATA_SOURCE_SPDIF};
+use super::lock_unpoison;
 use super::route_monitor::{
     TRANSPORT_AIRPLAY, TRANSPORT_BLUETOOTH, TRANSPORT_BLUETOOTH_LE, TRANSPORT_BUILT_IN,
 };
 use crate::models::{AudioOutputDevice, AudioOutputKind, AudioOutputsSnapshot};
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-#[cfg(target_os = "macos")]
-fn infer_built_in_data_source_from_uid(uid: &str) -> Option<u32> {
-    let lower = uid.to_ascii_lowercase();
-    if lower.contains("headphone") {
-        Some(DATA_SOURCE_HEADPHONES)
-    } else if lower.contains("lineout") || lower.contains("line_out") || lower.contains("line-out")
-    {
-        Some(DATA_SOURCE_LINE_OUT)
-    } else if lower.contains("spdif") || lower.contains("digital") {
-        Some(DATA_SOURCE_SPDIF)
-    } else {
-        None
-    }
-}
 
 /// Devices that should never be offered as a selectable output: hidden
 /// devices, aggregates, and AirPlay (picked in Control Center instead).
@@ -180,7 +160,7 @@ pub fn enumerate_outputs() -> Vec<AudioOutputDevice> {
             device
                 .get_property(DEVICE_OUTPUT_DATA_SOURCE.for_element(0))
                 .ok()
-                .or_else(|| infer_built_in_data_source_from_uid(&uid))
+                .or_else(|| super::route_monitor::infer_built_in_data_source_from_uid(&uid))
         } else {
             None
         };

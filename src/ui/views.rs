@@ -181,28 +181,6 @@ fn hover_armed_inline_nav_link(
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn track_subtitle_row(
-    s: &AppState,
-    k: &Kit,
-    track: &Track,
-    key_prefix: &str,
-    show_source_label: bool,
-    focusable: bool,
-    on_row_play: Option<RowPlayAction>,
-) -> El {
-    track_subtitle_row_with_album(
-        s,
-        k,
-        track,
-        key_prefix,
-        show_source_label,
-        true,
-        focusable,
-        on_row_play,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn track_subtitle_row_with_album(
     s: &AppState,
@@ -946,22 +924,17 @@ fn search_results_body(
         );
     }
 
-    let filtered_songs: Vec<Track> = if !visible_liked_tracks.is_empty() {
-        results
-            .songs
-            .iter()
-            .filter(|track| !AppState::is_track_in_list(track, visible_liked_tracks))
-            .cloned()
-            .collect()
-    } else {
-        results.songs.clone()
-    };
+    let songs_all: std::sync::Arc<[Track]> = results
+        .songs
+        .iter()
+        .filter(|track| !AppState::is_track_in_list(track, visible_liked_tracks))
+        .cloned()
+        .collect();
 
-    if !filtered_songs.is_empty() {
+    if !songs_all.is_empty() {
         let show_source = s.show_source_labels();
-        let songs_all: std::sync::Arc<[Track]> = filtered_songs.clone().into();
         let mut list = col().key("search-songs-list").w_full().gap(2.0);
-        for (idx, track) in filtered_songs.iter().enumerate() {
+        for (idx, track) in songs_all.iter().enumerate() {
             let queue_arc = std::sync::Arc::clone(&songs_all);
             list = list.child(track_list_row(
                 s,
@@ -2719,19 +2692,29 @@ fn queue_view(s: &AppState, k: &Kit, is_compact: bool, content_w: f32) -> El {
 #[derive(Clone, Copy)]
 struct TrackRowLayout {
     is_table: bool,
-    show_album_col: bool,
-    show_album_in_subtitle: bool,
+    album: AlbumPlacement,
     has_extra_action: bool,
+}
+
+/// Where a track row shows its album name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlbumPlacement {
+    Column,
+    Subtitle,
+    Hidden,
 }
 
 impl TrackRowLayout {
     fn table(is_compact: bool, content_w: f32, has_extra_action: bool) -> Self {
         let is_table = !is_compact && content_w >= 540.0;
-        let show_album_col = is_table && content_w >= 640.0;
+        let album = if is_table && content_w >= 640.0 {
+            AlbumPlacement::Column
+        } else {
+            AlbumPlacement::Subtitle
+        };
         Self {
             is_table,
-            show_album_col,
-            show_album_in_subtitle: !show_album_col,
+            album,
             has_extra_action,
         }
     }
@@ -2739,15 +2722,13 @@ impl TrackRowLayout {
     fn compact() -> Self {
         Self {
             is_table: false,
-            show_album_col: false,
-            show_album_in_subtitle: true,
+            album: AlbumPlacement::Subtitle,
             has_extra_action: false,
         }
     }
 
     fn without_album_col(mut self) -> Self {
-        self.show_album_col = false;
-        self.show_album_in_subtitle = false;
+        self.album = AlbumPlacement::Hidden;
         self
     }
 }
@@ -2841,7 +2822,7 @@ fn track_table_header(k: &Kit, key: impl Into<String>, layout: TrackRowLayout) -
         .gap(12.0)
         .child(
             text("Title")
-                .grow(if layout.show_album_col { 1.5 } else { 1.0 })
+                .grow(if layout.album == AlbumPlacement::Column { 1.5 } else { 1.0 })
                 .min_w(0.0)
                 .dir(Direction::Ltr)
                 .align(Align::Start)
@@ -2850,7 +2831,7 @@ fn track_table_header(k: &Kit, key: impl Into<String>, layout: TrackRowLayout) -
                 .single_line(),
         );
 
-    if layout.show_album_col {
+    if layout.album == AlbumPlacement::Column {
         main_cols = main_cols.child(
             text("Album")
                 .grow(1.0)
@@ -2927,7 +2908,7 @@ fn track_list_row(
         track,
         &key,
         show_source_label,
-        layout.show_album_in_subtitle,
+        layout.album == AlbumPlacement::Subtitle,
         false,
         Some(Arc::clone(&on_play)),
     );
@@ -3005,7 +2986,7 @@ fn track_list_row(
 
     let title_lane = row()
         .key(format!("{key}-title-lane"))
-        .grow(if layout.show_album_col { 1.5 } else { 1.0 })
+        .grow(if layout.album == AlbumPlacement::Column { 1.5 } else { 1.0 })
         .min_w(0.0)
         .center_y()
         .gap(if layout.is_table { 12.0 } else { 10.0 })
@@ -3036,7 +3017,7 @@ fn track_list_row(
         })
         .child(title_lane);
 
-    if layout.show_album_col {
+    if layout.album == AlbumPlacement::Column {
         let mut album_cell = row()
             .key(format!("{key}-album-lane"))
             .grow(1.0)
@@ -3553,25 +3534,20 @@ mod tests {
     fn track_row_layout_album_visibility_distinguishes_narrow_from_album_page() {
         let wide = TrackRowLayout::table(false, 800.0, false);
         assert!(wide.is_table);
-        assert!(wide.show_album_col);
-        assert!(!wide.show_album_in_subtitle);
+        assert_eq!(wide.album, AlbumPlacement::Column);
 
         let narrow_table = TrackRowLayout::table(false, 580.0, false);
         assert!(narrow_table.is_table);
-        assert!(!narrow_table.show_album_col);
-        assert!(narrow_table.show_album_in_subtitle);
+        assert_eq!(narrow_table.album, AlbumPlacement::Subtitle);
 
         let compact = TrackRowLayout::compact();
         assert!(!compact.is_table);
-        assert!(!compact.show_album_col);
-        assert!(compact.show_album_in_subtitle);
+        assert_eq!(compact.album, AlbumPlacement::Subtitle);
 
         let album_wide = TrackRowLayout::table(false, 800.0, false).without_album_col();
-        assert!(!album_wide.show_album_col);
-        assert!(!album_wide.show_album_in_subtitle);
+        assert_eq!(album_wide.album, AlbumPlacement::Hidden);
 
         let album_narrow = TrackRowLayout::table(true, 400.0, false).without_album_col();
-        assert!(!album_narrow.show_album_col);
-        assert!(!album_narrow.show_album_in_subtitle);
+        assert_eq!(album_narrow.album, AlbumPlacement::Hidden);
     }
 }

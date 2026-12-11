@@ -1,13 +1,9 @@
 #![cfg(target_os = "macos")]
 #![allow(dead_code, unsafe_code)]
 
-use std::ffi::{CString, c_char};
+use std::ffi::c_char;
 use std::ptr::NonNull;
 
-use coreaudio::{
-    AudioObject, DEVICE_IS_ALIVE, Device, MissingQualifier, SYSTEM_TRANSLATE_UID_TO_DEVICE, Scope,
-    System,
-};
 use rune::AudioPushError;
 
 const MAX_CHANNELS: u16 = 8;
@@ -42,6 +38,7 @@ unsafe extern "C" {
     fn muzak_spatial_queued_frames(handle: *mut MuzakSpatialRenderer) -> u64;
     fn muzak_spatial_heard_frames(handle: *mut MuzakSpatialRenderer) -> u64;
     fn muzak_spatial_state(handle: *mut MuzakSpatialRenderer) -> i32;
+    #[cfg(test)]
     fn muzak_spatial_allowed_spatialization_formats(handle: *const MuzakSpatialRenderer) -> u64;
 }
 
@@ -57,7 +54,6 @@ pub enum SpatialMacState {
 pub struct SpatialMacAudioOutput {
     raw: NonNull<MuzakSpatialRenderer>,
     channels: u16,
-    target_device: Option<AudioObject<Device>>,
 }
 
 // The Objective-C engine serializes AVFoundation/CoreMedia mutations on a private serial
@@ -73,37 +69,10 @@ impl Drop for SpatialMacAudioOutput {
     }
 }
 
-fn resolve_alive_output_device(uid: &str) -> Result<AudioObject<Device>, String> {
-    let system = AudioObject::<System>::default();
-    let translated_id = system
-        .get_property(SYSTEM_TRANSLATE_UID_TO_DEVICE.with_qualifier(uid.to_string()))
-        .map_err(|err| format!("Failed to resolve CoreAudio output device '{uid}': {err}"))?;
-    if translated_id == 0 {
-        return Err(format!("CoreAudio output device '{uid}' was not found"));
-    }
-
-    let device = AudioObject::<Device>::from(translated_id);
-    let has_output_streams = device
-        .streams_with_scope(Scope::Output)
-        .is_ok_and(|streams| !streams.is_empty());
-    if !has_output_streams {
-        return Err(format!(
-            "CoreAudio device '{uid}' has no output streams"
-        ));
-    }
-
-    if !device.get_property(DEVICE_IS_ALIVE).unwrap_or(false) {
-        return Err(format!("CoreAudio output device '{uid}' is not alive"));
-    }
-
-    Ok(device)
-}
-
 impl SpatialMacAudioOutput {
     pub fn open(
         sample_rate: u32,
         channels: u16,
-        device_uid: Option<&str>,
         initial_volume: f32,
         initial_muted: bool,
     ) -> Result<Self, String> {
@@ -118,29 +87,11 @@ impl SpatialMacAudioOutput {
             ));
         }
 
-        let (uid_cstr, target_device) = match device_uid {
-            Some(uid) => {
-                if uid.trim().is_empty() {
-                    return Err("CoreAudio output device UID cannot be empty".to_string());
-                }
-                let cstr = CString::new(uid).map_err(|_| {
-                    "CoreAudio output device UID cannot contain interior NUL bytes".to_string()
-                })?;
-                let device = resolve_alive_output_device(uid)?;
-                (Some(cstr), Some(device))
-            }
-            None => (None, None),
-        };
-
-        let uid_ptr = uid_cstr
-            .as_ref()
-            .map_or(std::ptr::null(), |cstr| cstr.as_ptr());
-
         let ptr = unsafe {
             muzak_spatial_create(
                 sample_rate,
                 channels,
-                uid_ptr,
+                std::ptr::null(),
                 initial_volume,
                 initial_muted,
             )
@@ -149,18 +100,7 @@ impl SpatialMacAudioOutput {
             "Failed to initialize macOS AVSampleBufferAudioRenderer output".to_string()
         })?;
 
-        Ok(Self {
-            raw,
-            channels,
-            target_device,
-        })
-    }
-
-    fn is_target_device_alive(&self) -> bool {
-        match self.target_device {
-            Some(device) => device.get_property(DEVICE_IS_ALIVE).unwrap_or(false),
-            None => true,
-        }
+        Ok(Self { raw, channels })
     }
 
     pub fn play(&self) {
@@ -195,9 +135,6 @@ impl SpatialMacAudioOutput {
         let ch = usize::from(self.channels);
         if !pcm.len().is_multiple_of(ch) {
             return Err(AudioPushError::Unaligned);
-        }
-        if !self.is_target_device_alive() {
-            return Err(AudioPushError::DeviceLost);
         }
 
         let mut written_samples: usize = 0;
@@ -240,9 +177,6 @@ impl SpatialMacAudioOutput {
     }
 
     pub fn state(&self) -> SpatialMacState {
-        if !self.is_target_device_alive() {
-            return SpatialMacState::DeviceLost;
-        }
         match unsafe { muzak_spatial_state(self.raw.as_ptr()) } {
             0 => SpatialMacState::Playing,
             1 => SpatialMacState::Paused,
@@ -252,6 +186,7 @@ impl SpatialMacAudioOutput {
         }
     }
 
+    #[cfg(test)]
     pub fn allowed_spatialization_formats(&self) -> u64 {
         unsafe { muzak_spatial_allowed_spatialization_formats(self.raw.as_ptr()) }
     }
@@ -268,7 +203,7 @@ mod tests {
 
     #[test]
     fn spatial_macos_default_device_lifecycle() {
-        let output = SpatialMacAudioOutput::open(SAMPLE_RATE, CHANNELS, None, 1.0, false)
+        let output = SpatialMacAudioOutput::open(SAMPLE_RATE, CHANNELS, 1.0, false)
             .expect("should open default macOS spatial audio output");
 
         // AVAudioSpatializationFormatMonoStereoAndMultichannel == 0x7 on macOS 12+.
@@ -374,28 +309,13 @@ mod tests {
 
     #[test]
     fn spatial_macos_invalid_inputs_and_device_uid() {
-        assert!(SpatialMacAudioOutput::open(0, 2, None, 1.0, false).is_err());
-        assert!(SpatialMacAudioOutput::open(MAX_SAMPLE_RATE + 1, 2, None, 1.0, false).is_err());
-        assert!(SpatialMacAudioOutput::open(u32::MAX, 2, None, 1.0, false).is_err());
-        assert!(SpatialMacAudioOutput::open(SAMPLE_RATE, 0, None, 1.0, false).is_err());
-        assert!(SpatialMacAudioOutput::open(SAMPLE_RATE, 9, None, 1.0, false).is_err());
-        assert!(SpatialMacAudioOutput::open(SAMPLE_RATE, 2, Some(""), 1.0, false).is_err());
-        assert!(SpatialMacAudioOutput::open(SAMPLE_RATE, 2, Some("   "), 1.0, false).is_err());
-        assert!(
-            SpatialMacAudioOutput::open(SAMPLE_RATE, 2, Some("bad\0uid"), 1.0, false).is_err()
-        );
-        assert!(
-            SpatialMacAudioOutput::open(
-                SAMPLE_RATE,
-                2,
-                Some("com.muzak.nonexistent.device.uid.12345"),
-                1.0,
-                false
-            )
-            .is_err()
-        );
+        assert!(SpatialMacAudioOutput::open(0, 2, 1.0, false).is_err());
+        assert!(SpatialMacAudioOutput::open(MAX_SAMPLE_RATE + 1, 2, 1.0, false).is_err());
+        assert!(SpatialMacAudioOutput::open(u32::MAX, 2, 1.0, false).is_err());
+        assert!(SpatialMacAudioOutput::open(SAMPLE_RATE, 0, 1.0, false).is_err());
+        assert!(SpatialMacAudioOutput::open(SAMPLE_RATE, 9, 1.0, false).is_err());
 
-        let output = SpatialMacAudioOutput::open(SAMPLE_RATE, CHANNELS, None, 0.5, false)
+        let output = SpatialMacAudioOutput::open(SAMPLE_RATE, CHANNELS, 0.5, false)
             .expect("should open default output");
         assert_eq!(output.push_f32(&[]), Ok(0));
         assert_eq!(
@@ -408,7 +328,7 @@ mod tests {
     fn spatial_macos_rapid_create_play_drop() {
         let silence = vec![0.0f32; 2_048 * usize::from(CHANNELS)];
         for _ in 0..5 {
-            let output = SpatialMacAudioOutput::open(SAMPLE_RATE, CHANNELS, None, 0.8, false)
+            let output = SpatialMacAudioOutput::open(SAMPLE_RATE, CHANNELS, 0.8, false)
                 .expect("should open default output in rapid drop loop");
             let written = output.push_f32(&silence).expect("push should succeed");
             assert_eq!(written, 2_048);

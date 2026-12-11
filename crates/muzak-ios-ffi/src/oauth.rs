@@ -14,7 +14,7 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-pub const DEFAULT_SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
+pub use muzak_core::spotify::DEFAULT_SPOTIFY_REDIRECT_URI;
 pub const SPOTIFY_CALLBACK_SCHEME: &str = "muzak";
 const SPOTIFY_CALLBACK_REDIRECT_BASE: &str = "muzak://spotify-callback";
 const SPOTIFY_AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";

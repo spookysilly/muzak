@@ -427,31 +427,7 @@ impl AudioEngine {
         let (old_output, old_warm) = {
             let mut state = lock_unpoison(&self.shared.state);
             state.is_shutdown = true;
-            if let Some(queue) = state.active_spotify_queue.take() {
-                queue.close();
-            }
-            self.shared.generation.fetch_add(1, Ordering::AcqRel);
-            let old_output = state.detach_output();
-            let old_warm = state.warm_output.take();
-            state.track_id = None;
-            state.provider = MusicProvider::default();
-            state.is_webkit_active = false;
-            state.webkit_seek_settle_until = None;
-            state.status = PlaybackStatus::Stopped;
-            state.desired_playing = false;
-            state.base_secs = 0.0;
-            state.heard_offset_frames = 0;
-            state.sample_rate = 0;
-            state.output_channels = 0;
-            state.fallback_position_secs = 0.0;
-            state.duration_secs = 0.0;
-            state.codec = None;
-            state.bitrate_kbps = None;
-            state.error = None;
-            state.pending_seek = None;
-            state.ended_track_id = None;
-            state.pending_route_pause_notice = None;
-            (old_output, old_warm)
+            state.reset_to_stopped(&self.shared.generation)
         };
 
         *lock_unpoison(&self.shared.pending_synced_cookies) = None;
@@ -526,7 +502,6 @@ impl AudioEngine {
             state.base_secs = 0.0;
             state.heard_offset_frames = 0;
             state.sample_rate = 0;
-            state.output_channels = 0;
             state.fallback_position_secs = 0.0;
             state.duration_secs = known_duration
                 .filter(|d| d.is_finite() && *d > 0.0)
@@ -570,8 +545,8 @@ impl AudioEngine {
             match self.shared.ensure_webkit_player() {
                 Ok(player) => {
                     self.shared.seed_webkit_cookies_if_needed(&player, false);
-                    let eq = self.shared.eq.get().normalized();
                     if self.shared.is_current(generation) {
+                        let eq = self.shared.eq.get();
                         player.load_and_play(generation, &trimmed, volume, is_muted, &eq);
                     }
                 }
@@ -603,7 +578,7 @@ impl AudioEngine {
         let shared = Arc::clone(&self.shared);
         let spawn_res = thread::Builder::new()
             .name(format!("audio-play-{generation}"))
-            .spawn(move || playback_worker(shared, generation, trimmed, provider));
+            .spawn(move || playback_worker(shared, generation, trimmed));
 
         if let Err(err) = spawn_res {
             let (is_current_gen, old_warm, waker) = {
@@ -748,7 +723,7 @@ impl AudioEngine {
                 if let Some(player) = self.shared.webkit_player_handle()
                     && self.shared.is_current(generation)
                 {
-                    let eq = self.shared.eq.get().normalized();
+                    let eq = self.shared.eq.get();
                     player.load_and_play(generation, &track_id, volume, is_muted, &eq);
                 }
             }
@@ -769,30 +744,7 @@ impl AudioEngine {
     pub fn stop(&self) {
         let (old_output, old_warm, waker) = {
             let mut state = lock_unpoison(&self.shared.state);
-            if let Some(queue) = state.active_spotify_queue.take() {
-                queue.close();
-            }
-            self.shared.generation.fetch_add(1, Ordering::AcqRel);
-            let old_output = state.detach_output();
-            let old_warm = state.warm_output.take();
-            state.track_id = None;
-            state.provider = MusicProvider::default();
-            state.is_webkit_active = false;
-            state.webkit_seek_settle_until = None;
-            state.status = PlaybackStatus::Stopped;
-            state.desired_playing = false;
-            state.base_secs = 0.0;
-            state.heard_offset_frames = 0;
-            state.sample_rate = 0;
-            state.output_channels = 0;
-            state.fallback_position_secs = 0.0;
-            state.duration_secs = 0.0;
-            state.codec = None;
-            state.bitrate_kbps = None;
-            state.error = None;
-            state.pending_seek = None;
-            state.ended_track_id = None;
-            state.pending_route_pause_notice = None;
+            let (old_output, old_warm) = state.reset_to_stopped(&self.shared.generation);
             (old_output, old_warm, state.waker.clone())
         };
 
@@ -1462,7 +1414,6 @@ struct EngineState {
     base_secs: f64,
     heard_offset_frames: u64,
     sample_rate: u32,
-    output_channels: u16,
     fallback_position_secs: f64,
     duration_secs: f64,
     codec: Option<String>,
@@ -1494,7 +1445,6 @@ impl EngineState {
             base_secs: 0.0,
             heard_offset_frames: 0,
             sample_rate: 0,
-            output_channels: 0,
             fallback_position_secs: 0.0,
             duration_secs: 0.0,
             codec: None,
@@ -1511,6 +1461,39 @@ impl EngineState {
             ended_track_id: None,
             pending_route_pause_notice: None,
         }
+    }
+
+    /// Closes the Spotify queue, bumps the playback generation, detaches the
+    /// outputs and resets the track state to Stopped. Returns the outputs for
+    /// the caller to release outside the lock.
+    fn reset_to_stopped(
+        &mut self,
+        generation: &AtomicU64,
+    ) -> (Option<ActiveAudioOutput>, Option<WarmAudioOutput>) {
+        if let Some(queue) = self.active_spotify_queue.take() {
+            queue.close();
+        }
+        generation.fetch_add(1, Ordering::AcqRel);
+        let old_output = self.detach_output();
+        let old_warm = self.warm_output.take();
+        self.track_id = None;
+        self.provider = MusicProvider::default();
+        self.is_webkit_active = false;
+        self.webkit_seek_settle_until = None;
+        self.status = PlaybackStatus::Stopped;
+        self.desired_playing = false;
+        self.base_secs = 0.0;
+        self.heard_offset_frames = 0;
+        self.sample_rate = 0;
+        self.fallback_position_secs = 0.0;
+        self.duration_secs = 0.0;
+        self.codec = None;
+        self.bitrate_kbps = None;
+        self.error = None;
+        self.pending_seek = None;
+        self.ended_track_id = None;
+        self.pending_route_pause_notice = None;
+        (old_output, old_warm)
     }
 
     fn detach_output(&mut self) -> Option<ActiveAudioOutput> {
@@ -1568,19 +1551,8 @@ fn release_warm_output(warm: Option<WarmAudioOutput>) {
     }
 }
 
-fn playback_worker(
-    shared: Arc<EngineShared>,
-    generation: u64,
-    track_id: String,
-    provider: MusicProvider,
-) {
-    let result = match provider {
-        MusicProvider::YouTubeMusic => Err(YOUTUBE_UNSUPPORTED.to_string()),
-        MusicProvider::Spotify => {
-            spotify_sink::run_spotify_playback_session(&shared, generation, &track_id)
-        }
-    };
-    if let Err(err) = result {
+fn playback_worker(shared: Arc<EngineShared>, generation: u64, track_id: String) {
+    if let Err(err) = spotify_sink::run_spotify_playback_session(&shared, generation, &track_id) {
         if !shared.is_current(generation) {
             return;
         }
@@ -1820,7 +1792,7 @@ fn open_and_attach_output(
 
         #[cfg(target_os = "macos")]
         let spatial_output = if use_spatial_mac {
-            SpatialMacAudioOutput::open(sample_rate, channels, None, volume, is_muted)
+            SpatialMacAudioOutput::open(sample_rate, channels, volume, is_muted)
                 .ok()
                 .map(|spatial| ActiveAudioOutput::from_spatial_mac(spatial, volume))
         } else {
@@ -1863,7 +1835,6 @@ fn open_and_attach_output(
                 (None, true, None)
             } else {
                 state.sample_rate = sample_rate;
-                state.output_channels = channels;
 
                 if !state.desired_playing || state.status == PlaybackStatus::Paused {
                     state.base_secs = base_secs;
@@ -1949,7 +1920,6 @@ fn push_pcm_with_backpressure(
     output: &ActiveAudioOutput,
     local_output_epoch: u64,
     pcm: &[f32],
-    _sample_rate: u32,
     channels: u16,
     last_ui_wake: &mut Instant,
 ) -> Result<PushResult, String> {
@@ -2176,7 +2146,6 @@ mod tests {
             device_id: id,
             name: name.to_string(),
             transport_type: 0,
-            data_source: None,
             kind,
         }
     }

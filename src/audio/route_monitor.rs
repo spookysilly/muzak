@@ -1,7 +1,7 @@
-#![allow(dead_code)]
-
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use super::lock_unpoison;
 
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,7 @@ pub const TRANSPORT_BUILT_IN: u32 = u32::from_be_bytes(*b"bltn");
 pub const TRANSPORT_BLUETOOTH: u32 = u32::from_be_bytes(*b"blue");
 pub const TRANSPORT_BLUETOOTH_LE: u32 = u32::from_be_bytes(*b"blea");
 pub const TRANSPORT_AIRPLAY: u32 = u32::from_be_bytes(*b"airp");
+#[cfg(test)]
 pub const TRANSPORT_USB: u32 = u32::from_be_bytes(*b"usb ");
 pub const DATA_SOURCE_INTERNAL_SPEAKER: u32 = u32::from_be_bytes(*b"ispk");
 pub const DATA_SOURCE_HEADPHONES: u32 = u32::from_be_bytes(*b"hdpn");
@@ -37,7 +38,6 @@ pub struct OutputRouteInfo {
     pub device_id: u32,
     pub name: String,
     pub transport_type: u32,
-    pub data_source: Option<u32>,
     pub kind: OutputRouteKind,
 }
 
@@ -57,16 +57,6 @@ pub enum RouteTransitionAction {
     NoOp,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeviceLostRecoveryAction {
-    PauseForSpeakerFallback { previous_device: String },
-    RetryReopen,
-}
-
-pub fn is_airplay_transport(transport_type: u32) -> bool {
-    transport_type == TRANSPORT_AIRPLAY
-}
-
 #[cfg(target_os = "macos")]
 pub fn is_default_output_airplay() -> bool {
     let system = AudioObject::<System>::default();
@@ -80,7 +70,7 @@ pub fn is_default_output_airplay() -> bool {
     let Ok(transport) = device.get_property(DEVICE_TRANSPORT_TYPE) else {
         return false;
     };
-    is_airplay_transport(u32::from(transport))
+    u32::from(transport) == TRANSPORT_AIRPLAY
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -150,27 +140,6 @@ pub fn evaluate_route_transition(
     }
 }
 
-pub fn evaluate_device_lost_recovery(
-    previous: Option<&OutputRouteInfo>,
-    current: Option<&OutputRouteInfo>,
-    desired_playing: bool,
-) -> DeviceLostRecoveryAction {
-    if !desired_playing {
-        return DeviceLostRecoveryAction::RetryReopen;
-    }
-
-    if let (Some(prev), Some(curr)) = (previous, current)
-        && prev.kind == OutputRouteKind::ExternalOrHeadphones
-        && curr.kind == OutputRouteKind::BuiltInSpeakers
-    {
-        return DeviceLostRecoveryAction::PauseForSpeakerFallback {
-            previous_device: prev.name.clone(),
-        };
-    }
-
-    DeviceLostRecoveryAction::RetryReopen
-}
-
 pub fn format_route_pause_toast(previous_device: &str) -> String {
     let trimmed = previous_device.trim();
     if trimmed.is_empty() {
@@ -183,10 +152,6 @@ pub fn format_route_pause_toast(previous_device: &str) -> String {
 struct MonitorState {
     current: Option<OutputRouteInfo>,
     last_speaker_fallback: Option<(String, Instant)>,
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn apply_route_update(
@@ -217,7 +182,7 @@ fn apply_route_update(
     })
 }
 
-fn infer_built_in_data_source_from_uid(uid: &str) -> Option<u32> {
+pub(super) fn infer_built_in_data_source_from_uid(uid: &str) -> Option<u32> {
     let lower = uid.to_ascii_lowercase();
     if lower.contains("headphone") {
         Some(DATA_SOURCE_HEADPHONES)
@@ -321,26 +286,6 @@ impl AudioRouteMonitor {
     pub fn take_recent_speaker_fallback(&self, window: Duration) -> Option<String> {
         let _ = self.poll_route_now();
         take_recent_speaker_fallback_state(&self.state, window)
-    }
-
-    pub fn recent_speaker_fallback(&self, window: Duration) -> Option<String> {
-        let _ = self.poll_route_now();
-        let guard = lock_unpoison(&self.state);
-        if guard
-            .current
-            .as_ref()
-            .is_some_and(|c| c.kind != OutputRouteKind::BuiltInSpeakers)
-        {
-            return None;
-        }
-        guard
-            .last_speaker_fallback
-            .as_ref()
-            .and_then(|(name, at)| (at.elapsed() <= window).then(|| name.clone()))
-    }
-
-    pub fn current_route(&self) -> Option<OutputRouteInfo> {
-        lock_unpoison(&self.state).current.clone()
     }
 }
 
@@ -479,7 +424,6 @@ fn query_default_output_route() -> Option<OutputRouteInfo> {
         device_id,
         name,
         transport_type,
-        data_source,
         kind,
     })
 }
@@ -505,14 +449,6 @@ impl AudioRouteMonitor {
     pub fn take_recent_speaker_fallback(&self, _window: Duration) -> Option<String> {
         None
     }
-
-    pub fn recent_speaker_fallback(&self, _window: Duration) -> Option<String> {
-        None
-    }
-
-    pub fn current_route(&self) -> Option<OutputRouteInfo> {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -530,7 +466,6 @@ mod tests {
             device_id,
             name: name.to_string(),
             transport_type,
-            data_source,
             kind,
         }
     }
@@ -696,50 +631,6 @@ mod tests {
     }
 
     #[test]
-    fn device_lost_recovery_policy() {
-        let airpods = route(10, "AirPods Pro", TRANSPORT_BLUETOOTH, None);
-        let usb_dac = route(30, "USB Headphones", TRANSPORT_USB, None);
-        let speakers = route(
-            20,
-            "MacBook Pro Speakers",
-            TRANSPORT_BUILT_IN,
-            Some(DATA_SOURCE_INTERNAL_SPEAKER),
-        );
-
-        assert_eq!(
-            evaluate_device_lost_recovery(Some(&airpods), Some(&speakers), true),
-            DeviceLostRecoveryAction::PauseForSpeakerFallback {
-                previous_device: "AirPods Pro".to_string(),
-            }
-        );
-
-        assert_eq!(
-            evaluate_device_lost_recovery(Some(&airpods), Some(&speakers), false),
-            DeviceLostRecoveryAction::RetryReopen
-        );
-
-        assert_eq!(
-            evaluate_device_lost_recovery(Some(&airpods), Some(&airpods), true),
-            DeviceLostRecoveryAction::RetryReopen
-        );
-
-        assert_eq!(
-            evaluate_device_lost_recovery(Some(&airpods), Some(&usb_dac), true),
-            DeviceLostRecoveryAction::RetryReopen
-        );
-
-        assert_eq!(
-            evaluate_device_lost_recovery(Some(&speakers), Some(&airpods), true),
-            DeviceLostRecoveryAction::RetryReopen
-        );
-
-        assert_eq!(
-            evaluate_device_lost_recovery(Some(&airpods), None, true),
-            DeviceLostRecoveryAction::RetryReopen
-        );
-    }
-
-    #[test]
     fn format_route_pause_toast_handles_named_and_empty_devices() {
         assert_eq!(
             format_route_pause_toast("AirPods Pro"),
@@ -849,14 +740,5 @@ mod tests {
             take_recent_speaker_fallback_state(&state, Duration::from_secs(5)),
             None
         );
-    }
-
-    #[test]
-    fn is_airplay_transport_matches_only_airplay() {
-        assert!(is_airplay_transport(TRANSPORT_AIRPLAY));
-        assert!(!is_airplay_transport(TRANSPORT_BUILT_IN));
-        assert!(!is_airplay_transport(TRANSPORT_BLUETOOTH));
-        assert!(!is_airplay_transport(TRANSPORT_BLUETOOTH_LE));
-        assert!(!is_airplay_transport(TRANSPORT_USB));
     }
 }

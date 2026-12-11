@@ -1101,15 +1101,7 @@ final class AppState: ObservableObject {
                 isResolvingColdPlaybackTrack = false
                 scheduleActiveViewportPrewarm()
             }
-            let instantStream = ResolvedStream.http(
-                url: prepared.localPlaylistUrl,
-                fallbackUrl: prepared.fallbackUrl,
-                userAgent: prepared.userAgent,
-                codec: prepared.codec,
-                bitrateKbps: prepared.bitrateKbps,
-                durationSecs: prepared.durationSecs ?? track.durationSecs,
-                ext: "m3u8"
-            )
+            let instantStream = Self.httpStream(from: prepared, track: track)
             player.loadHttpStream(
                 track: track,
                 stream: instantStream,
@@ -1224,15 +1216,7 @@ final class AppState: ObservableObject {
                     quality: quality,
                     requirePremium: requirePremium
                 ) {
-                    return .http(
-                        url: prepared.localPlaylistUrl,
-                        fallbackUrl: prepared.fallbackUrl,
-                        userAgent: prepared.userAgent,
-                        codec: prepared.codec,
-                        bitrateKbps: prepared.bitrateKbps,
-                        durationSecs: prepared.durationSecs ?? track.durationSecs,
-                        ext: "m3u8"
-                    )
+                    return Self.httpStream(from: prepared, track: track)
                 }
             }
 
@@ -1246,11 +1230,7 @@ final class AppState: ObservableObject {
                         usePrewarmQueue: isPrewarm
                     )
                     try Task.checkCancellation()
-                    let prepared = try await LocalHlsProxy.shared.prepareFmp4Stream(
-                        deciphered,
-                        fallbackUrl: nil,
-                        prewarmSegment0: true
-                    )
+                    let prepared = try await LocalHlsProxy.shared.prepareFmp4Stream(deciphered)
                     return .http(
                         url: prepared.localPlaylistUrl,
                         fallbackUrl: nil,
@@ -1275,15 +1255,7 @@ final class AppState: ObservableObject {
                    quality: quality,
                    requirePremium: false
                ) {
-                return .http(
-                    url: existing.localPlaylistUrl,
-                    fallbackUrl: existing.fallbackUrl,
-                    userAgent: existing.userAgent,
-                    codec: existing.codec,
-                    bitrateKbps: existing.bitrateKbps,
-                    durationSecs: existing.durationSecs ?? track.durationSecs,
-                    ext: "m3u8"
-                )
+                return Self.httpStream(from: existing, track: track)
             }
 
             let rawStream = try await MuzakCoreBridge.shared.resolveStream(
@@ -1305,8 +1277,7 @@ final class AppState: ObservableObject {
                         userAgent: userAgent,
                         codec: codec,
                         bitrateKbps: bitrateKbps,
-                        durationSecs: durationSecs,
-                        prewarmInitialSegments: true
+                        durationSecs: durationSecs
                     )
                     return .http(
                         url: prepared.localPlaylistUrl,
@@ -1510,9 +1481,25 @@ final class AppState: ObservableObject {
         }
     }
 
+    nonisolated private static func httpStream(from prepared: ProxyPreparedStream, track: Track) -> ResolvedStream {
+        .http(
+            url: prepared.localPlaylistUrl,
+            fallbackUrl: prepared.fallbackUrl,
+            userAgent: prepared.userAgent,
+            codec: prepared.codec,
+            bitrateKbps: prepared.bitrateKbps,
+            durationSecs: prepared.durationSecs ?? track.durationSecs,
+            ext: "m3u8"
+        )
+    }
+
     private func cancelActiveViewportPrewarm() {
         viewportPrewarmDebounceTask?.cancel()
         viewportPrewarmDebounceTask = nil
+        resetVisiblePrewarmTask()
+    }
+
+    private func resetVisiblePrewarmTask() {
         visiblePrewarmTask?.cancel()
         visiblePrewarmTask = nil
         visiblePrewarmGeneration &+= 1
@@ -1589,10 +1576,7 @@ final class AppState: ObservableObject {
         }
 
         guard !orderedTracks.isEmpty else {
-            visiblePrewarmTask?.cancel()
-            visiblePrewarmTask = nil
-            visiblePrewarmGeneration &+= 1
-            activePrewarmSignature = nil
+            resetVisiblePrewarmTask()
             return
         }
 
@@ -1613,10 +1597,7 @@ final class AppState: ObservableObject {
         }
 
         if pendingTracks.isEmpty {
-            visiblePrewarmTask?.cancel()
-            visiblePrewarmTask = nil
-            visiblePrewarmGeneration &+= 1
-            activePrewarmSignature = nil
+            resetVisiblePrewarmTask()
             return
         }
 

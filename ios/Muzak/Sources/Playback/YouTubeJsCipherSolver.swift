@@ -52,7 +52,6 @@ final class YouTubeJsCipherSolver: @unchecked Sendable {
         let task: Task<DecipheredPremiumStream, Error>
     }
 
-    private static let safariUserAgent = WebIdentity.safariUserAgent
     private static let streamCacheTTL: TimeInterval = 20 * 60
     private static let maxCachedStreams = 192
     private static let rfc3986Unreserved = CharacterSet(
@@ -108,12 +107,6 @@ final class YouTubeJsCipherSolver: @unchecked Sendable {
         let immediateCallback = startOrAttachWarmup(onReady: onReady)
         if let immediateCallback {
             immediateCallback()
-        }
-    }
-
-    func ensureWarmedUp() async throws {
-        if let task = currentOrNewWarmupTask() {
-            try await task.value
         }
     }
 
@@ -374,20 +367,6 @@ final class YouTubeJsCipherSolver: @unchecked Sendable {
         }
     }
 
-    private func currentOrNewWarmupTask() -> Task<Void, Error>? {
-        stateLock.withLock {
-            if preprocessedPlayer != nil {
-                return nil
-            }
-            if let existing = warmupTask {
-                return existing
-            }
-            let created = makeWarmupTaskLocked()
-            warmupTask = created
-            return created
-        }
-    }
-
     private func makeWarmupTaskLocked() -> Task<Void, Error> {
         Task.detached(priority: .userInitiated) { [self] in
             do {
@@ -614,7 +593,7 @@ final class YouTubeJsCipherSolver: @unchecked Sendable {
     private func downloadText(from url: URL) async throws -> String {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.setValue(Self.safariUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(WebIdentity.safariUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let (data, response) = try await urlSession.data(for: request)

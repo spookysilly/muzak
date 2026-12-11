@@ -262,14 +262,25 @@ struct NowPlayingUpdatePlan {
 }
 
 #[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct MetadataKey {
     track_id: String,
-    title: Option<String>,
-    artist: Option<String>,
-    album: Option<String>,
-    cover_url: Option<String>,
+    meta: PlannedMetadata,
     duration_tenths: Option<u64>,
+}
+
+/// Compares the quantized duration rather than `meta.duration`, so sub-tenth
+/// duration jitter does not resend metadata.
+#[cfg(any(target_os = "macos", test))]
+impl PartialEq for MetadataKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.track_id == other.track_id
+            && self.duration_tenths == other.duration_tenths
+            && self.meta.title == other.meta.title
+            && self.meta.artist == other.meta.artist
+            && self.meta.album == other.meta.album
+            && self.meta.cover_url == other.meta.cover_url
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -305,21 +316,19 @@ impl NowPlayingDiffState {
         let duration = normalize_duration(meta.duration_secs);
         let position_secs = normalize_position_secs(snapshot.position_secs, duration);
         let position = position_to_duration(position_secs);
-        let title = (!meta.title.is_empty()).then(|| meta.title.clone());
-        let artist = (!meta.artist.is_empty()).then(|| meta.artist.clone());
-        let album = meta
-            .album
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let cover_url = meta.cover_file_path.as_deref().and_then(path_to_file_url);
-
         let key = MetadataKey {
             track_id: meta.track_id.clone(),
-            title: title.clone(),
-            artist: artist.clone(),
-            album: album.clone(),
-            cover_url: cover_url.clone(),
+            meta: PlannedMetadata {
+                title: (!meta.title.is_empty()).then(|| meta.title.clone()),
+                artist: (!meta.artist.is_empty()).then(|| meta.artist.clone()),
+                album: meta
+                    .album
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                cover_url: meta.cover_file_path.as_deref().and_then(path_to_file_url),
+                duration,
+            },
             duration_tenths: quantized_duration_tenths(duration),
         };
 
@@ -349,29 +358,22 @@ impl NowPlayingDiffState {
             NowPlayingPlayback::Stopped => PlannedPlayback::Stopped,
         };
 
+        let anchor = PlaybackAnchor {
+            playback: snapshot.playback,
+            position_secs,
+            at: now,
+        };
+
         if metadata_changed {
+            let set_metadata = Some(key.meta.clone());
             self.last_metadata = Some(key);
-            self.anchor = Some(PlaybackAnchor {
-                playback: snapshot.playback,
-                position_secs,
-                at: now,
-            });
+            self.anchor = Some(anchor);
             NowPlayingUpdatePlan {
-                set_metadata: Some(PlannedMetadata {
-                    title,
-                    artist,
-                    album,
-                    cover_url,
-                    duration,
-                }),
+                set_metadata,
                 set_playback: Some(planned_playback),
             }
         } else if force_playback || playback_changed || position_jumped {
-            self.anchor = Some(PlaybackAnchor {
-                playback: snapshot.playback,
-                position_secs,
-                at: now,
-            });
+            self.anchor = Some(anchor);
             NowPlayingUpdatePlan {
                 set_metadata: None,
                 set_playback: Some(planned_playback),

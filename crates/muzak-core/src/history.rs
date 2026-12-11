@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -11,9 +9,9 @@ use crate::models::{HistorySection, MusicProvider, Track};
 
 pub const MAX_LOCAL_HISTORY: usize = 200;
 
-const SECS_PER_DAY: u64 = 86_400;
-const SECS_PER_TWO_DAYS: u64 = 172_800;
-const SECS_PER_WEEK: u64 = 604_800;
+pub(crate) const SECS_PER_DAY: u64 = 86_400;
+pub(crate) const SECS_PER_TWO_DAYS: u64 = 172_800;
+pub(crate) const SECS_PER_WEEK: u64 = 604_800;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocalPlayEntry {
@@ -22,13 +20,7 @@ pub struct LocalPlayEntry {
 }
 
 pub fn history_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config")
-        .join("youtube-rune")
-        .join("history.json")
+    history_path_in(&crate::auth::config_dir())
 }
 
 pub fn history_path_in(dir: &Path) -> PathBuf {
@@ -77,87 +69,10 @@ pub fn save_local_history(entries: &[LocalPlayEntry]) -> Result<(), String> {
 }
 
 pub fn save_local_history_to(path: &Path, entries: &[LocalPlayEntry]) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "Failed to create config directory {}: {err}",
-                parent.display()
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                format!(
-                    "Failed to set permissions on config directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-
     let capped = &entries[..entries.len().min(MAX_LOCAL_HISTORY)];
     let json = serde_json::to_string_pretty(capped)
         .map_err(|err| format!("Failed to serialize history: {err}"))?;
-
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|err| format!("Failed to open {}: {err}", tmp_path.display()))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "Failed to set permissions on {}: {err}",
-                    tmp_path.display()
-                )
-            })?;
-        if let Err(err) = file
-            .write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to write {}: {err}", tmp_path.display()));
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        use std::io::Write as _;
-
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|err| format!("Failed to open {}: {err}", tmp_path.display()))?;
-        if let Err(err) = file
-            .write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to write {}: {err}", tmp_path.display()));
-        }
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed to commit {}: {err}", path.display()));
-    }
-
-    Ok(())
+    crate::auth::write_private_file_atomic(path, json.as_bytes())
 }
 
 pub fn clear_local_history() -> Result<(), String> {
@@ -165,11 +80,7 @@ pub fn clear_local_history() -> Result<(), String> {
 }
 
 pub fn clear_local_history_at(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("Failed to remove {}: {err}", path.display())),
-    }
+    crate::auth::remove_file_if_exists(path)
 }
 
 pub fn record_local_play(entries: &mut Vec<LocalPlayEntry>, mut track: Track, now_epoch_secs: u64) {
@@ -417,7 +328,7 @@ fn natural_insert_index(sections: &[HistorySection], bucket_title: &str) -> usiz
     }
 }
 
-fn collapse_consecutive_tracks(tracks: impl IntoIterator<Item = Track>) -> Vec<Track> {
+pub(crate) fn collapse_consecutive_tracks(tracks: impl IntoIterator<Item = Track>) -> Vec<Track> {
     let mut out: Vec<Track> = Vec::new();
     for track in tracks {
         if out.last().is_some_and(|prev| {

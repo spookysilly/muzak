@@ -72,6 +72,77 @@ fn slider_with_hover_thumb(
     container
 }
 
+/// Playback scrubber shared by every player layout. Returns the bar plus the
+/// elapsed and duration labels for the caller's timeline row.
+fn scrub_bar(
+    s: &AppState,
+    k: &Kit,
+    has_track: bool,
+    slider_key: &'static str,
+    wrap_key: &'static str,
+    hit_h: f32,
+) -> (El, String, String) {
+    let duration = s.effective_duration();
+    let shown_pos = s
+        .scrub_preview_secs
+        .unwrap_or(s.playback.position_secs)
+        .clamp(0.0, duration.max(0.0));
+
+    let elapsed_label = if has_track {
+        format_seconds(shown_pos)
+    } else {
+        "0:00".to_string()
+    };
+    let duration_label = if duration > 0.0 {
+        format_seconds(duration)
+    } else {
+        "--:--".to_string()
+    };
+
+    let scrub_kit = theme::slider_kit(k);
+    let dur_f32 = duration.max(1.0) as f32;
+    let scrub_frac = if duration > 0.0 {
+        (shown_pos / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let scrub_slider = Slider::new(slider_key, shown_pos as f32)
+        .range(0.0..=dur_f32)
+        .knobless()
+        .fill()
+        .control_size(ControlSize::Small)
+        .label("Playback position")
+        .hide_label()
+        .value_text(format!("{elapsed_label} of {duration_label}"))
+        .keyboard_step(5.0)
+        .disabled(duration <= 0.0)
+        .on_change(|s: &mut AppState, val, done| {
+            if done {
+                s.seek_to(f64::from(val));
+            } else {
+                s.scrub_preview_secs = Some(f64::from(val));
+            }
+        })
+        .on_cancel(|s: &mut AppState| {
+            s.scrub_preview_secs = None;
+        })
+        .build(&scrub_kit);
+
+    let scrub_bar = slider_with_hover_thumb(
+        k,
+        wrap_key,
+        scrub_slider,
+        scrub_frac,
+        hit_h,
+        10.0,
+        s.scrub_preview_secs.is_some(),
+        duration <= 0.0,
+        None,
+    );
+
+    (scrub_bar, elapsed_label, duration_label)
+}
+
 fn mode_toggle_button(
     k: &Kit,
     key: &'static str,
@@ -542,62 +613,8 @@ fn compact_player_bar(s: &AppState, k: &Kit, viewport: (f32, f32), overlays: &mu
         .child(now_playing)
         .child(actions);
 
-    let duration = s.effective_duration();
-    let shown_pos = s
-        .scrub_preview_secs
-        .unwrap_or(s.playback.position_secs)
-        .clamp(0.0, duration.max(0.0));
-    let elapsed_label = if has_track {
-        format_seconds(shown_pos)
-    } else {
-        "0:00".to_string()
-    };
-    let duration_label = if duration > 0.0 {
-        format_seconds(duration)
-    } else {
-        "--:--".to_string()
-    };
-
-    let scrub_kit = theme::slider_kit(k);
-    let dur_f32 = duration.max(1.0) as f32;
-    let scrub_frac = if duration > 0.0 {
-        (shown_pos / duration).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    let scrub_slider = Slider::new("player-scrub", shown_pos as f32)
-        .range(0.0..=dur_f32)
-        .knobless()
-        .fill()
-        .control_size(ControlSize::Small)
-        .label("Playback position")
-        .hide_label()
-        .value_text(format!("{elapsed_label} of {duration_label}"))
-        .keyboard_step(5.0)
-        .disabled(duration <= 0.0)
-        .on_change(|s: &mut AppState, val, done| {
-            if done {
-                s.seek_to(f64::from(val));
-            } else {
-                s.scrub_preview_secs = Some(f64::from(val));
-            }
-        })
-        .on_cancel(|s: &mut AppState| {
-            s.scrub_preview_secs = None;
-        })
-        .build(&scrub_kit);
-
-    let scrub_bar = slider_with_hover_thumb(
-        k,
-        "player-scrub-wrap",
-        scrub_slider,
-        scrub_frac,
-        20.0,
-        10.0,
-        s.scrub_preview_secs.is_some(),
-        duration <= 0.0,
-        None,
-    );
+    let (scrub_bar, elapsed_label, duration_label) =
+        scrub_bar(s, k, has_track, "player-scrub", "player-scrub-wrap", 20.0);
 
     let time_font = ty::mono_time(k);
     let timeline = row()
@@ -955,62 +972,8 @@ pub fn mini_player(
         .child(now_playing)
         .child(transport);
 
-    let duration = s.effective_duration();
-    let shown_pos = s
-        .scrub_preview_secs
-        .unwrap_or(s.playback.position_secs)
-        .clamp(0.0, duration.max(0.0));
-    let elapsed_label = if has_track {
-        format_seconds(shown_pos)
-    } else {
-        "0:00".to_string()
-    };
-    let duration_label = if duration > 0.0 {
-        format_seconds(duration)
-    } else {
-        "--:--".to_string()
-    };
-
-    let scrub_kit = theme::slider_kit(k);
-    let dur_f32 = duration.max(1.0) as f32;
-    let scrub_frac = if duration > 0.0 {
-        (shown_pos / duration).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    let scrub_slider = Slider::new("mini-scrub", shown_pos as f32)
-        .range(0.0..=dur_f32)
-        .knobless()
-        .fill()
-        .control_size(ControlSize::Small)
-        .label("Playback position")
-        .hide_label()
-        .value_text(format!("{elapsed_label} of {duration_label}"))
-        .keyboard_step(5.0)
-        .disabled(duration <= 0.0)
-        .on_change(|s: &mut AppState, val, done| {
-            if done {
-                s.seek_to(f64::from(val));
-            } else {
-                s.scrub_preview_secs = Some(f64::from(val));
-            }
-        })
-        .on_cancel(|s: &mut AppState| {
-            s.scrub_preview_secs = None;
-        })
-        .build(&scrub_kit);
-
-    let scrub_bar = slider_with_hover_thumb(
-        k,
-        "mini-scrub-wrap",
-        scrub_slider,
-        scrub_frac,
-        20.0,
-        10.0,
-        s.scrub_preview_secs.is_some(),
-        duration <= 0.0,
-        None,
-    );
+    let (scrub_bar, elapsed_label, duration_label) =
+        scrub_bar(s, k, has_track, "mini-scrub", "mini-scrub-wrap", 20.0);
 
     let time_font = ty::mono_time(k);
     let timeline = row()
@@ -1345,62 +1308,13 @@ fn center_transport(s: &AppState, k: &Kit, viewport_w: f32, floating: bool) -> E
         buttons = buttons.child(repeat_btn);
     }
 
-    let duration = s.effective_duration();
-    let shown_pos = s
-        .scrub_preview_secs
-        .unwrap_or(s.playback.position_secs)
-        .clamp(0.0, duration.max(0.0));
-
-    let elapsed_label = if has_track {
-        format_seconds(shown_pos)
-    } else {
-        "0:00".to_string()
-    };
-    let duration_label = if duration > 0.0 {
-        format_seconds(duration)
-    } else {
-        "--:--".to_string()
-    };
-
-    let scrub_kit = theme::slider_kit(k);
-    let dur_f32 = duration.max(1.0) as f32;
-    let scrub_frac = if duration > 0.0 {
-        (shown_pos / duration).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    let scrub_slider = Slider::new("player-scrub", shown_pos as f32)
-        .range(0.0..=dur_f32)
-        .knobless()
-        .fill()
-        .control_size(ControlSize::Small)
-        .label("Playback position")
-        .hide_label()
-        .value_text(format!("{elapsed_label} of {duration_label}"))
-        .keyboard_step(5.0)
-        .disabled(duration <= 0.0)
-        .on_change(|s: &mut AppState, val, done| {
-            if done {
-                s.seek_to(f64::from(val));
-            } else {
-                s.scrub_preview_secs = Some(f64::from(val));
-            }
-        })
-        .on_cancel(|s: &mut AppState| {
-            s.scrub_preview_secs = None;
-        })
-        .build(&scrub_kit);
-
-    let scrub_bar = slider_with_hover_thumb(
+    let (scrub_bar, elapsed_label, duration_label) = scrub_bar(
+        s,
         k,
+        has_track,
+        "player-scrub",
         "player-scrub-wrap",
-        scrub_slider,
-        scrub_frac,
         if floating { 12.0 } else { 20.0 },
-        10.0,
-        s.scrub_preview_secs.is_some(),
-        duration <= 0.0,
-        None,
     );
 
     let time_font = ty::mono_time(k);

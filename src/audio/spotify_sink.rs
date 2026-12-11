@@ -269,11 +269,6 @@ struct SpotifyEventTracker {
     event_channel_closed: bool,
 }
 
-#[derive(Default)]
-struct PolledEvents {
-    ended: bool,
-}
-
 enum SpotifySeekOutcome {
     Completed { actual_secs: f64, should_play: bool },
     Superseded,
@@ -333,8 +328,8 @@ fn poll_player_events(
     generation: u64,
     event_rx: &mut PlayerEventChannel,
     tracker: &mut SpotifyEventTracker,
-) -> Result<PolledEvents, String> {
-    let mut polled = PolledEvents::default();
+) -> Result<bool, String> {
+    let mut ended = false;
     let mut duration_updated = false;
 
     loop {
@@ -354,7 +349,7 @@ fn poll_player_events(
                 if tracker.observed_loads >= tracker.issued_loads
                     && tracker.latest_play_request_id == Some(play_request_id)
                 {
-                    polled.ended = true;
+                    ended = true;
                 }
             }
             Ok(PlayerEvent::Unavailable {
@@ -383,7 +378,7 @@ fn poll_player_events(
         shared.wake_ui();
     }
 
-    Ok(polled)
+    Ok(ended)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,6 +613,45 @@ enum SpotifyDeviceLostOutcome {
     SeekRequested,
     Paused(f64),
     Cancelled,
+}
+
+/// Applies a device-lost recovery outcome to the session loop's state.
+/// Returns true when the session was cancelled and the loop should end.
+#[allow(clippy::too_many_arguments)]
+fn apply_device_lost_outcome(
+    outcome: SpotifyDeviceLostOutcome,
+    shared: &EngineShared,
+    generation: u64,
+    output: &mut Option<ActiveAudioOutput>,
+    local_output_epoch: &mut u64,
+    initial_base_secs: &mut f64,
+    last_ui_wake: &mut Instant,
+    resume_seek_secs: &mut Option<f64>,
+) -> bool {
+    match outcome {
+        SpotifyDeviceLostOutcome::Reopened {
+            output: reopened,
+            epoch,
+            base_secs,
+        } => {
+            *output = Some(reopened);
+            *local_output_epoch = epoch;
+            *initial_base_secs = base_secs;
+            *last_ui_wake = Instant::now();
+        }
+        SpotifyDeviceLostOutcome::OutputDetached(pos) => {
+            *resume_seek_secs = Some(pos);
+        }
+        SpotifyDeviceLostOutcome::SeekRequested => {
+            *resume_seek_secs = None;
+        }
+        SpotifyDeviceLostOutcome::Paused(pos) => {
+            *resume_seek_secs = Some(pos);
+            shared.wait_while_paused(generation);
+        }
+        SpotifyDeviceLostOutcome::Cancelled => return true,
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -909,8 +943,7 @@ pub(super) fn run_spotify_playback_session(
             break 'session;
         }
 
-        let polled = poll_player_events(shared, generation, &mut event_rx, &mut event_tracker)?;
-        if polled.ended {
+        if poll_player_events(shared, generation, &mut event_rx, &mut event_tracker)? {
             track_eof = true;
             librespot_state = LibrespotState::Ended;
         }
@@ -1078,7 +1111,7 @@ pub(super) fn run_spotify_playback_session(
                                 }
                             }
                             OutputEventOutcome::DeviceLost => {
-                                match recover_spotify_device_lost(
+                                let outcome = recover_spotify_device_lost(
                                     shared,
                                     generation,
                                     player,
@@ -1090,28 +1123,18 @@ pub(super) fn run_spotify_playback_session(
                                     &mut track_eof,
                                     &mut eq_processor,
                                     &mut output,
-                                )? {
-                                    SpotifyDeviceLostOutcome::Reopened {
-                                        output: reopened,
-                                        epoch,
-                                        base_secs,
-                                    } => {
-                                        output = Some(reopened);
-                                        local_output_epoch = epoch;
-                                        initial_base_secs = base_secs;
-                                        last_ui_wake = Instant::now();
-                                    }
-                                    SpotifyDeviceLostOutcome::OutputDetached(pos) => {
-                                        resume_seek_secs = Some(pos);
-                                    }
-                                    SpotifyDeviceLostOutcome::SeekRequested => {
-                                        resume_seek_secs = None;
-                                    }
-                                    SpotifyDeviceLostOutcome::Paused(pos) => {
-                                        resume_seek_secs = Some(pos);
-                                        shared.wait_while_paused(generation);
-                                    }
-                                    SpotifyDeviceLostOutcome::Cancelled => break 'session,
+                                )?;
+                                if apply_device_lost_outcome(
+                                    outcome,
+                                    shared,
+                                    generation,
+                                    &mut output,
+                                    &mut local_output_epoch,
+                                    &mut initial_base_secs,
+                                    &mut last_ui_wake,
+                                    &mut resume_seek_secs,
+                                ) {
+                                    break 'session;
                                 }
                             }
                         }
@@ -1187,7 +1210,7 @@ pub(super) fn run_spotify_playback_session(
                     continue 'session;
                 }
                 DrainResult::DeviceLost => {
-                    match recover_spotify_device_lost(
+                    let outcome = recover_spotify_device_lost(
                         shared,
                         generation,
                         player,
@@ -1199,33 +1222,20 @@ pub(super) fn run_spotify_playback_session(
                         &mut track_eof,
                         &mut eq_processor,
                         &mut output,
-                    )? {
-                        SpotifyDeviceLostOutcome::Reopened {
-                            output: reopened,
-                            epoch,
-                            base_secs,
-                        } => {
-                            output = Some(reopened);
-                            local_output_epoch = epoch;
-                            initial_base_secs = base_secs;
-                            last_ui_wake = Instant::now();
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::OutputDetached(pos) => {
-                            resume_seek_secs = Some(pos);
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::SeekRequested => {
-                            resume_seek_secs = None;
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::Paused(pos) => {
-                            resume_seek_secs = Some(pos);
-                            shared.wait_while_paused(generation);
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::Cancelled => break 'session,
+                    )?;
+                    if apply_device_lost_outcome(
+                        outcome,
+                        shared,
+                        generation,
+                        &mut output,
+                        &mut local_output_epoch,
+                        &mut initial_base_secs,
+                        &mut last_ui_wake,
+                        &mut resume_seek_secs,
+                    ) {
+                        break 'session;
                     }
+                    continue 'session;
                 }
                 DrainResult::Cancelled => break 'session,
             }
@@ -1293,7 +1303,7 @@ pub(super) fn run_spotify_playback_session(
                 }
                 Ok(OpenOutputResult::Cancelled) => break 'session,
                 Err(_) => {
-                    match recover_spotify_device_lost(
+                    let outcome = recover_spotify_device_lost(
                         shared,
                         generation,
                         player,
@@ -1305,33 +1315,20 @@ pub(super) fn run_spotify_playback_session(
                         &mut track_eof,
                         &mut eq_processor,
                         &mut output,
-                    )? {
-                        SpotifyDeviceLostOutcome::Reopened {
-                            output: reopened,
-                            epoch,
-                            base_secs,
-                        } => {
-                            output = Some(reopened);
-                            local_output_epoch = epoch;
-                            initial_base_secs = base_secs;
-                            last_ui_wake = Instant::now();
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::OutputDetached(pos) => {
-                            resume_seek_secs = Some(pos);
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::SeekRequested => {
-                            resume_seek_secs = None;
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::Paused(pos) => {
-                            resume_seek_secs = Some(pos);
-                            shared.wait_while_paused(generation);
-                            continue 'session;
-                        }
-                        SpotifyDeviceLostOutcome::Cancelled => break 'session,
+                    )?;
+                    if apply_device_lost_outcome(
+                        outcome,
+                        shared,
+                        generation,
+                        &mut output,
+                        &mut local_output_epoch,
+                        &mut initial_base_secs,
+                        &mut last_ui_wake,
+                        &mut resume_seek_secs,
+                    ) {
+                        break 'session;
                     }
+                    continue 'session;
                 }
             }
         }
@@ -1370,7 +1367,6 @@ pub(super) fn run_spotify_playback_session(
             out,
             local_output_epoch,
             &pcm,
-            SPOTIFY_SAMPLE_RATE,
             SPOTIFY_CHANNELS,
             &mut last_ui_wake,
         )? {
@@ -1400,7 +1396,7 @@ pub(super) fn run_spotify_playback_session(
                 continue 'session;
             }
             PushResult::DeviceLost => {
-                match recover_spotify_device_lost(
+                let outcome = recover_spotify_device_lost(
                     shared,
                     generation,
                     player,
@@ -1412,33 +1408,20 @@ pub(super) fn run_spotify_playback_session(
                     &mut track_eof,
                     &mut eq_processor,
                     &mut output,
-                )? {
-                    SpotifyDeviceLostOutcome::Reopened {
-                        output: reopened,
-                        epoch,
-                        base_secs,
-                    } => {
-                        output = Some(reopened);
-                        local_output_epoch = epoch;
-                        initial_base_secs = base_secs;
-                        last_ui_wake = Instant::now();
-                        continue 'session;
-                    }
-                    SpotifyDeviceLostOutcome::OutputDetached(pos) => {
-                        resume_seek_secs = Some(pos);
-                        continue 'session;
-                    }
-                    SpotifyDeviceLostOutcome::SeekRequested => {
-                        resume_seek_secs = None;
-                        continue 'session;
-                    }
-                    SpotifyDeviceLostOutcome::Paused(pos) => {
-                        resume_seek_secs = Some(pos);
-                        shared.wait_while_paused(generation);
-                        continue 'session;
-                    }
-                    SpotifyDeviceLostOutcome::Cancelled => break 'session,
+                )?;
+                if apply_device_lost_outcome(
+                    outcome,
+                    shared,
+                    generation,
+                    &mut output,
+                    &mut local_output_epoch,
+                    &mut initial_base_secs,
+                    &mut last_ui_wake,
+                    &mut resume_seek_secs,
+                ) {
+                    break 'session;
                 }
+                continue 'session;
             }
             PushResult::Cancelled => break 'session,
         }

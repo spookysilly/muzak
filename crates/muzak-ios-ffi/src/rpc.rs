@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use muzak_core::artist_match::{
     SearchLikedMatches, canonical_video_id, liked_matches_for_search, liked_songs_for_artist,
@@ -31,9 +31,8 @@ use serde_json::{Map, Value, json};
 
 use crate::oauth::{PendingSpotifyOAuth, parse_oauth_callback};
 use crate::spotify_stream::{
-    PCM_READ_EOF, SPOTIFY_CHANNELS, SPOTIFY_SAMPLE_RATE, SpotifyLoadInfo, SpotifyRingBuffer,
-    SpotifyStreamPlayer, clear_active_pcm_reader, clear_active_pcm_reader_if,
-    set_active_pcm_reader,
+    SPOTIFY_CHANNELS, SPOTIFY_SAMPLE_RATE, SpotifyLoadInfo, SpotifyStreamPlayer,
+    clear_active_pcm_reader, clear_active_pcm_reader_if, set_active_pcm_reader,
 };
 
 static GLOBAL_RUNTIME: Mutex<Option<Arc<IosRuntime>>> = Mutex::new(None);
@@ -153,12 +152,9 @@ impl LikedCacheStore {
         lock_unpoison(&self.inner).tracks.clone()
     }
 
-    fn snapshot_if_loaded(&self) -> Option<Vec<Track>> {
+    fn lookup_if_loaded(&self) -> Option<LikedLookup> {
         let inner = lock_unpoison(&self.inner);
-        if !inner.loaded {
-            return None;
-        }
-        Some(inner.tracks.clone())
+        inner.loaded.then(|| LikedLookup::from_tracks(&inner.tracks))
     }
 
     fn begin_fetch(self: &Arc<Self>) -> LikedFetchGuard {
@@ -336,7 +332,6 @@ pub struct IosRuntime {
     eq_save_lock: Mutex<()>,
     oauth_state: Mutex<Option<PendingSpotifyOAuth>>,
     spotify_stream: Mutex<Option<Arc<SpotifyStreamPlayer>>>,
-    pcm_reader: Mutex<Option<Arc<SpotifyRingBuffer>>>,
     tokio_rt: tokio::runtime::Runtime,
 }
 
@@ -411,7 +406,6 @@ impl IosRuntime {
             eq_save_lock: Mutex::new(()),
             oauth_state: Mutex::new(None),
             spotify_stream: Mutex::new(None),
-            pcm_reader: Mutex::new(None),
             tokio_rt,
         })
     }
@@ -567,29 +561,15 @@ impl IosRuntime {
                 stream.stop();
                 return Err("Spotify load was superseded or runtime shut down.".to_string());
             }
-            let ring = stream.ring();
-            self.install_pcm_reader(ring);
+            if self.is_global {
+                set_active_pcm_reader(stream.ring());
+            }
             guard.replace(stream)
         };
         if let Some(prev) = previous {
             prev.stop();
         }
         Ok(info)
-    }
-
-    pub fn spotify_read_pcm(&self, out: &mut [f32]) -> i32 {
-        if out.is_empty() {
-            return 0;
-        }
-        let guard = match self.pcm_reader.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(err)) => err.into_inner(),
-            Err(TryLockError::WouldBlock) => return 0,
-        };
-        match guard.as_ref() {
-            Some(ring) => ring.read_nonblocking(out),
-            None => PCM_READ_EOF,
-        }
     }
 
     pub fn spotify_seek(&self, position_ms: u32) -> bool {
@@ -616,44 +596,16 @@ impl IosRuntime {
         let existing = {
             let mut guard = lock_unpoison(&self.spotify_stream);
             let existing = guard.take();
-            if let Some(ref player) = existing {
-                self.clear_pcm_reader_if(&player.ring());
-            } else {
-                self.clear_local_pcm_reader();
+            if self.is_global
+                && let Some(ref player) = existing
+            {
+                clear_active_pcm_reader_if(&player.ring());
             }
             existing
         };
         if let Some(player) = existing {
             player.stop();
         }
-    }
-
-    fn install_pcm_reader(&self, ring: Arc<SpotifyRingBuffer>) {
-        if self.is_global {
-            set_active_pcm_reader(Arc::clone(&ring));
-        }
-        let previous = lock_unpoison(&self.pcm_reader).replace(ring);
-        drop(previous);
-    }
-
-    fn clear_pcm_reader_if(&self, ring: &Arc<SpotifyRingBuffer>) {
-        if self.is_global {
-            clear_active_pcm_reader_if(ring);
-        }
-        let previous = {
-            let mut guard = lock_unpoison(&self.pcm_reader);
-            if guard.as_ref().is_some_and(|active| Arc::ptr_eq(active, ring)) {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        drop(previous);
-    }
-
-    fn clear_local_pcm_reader(&self) {
-        let previous = lock_unpoison(&self.pcm_reader).take();
-        drop(previous);
     }
 
     pub fn spotify_duration_ms(&self) -> u32 {
@@ -1307,8 +1259,7 @@ impl IosRuntime {
     }
 
     fn liked_lookup_if_loaded(&self, provider: MusicProvider) -> Option<LikedLookup> {
-        let tracks = self.liked_store(provider).snapshot_if_loaded()?;
-        Some(LikedLookup::from_tracks(&tracks))
+        self.liked_store(provider).lookup_if_loaded()
     }
 }
 
@@ -1373,7 +1324,11 @@ fn save_liked_cache(path: &Path, tracks: &[Track]) -> Result<(), String> {
     }
     let json = serde_json::to_string(tracks)
         .map_err(|err| format!("Failed to serialize liked cache: {err}"))?;
+    write_atomic(path, &json)
+}
 
+/// Writes `json` to a unique temp file next to `path`, then renames it over `path`.
+fn write_atomic(path: &Path, json: &str) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
@@ -1406,17 +1361,7 @@ fn save_eq_settings(dir: &Path, settings: &EqSettings) -> Result<(), String> {
     let path = eq_path_in(dir);
     let json = serde_json::to_string_pretty(settings)
         .map_err(|err| format!("Failed to serialize EQ settings: {err}"))?;
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp_path, json.as_bytes())
-        .map_err(|err| format!("Failed to write {}: {err}", tmp_path.display()))?;
-    if let Err(err) = fs::rename(&tmp_path, &path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed to save {}: {err}", path.display()));
-    }
-    Ok(())
+    write_atomic(&path, &json)
 }
 
 fn parse_search_filter(raw: Option<&str>) -> Result<(SearchFilter, &'static str), String> {

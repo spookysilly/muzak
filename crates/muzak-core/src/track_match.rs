@@ -186,12 +186,6 @@ pub struct TrackResolution {
     pub error: Option<String>,
 }
 
-impl TrackResolution {
-    pub fn is_exact(&self) -> bool {
-        self.confidence == MatchConfidence::Exact
-    }
-}
-
 /// Result of [`InnerTubeClient::search_artist_tracks`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ArtistTrackSearch {
@@ -1423,12 +1417,6 @@ pub fn resolve_track_request_with<S: TrackSource + ?Sized>(
     }
 }
 
-/// Resolve one request with YouTube Music search. Blocking, like
-/// [`InnerTubeClient::search`].
-pub fn resolve_track_request(client: &InnerTubeClient, req: &TrackRequest) -> TrackResolution {
-    resolve_track_request_with(client, req)
-}
-
 /// Concurrent resolutions in [`resolve_track_requests`].
 pub const RESOLVE_CONCURRENCY: usize = 4;
 
@@ -1572,11 +1560,6 @@ impl InnerTubeClient {
         title_query: Option<&str>,
     ) -> Result<ArtistTrackSearch, String> {
         search_artist_tracks_with(self, artist, title_query)
-    }
-
-    /// Same as [`resolve_track_request`].
-    pub fn resolve_track(&self, req: &TrackRequest) -> TrackResolution {
-        resolve_track_request_with(self, req)
     }
 }
 

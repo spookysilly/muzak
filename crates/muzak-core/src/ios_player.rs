@@ -1,24 +1,19 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Read;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_os = "ios"))]
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
-use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, ORIGIN, RANGE, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, ORIGIN, USER_AGENT};
 use serde_json::Value;
 
 pub const IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 pub const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-pub const IOS_HEAD_MAX_BYTES: u64 = 1_048_576;
-pub const PREWARM_HEAD_BYTES: u64 = 262_144;
-pub const STREAM_START_MIN_BYTES: u64 = 32_768;
-pub const STREAM_READ_CHUNK_BYTES: usize = 16_384;
 
 const IOS_PLAYER_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const VISIONOS_VISITOR_ID_ENDPOINT: &str =
@@ -38,39 +33,11 @@ const VISIONOS_OS_VERSION: &str = "26.5.23O471";
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
 const YOUTUBE_ORIGIN: &str = "https://www.youtube.com";
 
-const PREWARM_CACHE_MAX_ENTRIES: usize = 16;
-const PREWARM_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
-const PREWARM_QUEUE_MAX_LEN: usize = 12;
-const PREWARM_WORKER_COUNT: usize = 2;
-const IN_FLIGHT_WAIT_SLICE: Duration = Duration::from_millis(25);
-const IN_FLIGHT_MAX_WAIT: Duration = Duration::from_millis(2_500);
-const ACTIVE_PLAYBACK_YIELD_SLICE: Duration = Duration::from_millis(50);
-const ACTIVE_PLAYBACK_YIELD_MAX: Duration = Duration::from_millis(400);
-
 const VISIONOS_STREAM_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 const VISIONOS_STREAM_CACHE_MAX_ENTRIES: usize = 64;
 const VISIONOS_PREWARM_QUEUE_MAX_LEN: usize = 32;
 const VISIONOS_PREWARM_WORKER_COUNT: usize = 3;
 const VISIONOS_IN_FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
-
-#[derive(Clone, Debug)]
-pub struct IosFastStream {
-    pub video_id: String,
-    pub itag: u32,
-    pub url: String,
-    pub ext: String,
-    pub acodec: String,
-    pub bitrate_kbps: Option<u32>,
-    pub content_length: Option<u64>,
-    pub duration_secs: Option<f64>,
-    pub user_agent: String,
-}
-
-#[derive(Clone)]
-pub struct PrewarmedHead {
-    pub stream: IosFastStream,
-    pub bytes: Arc<Vec<u8>>,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisionOsPlaybackStream {
@@ -275,7 +242,6 @@ struct CachedVisionOsEntry {
 }
 
 struct InFlightSlotState {
-    completed: bool,
     result: Option<Result<VisionOsPlaybackStream, String>>,
 }
 
@@ -287,10 +253,7 @@ struct InFlightSlot {
 impl InFlightSlot {
     fn new() -> Self {
         Self {
-            state: Mutex::new(InFlightSlotState {
-                completed: false,
-                result: None,
-            }),
+            state: Mutex::new(InFlightSlotState { result: None }),
             cv: Condvar::new(),
         }
     }
@@ -299,7 +262,6 @@ impl InFlightSlot {
         {
             let mut guard = lock_unpoison(&self.state);
             guard.result = Some(result);
-            guard.completed = true;
         }
         self.cv.notify_all();
     }
@@ -648,12 +610,8 @@ impl VisionOsStreamCache {
         let deadline = Instant::now() + VISIONOS_IN_FLIGHT_WAIT_TIMEOUT;
         let mut guard = lock_unpoison(&slot.state);
         loop {
-            if guard.completed {
-                return guard.result.clone().unwrap_or_else(|| {
-                    Err(format!(
-                        "in-flight VisionOS stream resolution produced no result for {video_id}"
-                    ))
-                });
+            if let Some(result) = &guard.result {
+                return result.clone();
             }
             if self.inner.is_shutdown.load(Ordering::Acquire) {
                 return Err("VisionOS stream cache has been shut down.".to_string());
@@ -894,12 +852,6 @@ fn post_ios_player_json(video_id: &str) -> Result<Value, String> {
         .map_err(|e| format!("failed to parse iOS player JSON for {trimmed}: {e}"))
 }
 
-pub fn resolve_ios_fast_stream(video_id: &str) -> Result<IosFastStream, String> {
-    let trimmed = video_id.trim();
-    let json = post_ios_player_json(trimmed)?;
-    parse_ios_player_response(trimmed, &json)
-}
-
 pub fn fetch_ios_track_metadata(video_id: &str) -> Result<crate::models::Track, String> {
     let trimmed = video_id.trim();
     let json = post_ios_player_json(trimmed)?;
@@ -1023,153 +975,6 @@ fn clean_topic_author(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn parse_ios_player_response(video_id: &str, json: &Value) -> Result<IosFastStream, String> {
-    let playability = json.get("playabilityStatus");
-    let playability_status = playability
-        .and_then(|p| p.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("UNKNOWN");
-
-    if playability_status != "OK" {
-        let reason = playability
-            .and_then(|p| p.get("reason"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                playability
-                    .and_then(|p| p.get("messages"))
-                    .and_then(Value::as_array)
-                    .and_then(|msgs| msgs.first())
-                    .and_then(Value::as_str)
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        return Err(match reason {
-            Some(r) => {
-                format!("iOS player playabilityStatus={playability_status} for {video_id}: {r}")
-            }
-            None => format!("iOS player playabilityStatus={playability_status} for {video_id}"),
-        });
-    }
-
-    let formats = json
-        .get("streamingData")
-        .and_then(|s| s.get("adaptiveFormats"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            format!("iOS player response missing streamingData.adaptiveFormats for {video_id}")
-        })?;
-
-    struct Candidate<'a> {
-        index: usize,
-        itag: u32,
-        bitrate: u64,
-        is_mp4: bool,
-        is_non_drc: bool,
-        is_default_audio: bool,
-        url: &'a str,
-        mime_type: &'a str,
-        raw: &'a Value,
-    }
-
-    let mut candidates = Vec::new();
-    for (index, fmt) in formats.iter().enumerate() {
-        let Some(url) = fmt
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(mime_type) = fmt.get("mimeType").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        let mime_lower = mime_type.to_ascii_lowercase();
-        if !mime_lower.starts_with("audio/") {
-            continue;
-        }
-
-        let itag = parse_u64_field(fmt.get("itag"))
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let bitrate = parse_u64_field(fmt.get("bitrate")).unwrap_or(0);
-        let is_mp4 = mime_lower.starts_with("audio/mp4");
-        let is_non_drc = fmt
-            .get("xtags")
-            .and_then(Value::as_str)
-            .is_none_or(|xtags| !xtags.contains("drc=1"));
-        let is_default_audio = fmt
-            .get("audioTrack")
-            .and_then(|t| t.get("audioIsDefault"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        candidates.push(Candidate {
-            index,
-            itag,
-            bitrate,
-            is_mp4,
-            is_non_drc,
-            is_default_audio,
-            url,
-            mime_type,
-            raw: fmt,
-        });
-    }
-
-    let rank =
-        |c: &&Candidate<'_>| (c.is_non_drc, c.is_default_audio, c.bitrate, Reverse(c.index));
-    let selected = candidates
-        .iter()
-        .filter(|c| c.itag == 140)
-        .max_by_key(rank)
-        .or_else(|| candidates.iter().filter(|c| c.is_mp4).max_by_key(rank))
-        .or_else(|| candidates.iter().max_by_key(rank))
-        .ok_or_else(|| {
-            format!("iOS player response had no direct audio adaptiveFormats for {video_id}")
-        })?;
-
-    let content_length = parse_u64_field(selected.raw.get("contentLength")).filter(|&n| n > 0);
-    let duration_secs = parse_duration_secs(selected.raw, json);
-    let bitrate_bps = parse_u64_field(selected.raw.get("averageBitrate"))
-        .filter(|&n| n > 0)
-        .or_else(|| (selected.bitrate > 0).then_some(selected.bitrate));
-    let bitrate_kbps = bitrate_bps
-        .map(|bps| bps.saturating_add(500) / 1000)
-        .filter(|&kbps| kbps > 0)
-        .and_then(|kbps| u32::try_from(kbps).ok());
-
-    let mime_lower = selected.mime_type.to_ascii_lowercase();
-    let ext = if mime_lower.starts_with("audio/mp4") {
-        "m4a"
-    } else if mime_lower.starts_with("audio/webm") {
-        "webm"
-    } else {
-        "m4a"
-    };
-
-    let acodec = parse_codecs_from_mime(selected.mime_type).unwrap_or_else(|| {
-        if ext == "webm" {
-            "opus".to_string()
-        } else {
-            "mp4a.40.2".to_string()
-        }
-    });
-
-    Ok(IosFastStream {
-        video_id: video_id.to_string(),
-        itag: selected.itag,
-        url: selected.url.to_string(),
-        ext: ext.to_string(),
-        acodec,
-        bitrate_kbps,
-        content_length,
-        duration_secs,
-        user_agent: IOS_USER_AGENT.to_string(),
-    })
-}
-
 fn parse_u64_field(value: Option<&Value>) -> Option<u64> {
     let value = value?;
     if let Some(n) = value.as_u64() {
@@ -1219,495 +1024,6 @@ fn parse_codecs_from_mime(mime_type: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn parse_content_range_total(header_value: &str) -> Option<u64> {
-    let total_part = header_value
-        .rsplit_once('/')
-        .map(|(_, total)| total.trim())?;
-    if total_part == "*" {
-        return None;
-    }
-    total_part.parse::<u64>().ok().filter(|&n| n > 0)
-}
-
-fn fetch_prewarmed_head(
-    video_id: &str,
-    is_shutdown: &AtomicBool,
-) -> Result<PrewarmedHead, String> {
-    if is_shutdown.load(Ordering::Acquire) {
-        return Err("shutdown".to_string());
-    }
-    let trimmed = video_id.trim();
-    if trimmed.is_empty() {
-        return Err("video_id cannot be empty".to_string());
-    }
-
-    let mut stream = resolve_ios_fast_stream(trimmed)?;
-    if is_shutdown.load(Ordering::Acquire) {
-        return Err("shutdown".to_string());
-    }
-    let end = match stream.content_length {
-        Some(len) if len > 0 => (PREWARM_HEAD_BYTES - 1).min(len - 1),
-        _ => PREWARM_HEAD_BYTES - 1,
-    };
-
-    let client = ios_http_client()?;
-    let mut resp = client
-        .get(&stream.url)
-        .header(USER_AGENT, IOS_USER_AGENT)
-        .header(RANGE, format!("bytes=0-{end}"))
-        .send()
-        .map_err(|e| format!("failed to fetch prewarm head for {trimmed}: {e}"))?;
-    if is_shutdown.load(Ordering::Acquire) {
-        return Err("shutdown".to_string());
-    }
-
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!(
-            "prewarm head request returned HTTP {status} for {trimmed}"
-        ));
-    }
-
-    if stream.content_length.is_none() {
-        if let Some(total) = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_total)
-        {
-            stream.content_length = Some(total);
-        } else if status.as_u16() == 200
-            && let Some(total) = resp.content_length().filter(|&n| n > 0)
-        {
-            stream.content_length = Some(total);
-        }
-    }
-
-    let max_bytes = PREWARM_HEAD_BYTES as usize;
-    let initial_cap = ((end + 1) as usize).min(max_bytes);
-    let mut bytes = Vec::with_capacity(initial_cap);
-    let mut buf = [0u8; STREAM_READ_CHUNK_BYTES];
-
-    while bytes.len() < max_bytes {
-        if is_shutdown.load(Ordering::Acquire) {
-            return Err("shutdown".to_string());
-        }
-        let remaining = max_bytes - bytes.len();
-        let to_read = remaining.min(buf.len());
-        let read_n = resp
-            .read(&mut buf[..to_read])
-            .map_err(|e| format!("failed to read prewarm head for {trimmed}: {e}"))?;
-        if read_n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buf[..read_n]);
-    }
-    if is_shutdown.load(Ordering::Acquire) {
-        return Err("shutdown".to_string());
-    }
-
-    let min_required = match stream.content_length {
-        Some(len) if len > 0 => STREAM_START_MIN_BYTES.min(len),
-        _ => STREAM_START_MIN_BYTES,
-    };
-    if bytes.is_empty() || (bytes.len() as u64) < min_required {
-        return Err(format!(
-            "prewarmed head for {trimmed} too small: got {} bytes (expected at least {min_required})",
-            bytes.len()
-        ));
-    }
-
-    Ok(PrewarmedHead {
-        stream,
-        bytes: Arc::new(bytes),
-    })
-}
-
-pub struct ActivePlaybackGuard {
-    active_playbacks: Arc<AtomicUsize>,
-}
-
-impl Drop for ActivePlaybackGuard {
-    fn drop(&mut self) {
-        self.active_playbacks.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-struct CachedHeadEntry {
-    head: PrewarmedHead,
-    inserted_at: Instant,
-    last_used_seq: u64,
-}
-
-struct PrewarmerState {
-    cache: HashMap<String, CachedHeadEntry>,
-    access_seq: u64,
-    queue: VecDeque<String>,
-    in_flight: HashSet<String>,
-    shutdown: bool,
-    workers_spawned: bool,
-}
-
-struct PrewarmerInner {
-    is_cached_on_disk: Arc<dyn Fn(&str) -> bool + Send + Sync>,
-    is_shutdown: AtomicBool,
-    state: Mutex<PrewarmerState>,
-    cv: Condvar,
-    in_flight_cv: Condvar,
-    active_playbacks: Arc<AtomicUsize>,
-}
-
-pub struct HeadPrewarmer {
-    inner: Arc<PrewarmerInner>,
-    workers: Mutex<Vec<JoinHandle<()>>>,
-}
-
-impl Drop for HeadPrewarmer {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-impl HeadPrewarmer {
-    pub fn new(is_cached_on_disk: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Arc::new(PrewarmerInner {
-                is_cached_on_disk,
-                is_shutdown: AtomicBool::new(false),
-                state: Mutex::new(PrewarmerState {
-                    cache: HashMap::with_capacity(PREWARM_CACHE_MAX_ENTRIES),
-                    access_seq: 0,
-                    queue: VecDeque::with_capacity(PREWARM_QUEUE_MAX_LEN),
-                    in_flight: HashSet::with_capacity(PREWARM_WORKER_COUNT),
-                    shutdown: false,
-                    workers_spawned: false,
-                }),
-                cv: Condvar::new(),
-                in_flight_cv: Condvar::new(),
-                active_playbacks: Arc::new(AtomicUsize::new(0)),
-            }),
-            workers: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub fn enqueue(self: &Arc<Self>, video_id: String, high_priority: bool) {
-        let trimmed = video_id.trim();
-        if trimmed.is_empty() || self.inner.is_shutdown.load(Ordering::Acquire) {
-            return;
-        }
-
-        let need_spawn = {
-            let mut state = lock_unpoison(&self.inner.state);
-            if state.shutdown {
-                return;
-            }
-            let now = Instant::now();
-            if touch_fresh_cached_head(&mut state, trimmed, now) {
-                return;
-            }
-            if state.in_flight.contains(trimmed) {
-                return;
-            }
-
-            if let Some(pos) = state.queue.iter().position(|id| id == trimmed) {
-                if !high_priority {
-                    return;
-                }
-                if pos > 0
-                    && let Some(existing) = state.queue.remove(pos)
-                {
-                    state.queue.push_front(existing);
-                }
-            } else if high_priority {
-                state.queue.push_front(trimmed.to_string());
-                while state.queue.len() > PREWARM_QUEUE_MAX_LEN {
-                    state.queue.pop_back();
-                }
-            } else if state.queue.len() < PREWARM_QUEUE_MAX_LEN {
-                state.queue.push_back(trimmed.to_string());
-            } else {
-                return;
-            }
-
-            !state.workers_spawned
-        };
-
-        if need_spawn {
-            self.ensure_workers_spawned();
-        }
-        self.inner.cv.notify_one();
-    }
-
-    pub fn prewarm_blocking(
-        self: &Arc<Self>,
-        video_id: &str,
-    ) -> Result<PrewarmedHead, String> {
-        let trimmed = video_id.trim();
-        if trimmed.is_empty() {
-            return Err("video_id cannot be empty".to_string());
-        }
-
-        let head = fetch_prewarmed_head(trimmed, &self.inner.is_shutdown)?;
-        self.store_head(trimmed, head.clone());
-        Ok(head)
-    }
-
-    pub fn get_or_wait_in_flight(
-        &self,
-        video_id: &str,
-        cancel: &dyn Fn() -> bool,
-    ) -> Option<PrewarmedHead> {
-        let trimmed = video_id.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-
-        let mut state = lock_unpoison(&self.inner.state);
-        let now = Instant::now();
-        if let Some(head) = get_fresh_cached_head(&mut state, trimmed, now) {
-            return Some(head);
-        }
-
-        if let Some(pos) = state.queue.iter().position(|id| id == trimmed) {
-            state.queue.remove(pos);
-            return None;
-        }
-
-        if !state.in_flight.contains(trimmed) {
-            return None;
-        }
-
-        let deadline = Instant::now() + IN_FLIGHT_MAX_WAIT;
-        while state.in_flight.contains(trimmed) {
-            if cancel() || state.shutdown {
-                return None;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let wait_for = IN_FLIGHT_WAIT_SLICE.min(deadline.saturating_duration_since(now));
-            state = wait_timeout_unpoison(&self.inner.in_flight_cv, state, wait_for);
-        }
-
-        if cancel() {
-            return None;
-        }
-        get_fresh_cached_head(&mut state, trimmed, Instant::now())
-    }
-
-    pub fn store_head(&self, video_id: &str, head: PrewarmedHead) {
-        let trimmed = video_id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-
-        let mut state = lock_unpoison(&self.inner.state);
-        if let Some(pos) = state.queue.iter().position(|id| id == trimmed) {
-            state.queue.remove(pos);
-        }
-        insert_cached_head(&mut state, trimmed.to_string(), head, Instant::now());
-    }
-
-    pub fn begin_active_playback(&self) -> ActivePlaybackGuard {
-        self.inner.active_playbacks.fetch_add(1, Ordering::AcqRel);
-        ActivePlaybackGuard {
-            active_playbacks: Arc::clone(&self.inner.active_playbacks),
-        }
-    }
-
-    pub fn shutdown(&self) {
-        self.inner.is_shutdown.store(true, Ordering::Release);
-        {
-            let mut state = lock_unpoison(&self.inner.state);
-            state.shutdown = true;
-            state.queue.clear();
-        }
-        self.inner.cv.notify_all();
-        self.inner.in_flight_cv.notify_all();
-
-        // Detach worker threads so shutdown returns immediately even when a worker
-        // is blocked in a network syscall; workers hold only Arc<PrewarmerInner>.
-        let handles = std::mem::take(&mut *lock_unpoison(&self.workers));
-        drop(handles);
-    }
-
-    fn ensure_workers_spawned(&self) {
-        let mut workers = lock_unpoison(&self.workers);
-        {
-            let mut state = lock_unpoison(&self.inner.state);
-            if state.shutdown || state.workers_spawned {
-                return;
-            }
-            state.workers_spawned = true;
-        }
-
-        for idx in 0..PREWARM_WORKER_COUNT {
-            let inner = Arc::clone(&self.inner);
-            if let Ok(handle) = thread::Builder::new()
-                .name(format!("ios-prewarm-{idx}"))
-                .spawn(move || prewarm_worker_loop(inner))
-            {
-                workers.push(handle);
-            }
-        }
-
-        if workers.is_empty() {
-            let mut state = lock_unpoison(&self.inner.state);
-            state.workers_spawned = false;
-        }
-    }
-}
-
-fn prewarm_worker_loop(inner: Arc<PrewarmerInner>) {
-    loop {
-        {
-            let mut state = lock_unpoison(&inner.state);
-            while state.queue.is_empty() && !state.shutdown {
-                state = wait_unpoison(&inner.cv, state);
-            }
-            if state.shutdown {
-                return;
-            }
-        }
-
-        if inner.active_playbacks.load(Ordering::Acquire) > 0 {
-            let yield_deadline = Instant::now() + ACTIVE_PLAYBACK_YIELD_MAX;
-            while inner.active_playbacks.load(Ordering::Acquire) > 0 {
-                let now = Instant::now();
-                if now >= yield_deadline {
-                    break;
-                }
-                let mut state = lock_unpoison(&inner.state);
-                if state.shutdown {
-                    return;
-                }
-                let slice =
-                    ACTIVE_PLAYBACK_YIELD_SLICE.min(yield_deadline.saturating_duration_since(now));
-                // Wait on in_flight_cv so shutdown wakes immediately without enqueue spuriously waking.
-                state = wait_timeout_unpoison(&inner.in_flight_cv, state, slice);
-                if state.shutdown {
-                    return;
-                }
-            }
-        }
-
-        let Some(video_id) = ({
-            let mut state = lock_unpoison(&inner.state);
-            if state.shutdown {
-                return;
-            }
-            let now = Instant::now();
-            let mut chosen = None;
-            while let Some(candidate) = state.queue.pop_front() {
-                if state.in_flight.contains(&candidate) {
-                    continue;
-                }
-                if touch_fresh_cached_head(&mut state, &candidate, now) {
-                    continue;
-                }
-                state.in_flight.insert(candidate.clone());
-                chosen = Some(candidate);
-                break;
-            }
-            chosen
-        }) else {
-            continue;
-        };
-
-        if inner.is_shutdown.load(Ordering::Acquire) || (inner.is_cached_on_disk)(&video_id) {
-            {
-                let mut state = lock_unpoison(&inner.state);
-                state.in_flight.remove(&video_id);
-            }
-            inner.in_flight_cv.notify_all();
-            if inner.is_shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            continue;
-        }
-
-        let result = fetch_prewarmed_head(&video_id, &inner.is_shutdown);
-
-        {
-            let mut state = lock_unpoison(&inner.state);
-            state.in_flight.remove(&video_id);
-            if !state.shutdown
-                && let Ok(head) = result
-            {
-                insert_cached_head(&mut state, video_id, head, Instant::now());
-            }
-        }
-        inner.in_flight_cv.notify_all();
-    }
-}
-
-fn touch_fresh_cached_head(state: &mut PrewarmerState, video_id: &str, now: Instant) -> bool {
-    let is_fresh = state
-        .cache
-        .get(video_id)
-        .is_some_and(|entry| now.saturating_duration_since(entry.inserted_at) < PREWARM_CACHE_TTL);
-
-    if is_fresh {
-        state.access_seq = state.access_seq.wrapping_add(1);
-        let seq = state.access_seq;
-        if let Some(entry) = state.cache.get_mut(video_id) {
-            entry.last_used_seq = seq;
-        }
-        return true;
-    }
-
-    state.cache.remove(video_id);
-    false
-}
-
-fn get_fresh_cached_head(
-    state: &mut PrewarmerState,
-    video_id: &str,
-    now: Instant,
-) -> Option<PrewarmedHead> {
-    if !touch_fresh_cached_head(state, video_id, now) {
-        return None;
-    }
-    state.cache.get(video_id).map(|entry| entry.head.clone())
-}
-
-fn insert_cached_head(
-    state: &mut PrewarmerState,
-    video_id: String,
-    head: PrewarmedHead,
-    now: Instant,
-) {
-    state
-        .cache
-        .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < PREWARM_CACHE_TTL);
-
-    state.access_seq = state.access_seq.wrapping_add(1);
-    let seq = state.access_seq;
-    state.cache.insert(
-        video_id,
-        CachedHeadEntry {
-            head,
-            inserted_at: now,
-            last_used_seq: seq,
-        },
-    );
-
-    while state.cache.len() > PREWARM_CACHE_MAX_ENTRIES {
-        let oldest_key = state
-            .cache
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used_seq)
-            .map(|(k, _)| k.clone());
-        match oldest_key {
-            Some(key) => {
-                state.cache.remove(&key);
-            }
-            None => break,
-        }
-    }
 }
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2690,6 +2006,8 @@ mod tests {
     use super::*;
     use crate::models::AudioQuality;
     use serde_json::json;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn hls_media_parsing_handles_quoted_commas_equals_and_drc() {

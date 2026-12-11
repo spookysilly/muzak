@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,12 +9,17 @@ use sha1::{Digest, Sha1};
 
 use crate::models::AuthCredentials;
 
-pub fn config_path() -> PathBuf {
+/// `$HOME/.config/youtube-rune` (or `./.config/youtube-rune` without HOME).
+pub fn config_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config").join("youtube-rune").join("auth.json")
+    home.join(".config").join("youtube-rune")
+}
+
+pub fn config_path() -> PathBuf {
+    config_path_in(&config_dir())
 }
 
 pub fn config_path_in(dir: &Path) -> PathBuf {
@@ -59,6 +64,14 @@ pub fn save_auth_to(dir: &Path, creds: &AuthCredentials) -> Result<(), String> {
 }
 
 pub fn save_credentials_to(path: &Path, creds: &AuthCredentials) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(creds)
+        .map_err(|err| format!("Failed to serialize credentials: {err}"))?;
+    write_private_file_atomic(path, json.as_bytes())
+}
+
+/// Creates the parent directory (0700), then writes `bytes` to a fresh 0600
+/// temp file, syncs it and renames it over `path`.
+pub(crate) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| {
             format!(
@@ -78,48 +91,35 @@ pub fn save_credentials_to(path: &Path, creds: &AuthCredentials) -> Result<(), S
         }
     }
 
-    let json = serde_json::to_string_pretty(creds)
-        .map_err(|err| format!("Failed to serialize credentials: {err}"))?;
-
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
 
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|err| format!("Failed to open {}: {err}", tmp_path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|err| format!("Failed to open {}: {err}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|err| {
                 let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "Failed to set permissions on {}: {err}",
-                    tmp_path.display()
-                )
+                format!("Failed to set permissions on {}: {err}", tmp_path.display())
             })?;
-        if let Err(err) = file
-            .write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to write {}: {err}", tmp_path.display()));
-        }
     }
-
-    #[cfg(not(unix))]
-    {
-        if let Err(err) = fs::write(&tmp_path, &json) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to write {}: {err}", tmp_path.display()));
-        }
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write {}: {err}", tmp_path.display()));
     }
+    drop(file);
 
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
@@ -127,6 +127,15 @@ pub fn save_credentials_to(path: &Path, creds: &AuthCredentials) -> Result<(), S
     }
 
     Ok(())
+}
+
+/// Removes `path`, treating a missing file as success.
+pub(crate) fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("Failed to remove {}: {err}", path.display())),
+    }
 }
 
 pub fn clear_credentials() -> Result<(), String> {
@@ -138,11 +147,7 @@ pub fn clear_auth_in(dir: &Path) -> Result<(), String> {
 }
 
 pub fn clear_credentials_at(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("Failed to remove {}: {err}", path.display())),
-    }
+    remove_file_if_exists(path)
 }
 
 struct ApiSidCookies {

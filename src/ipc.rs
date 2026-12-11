@@ -973,31 +973,19 @@ fn handle_play_track(handle: &AppHandle<AppState>, params: &Value) -> Result<Val
         // Same confidence rules as queue_modify text items: exact (or version
         // with allow_versions) plays; weaker leaves the queue alone unless
         // allow_weak is set.
-        let spec = parse_batch_queue_track_item(0, params).map_err(|f| f.error)?;
-        let plan = plan_batch_queue_items(
-            vec![Ok(spec)],
-            explicit_provider,
-            false,
-            false,
-            |jobs| resolve_text_jobs(handle, jobs),
-            |spec| resolve_id_spec(handle, spec, explicit_provider),
-        );
-        if let Some(failure) = plan.failed.first() {
-            return Err(failure.error.clone());
-        }
-        if let Some(unmatched) = plan.unmatched.first() {
-            let summary = with_state(handle, false, |s, _| queue_summary_json(s))?;
-            return Ok(json!({
-                "played": false,
-                "queue_unchanged": true,
-                "unmatched": batch_unmatched_json(unmatched),
-                "note": format!("Not played: no confident match. {UNMATCHED_NOTE}"),
-                "revision": summary["revision"],
-                "queue_len": summary["queue_len"],
-            }));
-        }
-        let Some(m) = plan.matched.into_iter().next() else {
-            return Err("Track resolver returned no result.".to_string());
+        let m = match resolve_single_text_item(handle, params, explicit_provider)? {
+            Ok(m) => m,
+            Err(unmatched) => {
+                let summary = with_state(handle, false, |s, _| queue_summary_json(s))?;
+                return Ok(json!({
+                    "played": false,
+                    "queue_unchanged": true,
+                    "unmatched": batch_unmatched_json(&unmatched),
+                    "note": format!("Not played: no confident match. {UNMATCHED_NOTE}"),
+                    "revision": summary["revision"],
+                    "queue_len": summary["queue_len"],
+                }));
+            }
         };
         let track = m.track.clone();
         matched = Some(m);
@@ -1037,6 +1025,7 @@ fn handle_queue_get(handle: &AppHandle<AppState>) -> Result<Value, String> {
             .iter()
             .enumerate()
             .map(|(index, track)| {
+                let meta = s.queue_meta.get(index);
                 json!({
                     "index": index,
                     "is_current": s.queue_index == Some(index),
@@ -1048,9 +1037,9 @@ fn handle_queue_get(handle: &AppHandle<AppState>) -> Result<Value, String> {
                     "duration": track.display_duration(),
                     "duration_secs": track.duration_secs,
                     "is_liked": track.is_liked,
-                    "queued_by": s.queue_meta.get(index).map(|m| m.source().as_str()),
-                    "source": s.queue_meta.get(index).map(|m| m.origin.label()),
-                    "added_at_ms": s.queue_meta.get(index).map(|m| m.added_at_ms),
+                    "queued_by": meta.map(|m| m.source().as_str()),
+                    "source": meta.map(|m| m.origin.label()),
+                    "added_at_ms": meta.map(|m| m.added_at_ms),
                 })
             })
             .collect();
@@ -1459,8 +1448,6 @@ struct BatchMatched {
     track: Track,
     artists: Vec<String>,
     confidence: MatchConfidence,
-    /// Queued only because allow_weak was set.
-    weak: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1572,24 +1559,12 @@ fn plan_batch_queue_items(
             continue;
         };
         let mut track = best.to_track();
-        if track.album.is_none() {
-            track.album = spec.album.clone();
-        }
-        if track.duration_text.is_none() {
-            track.duration_text = spec.duration.clone();
-        }
-        if track.duration_secs.is_none() {
-            track.duration_secs = spec.duration_secs;
-        }
-        if track.thumbnail_url.is_none() {
-            track.thumbnail_url = spec.thumbnail_url.clone();
-        }
+        fill_track_from_spec(&mut track, &spec);
         plan.matched.push(BatchMatched {
             index,
             track: track.clone(),
             artists: best.artists.clone(),
             confidence: resolution.confidence,
-            weak: resolution.confidence == MatchConfidence::Weak,
         });
         plan.tracks.push(track);
         plan.track_inputs.push(index);
@@ -1624,7 +1599,8 @@ fn batch_matched_json(m: &BatchMatched) -> Value {
         "artists": m.artists,
         "confidence": m.confidence.as_str(),
     });
-    if m.weak {
+    // Queued only because allow_weak was set.
+    if m.confidence == MatchConfidence::Weak {
         out["weak"] = Value::Bool(true);
     }
     out
@@ -1800,6 +1776,12 @@ fn resolve_id_spec(
         spec.video_id.as_deref(),
         spec.query.as_deref(),
     )?;
+    fill_track_from_spec(&mut track, spec);
+    Ok(track)
+}
+
+/// Fills metadata the resolver didn't return from the caller's spec.
+fn fill_track_from_spec(track: &mut Track, spec: &BatchQueueTrackSpec) {
     if track.album.is_none() {
         track.album = spec.album.clone();
     }
@@ -1812,7 +1794,35 @@ fn resolve_id_spec(
     if track.thumbnail_url.is_none() {
         track.thumbnail_url = spec.thumbnail_url.clone();
     }
-    Ok(track)
+}
+
+/// Resolves one text item (query or artist + title) with the batch
+/// confidence rules: Ok(Ok) is a confident match, Ok(Err) is below the bar.
+fn resolve_single_text_item(
+    handle: &AppHandle<AppState>,
+    params: &Value,
+    explicit_provider: Option<MusicProvider>,
+) -> Result<Result<BatchMatched, BatchUnmatched>, String> {
+    let spec = parse_batch_queue_track_item(0, params).map_err(|f| f.error)?;
+    let plan = plan_batch_queue_items(
+        vec![Ok(spec)],
+        explicit_provider,
+        false,
+        false,
+        |jobs| resolve_text_jobs(handle, jobs),
+        |spec| resolve_id_spec(handle, spec, explicit_provider),
+    );
+    if let Some(failure) = plan.failed.into_iter().next() {
+        return Err(failure.error);
+    }
+    if let Some(unmatched) = plan.unmatched.into_iter().next() {
+        return Ok(Err(unmatched));
+    }
+    plan.matched
+        .into_iter()
+        .next()
+        .map(Ok)
+        .ok_or_else(|| "Track resolver returned no result.".to_string())
 }
 
 fn handle_queue_modify_batch(
@@ -1825,7 +1835,7 @@ fn handle_queue_modify_batch(
     precheck_expected_revision(handle, write.expected_revision)?;
     let default_provider = parsed.default_provider;
     // All resolution happens before the atomic revision check + write.
-    let plan = plan_batch_queue_items(
+    let mut plan = plan_batch_queue_items(
         parsed.items,
         default_provider,
         parsed.allow_versions,
@@ -1846,7 +1856,7 @@ fn handle_queue_modify_batch(
     let mut response = apply_batch_queue_write(
         handle,
         parsed.action,
-        plan.tracks.clone(),
+        std::mem::take(&mut plan.tracks),
         parsed.play_now,
         start_index,
         write,
@@ -1932,32 +1942,20 @@ fn handle_queue_modify(handle: &AppHandle<AppState>, params: &Value) -> Result<V
                 resolve_track(handle, explicit_provider, video_id, None)?
             } else {
                 // Text add: same confidence rules as the batch actions.
-                let spec = parse_batch_queue_track_item(0, params).map_err(|f| f.error)?;
-                let plan = plan_batch_queue_items(
-                    vec![Ok(spec)],
-                    explicit_provider,
-                    false,
-                    false,
-                    |jobs| resolve_text_jobs(handle, jobs),
-                    |spec| resolve_id_spec(handle, spec, explicit_provider),
-                );
-                if let Some(failure) = plan.failed.first() {
-                    return Err(failure.error.clone());
-                }
-                if let Some(unmatched) = plan.unmatched.first() {
-                    let summary = with_state(handle, false, |s, _| queue_summary_json(s))?;
-                    return Ok(json!({
-                        "action": "add",
-                        "added": false,
-                        "queue_unchanged": true,
-                        "unmatched": batch_unmatched_json(unmatched),
-                        "note": format!("Not queued: no confident match. {UNMATCHED_NOTE}"),
-                        "revision": summary["revision"],
-                        "queue_len": summary["queue_len"],
-                    }));
-                }
-                let Some(m) = plan.matched.into_iter().next() else {
-                    return Err("Track resolver returned no result.".to_string());
+                let m = match resolve_single_text_item(handle, params, explicit_provider)? {
+                    Ok(m) => m,
+                    Err(unmatched) => {
+                        let summary = with_state(handle, false, |s, _| queue_summary_json(s))?;
+                        return Ok(json!({
+                            "action": "add",
+                            "added": false,
+                            "queue_unchanged": true,
+                            "unmatched": batch_unmatched_json(&unmatched),
+                            "note": format!("Not queued: no confident match. {UNMATCHED_NOTE}"),
+                            "revision": summary["revision"],
+                            "queue_len": summary["queue_len"],
+                        }));
+                    }
                 };
                 let track = m.track.clone();
                 matched = Some(m);
@@ -2176,51 +2174,20 @@ fn handle_get_home(handle: &AppHandle<AppState>, params: &Value) -> Result<Value
     let need_ytm = want_ytm && cached_ytm.is_none();
     let need_sp = want_sp && cached_sp.is_none();
 
-    let (ytm_fetch, sp_fetch) = match (need_ytm, need_sp) {
-        (true, true) => {
-            let h_ytm = handle.clone();
-            let h_sp = handle.clone();
-            thread::scope(|scope| {
-                let ytm_task =
-                    scope.spawn(move || fetch_home_for(&h_ytm, MusicProvider::YouTubeMusic));
-                let sp_task = scope.spawn(move || fetch_home_for(&h_sp, MusicProvider::Spotify));
-                let ytm_res = ytm_task
-                    .join()
-                    .unwrap_or_else(|_| Err("YouTube Music home worker panicked.".to_string()));
-                let sp_res = sp_task
-                    .join()
-                    .unwrap_or_else(|_| Err("Spotify home worker panicked.".to_string()));
-                (Some(ytm_res), Some(sp_res))
-            })
-        }
-        (true, false) => (Some(fetch_home_for(handle, MusicProvider::YouTubeMusic)), None),
-        (false, true) => (None, Some(fetch_home_for(handle, MusicProvider::Spotify))),
-        (false, false) => (None, None),
-    };
+    let (ytm_fetch, sp_fetch) = fetch_pair(need_ytm, need_sp, "home", |provider| {
+        fetch_home_for(handle, provider)
+    });
+    let (fetched_ytm, ytm_err) = split_fetch(ytm_fetch);
+    let (fetched_sp, sp_err) = split_fetch(sp_fetch);
 
-    let (fetched_ytm, ytm_err) = match ytm_fetch {
-        Some(Ok(data)) => (Some(data), None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
-    let (fetched_sp, sp_err) = match sp_fetch {
-        Some(Ok(data)) => (Some(data), None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
-
-    let ytm_shelves = fetched_ytm.as_ref().map(|(_, s)| s.clone()).or(cached_ytm);
-    let sp_shelves = fetched_sp.as_ref().map(|(_, s)| s.clone()).or(cached_sp);
+    let ytm_shelves = fetched_ytm.as_ref().map(|(_, s)| s.as_slice()).or(cached_ytm.as_deref());
+    let sp_shelves = fetched_sp.as_ref().map(|(_, s)| s.as_slice()).or(cached_sp.as_deref());
 
     if ytm_shelves.is_none() && sp_shelves.is_none() {
-        return match (ytm_err, sp_err) {
-            (Some(e1), Some(e2)) => Err(format!(
-                "Failed to load Home feed across all providers (YouTube Music: {e1}; Spotify: {e2})"
-            )),
-            (Some(e), None) | (None, Some(e)) => Err(e),
-            (None, None) => Err("Failed to load Home feed.".to_string()),
-        };
+        return Err(all_providers_failed_error("Home feed", ytm_err, sp_err));
     }
+    let pooled =
+        crate::state::pool_home_shelves(ytm_shelves.unwrap_or(&[]), sp_shelves.unwrap_or(&[]));
     if let Some(err) = ytm_err {
         eprintln!("IPC: YouTube Music home fetch failed during unified get_home: {err}");
     }
@@ -2245,10 +2212,6 @@ fn handle_get_home(handle: &AppHandle<AppState>, params: &Value) -> Result<Value
         })?;
     }
 
-    let pooled = crate::state::pool_home_shelves(
-        ytm_shelves.as_deref().unwrap_or(&[]),
-        sp_shelves.as_deref().unwrap_or(&[]),
-    );
     let provider_ids = provider_id_list(&providers);
     Ok(home_shelves_json(
         pooled_provider_label(&providers),
@@ -2425,22 +2388,15 @@ fn handle_get_playlists(handle: &AppHandle<AppState>, params: &Value) -> Result<
             cached
         };
 
-        return Ok(json!({
-            "provider": provider.id(),
-            "providers": [provider.id()],
-            "count": playlists.len(),
-            "playlists": playlists.iter().map(browse_summary_json).collect::<Vec<_>>(),
-        }));
+        return Ok(playlists_json(provider.id(), &[provider.id()], &playlists));
     }
 
     let (providers, pooled) = resolve_pooled_library(handle, refresh, LibrarySliceKind::Playlists)?;
-    let provider_ids = provider_id_list(&providers);
-    Ok(json!({
-        "provider": pooled_provider_label(&providers),
-        "providers": provider_ids,
-        "count": pooled.playlists.len(),
-        "playlists": pooled.playlists.iter().map(browse_summary_json).collect::<Vec<_>>(),
-    }))
+    Ok(playlists_json(
+        pooled_provider_label(&providers),
+        &provider_id_list(&providers),
+        &pooled.playlists,
+    ))
 }
 
 struct CreatePlaylistParams {
@@ -2544,12 +2500,7 @@ fn handle_create_playlist(handle: &AppHandle<AppState>, params: &Value) -> Resul
                 is_public,
                 &args.track_ids,
             )?;
-            let effective_privacy = if is_public {
-                PlaylistPrivacy::Public
-            } else {
-                PlaylistPrivacy::Private
-            };
-            (epoch, summary, effective_privacy)
+            (epoch, summary, spotify_playlist_privacy(is_public))
         }
     };
 
@@ -2574,11 +2525,11 @@ fn handle_add_to_playlist(handle: &AppHandle<AppState>, params: &Value) -> Resul
     } else {
         MusicProvider::YouTubeMusic
     };
-    let provider = infer_playlist_provider(
+    let provider = infer_playlist_provider_lazy(
         &args.playlist_id,
         &args.track_ids,
         args.explicit_provider,
-        default_provider,
+        || default_provider,
     );
     let (normalized_playlist_id, browse_id) = normalize_playlist_ids(provider, &args.playlist_id)?;
 
@@ -2602,13 +2553,13 @@ fn handle_add_to_playlist(handle: &AppHandle<AppState>, params: &Value) -> Resul
         s.apply_external_playlist_modified(provider, epoch, &browse_id_for_ui);
     })?;
 
-    Ok(json!({
-        "playlist_id": normalized_playlist_id,
-        "browse_id": browse_id,
-        "service": provider.id(),
-        "provider": provider.id(),
-        "added_count": added_count,
-    }))
+    Ok(playlist_edit_json(
+        provider,
+        &normalized_playlist_id,
+        &browse_id,
+        "added_count",
+        added_count,
+    ))
 }
 
 fn handle_remove_from_playlist(
@@ -2621,11 +2572,11 @@ fn handle_remove_from_playlist(
     } else {
         MusicProvider::YouTubeMusic
     };
-    let provider = infer_playlist_provider(
+    let provider = infer_playlist_provider_lazy(
         &args.playlist_id,
         &args.track_ids,
         args.explicit_provider,
-        default_provider,
+        || default_provider,
     );
     let (normalized_playlist_id, browse_id) = normalize_playlist_ids(provider, &args.playlist_id)?;
 
@@ -2655,13 +2606,13 @@ fn handle_remove_from_playlist(
         s.apply_external_playlist_modified(provider, epoch, &browse_id_for_ui);
     })?;
 
-    Ok(json!({
-        "playlist_id": normalized_playlist_id,
-        "browse_id": browse_id,
-        "service": provider.id(),
-        "provider": provider.id(),
-        "removed_count": removed_count,
-    }))
+    Ok(playlist_edit_json(
+        provider,
+        &normalized_playlist_id,
+        &browse_id,
+        "removed_count",
+        removed_count,
+    ))
 }
 
 fn standalone_require_ytm_client() -> Result<InnerTubeClient, String> {
@@ -2710,12 +2661,7 @@ fn standalone_get_playlists(params: &Value) -> Result<Value, String> {
             MusicProvider::YouTubeMusic => standalone_require_ytm_client()?.fetch_library()?.playlists,
             MusicProvider::Spotify => standalone_require_spotify_client()?.fetch_library()?.playlists,
         };
-        return Ok(json!({
-            "provider": provider.id(),
-            "providers": [provider.id()],
-            "count": playlists.len(),
-            "playlists": playlists.iter().map(browse_summary_json).collect::<Vec<_>>(),
-        }));
+        return Ok(playlists_json(provider.id(), &[provider.id()], &playlists));
     }
 
     let has_ytm = crate::auth::load_credentials().is_some();
@@ -2735,45 +2681,15 @@ fn standalone_get_playlists(params: &Value) -> Result<Value, String> {
         );
     }
 
-    let (ytm_res, sp_res) = match (has_ytm, has_sp) {
-        (true, true) => {
-            let spotify = standalone_spotify_client();
-            thread::scope(|scope| {
-                let ytm_task = scope.spawn(|| standalone_require_ytm_client()?.fetch_library());
-                let sp_task = scope.spawn(move || spotify.fetch_library());
-                let ytm = ytm_task
-                    .join()
-                    .unwrap_or_else(|_| Err("YouTube Music library worker panicked.".to_string()));
-                let sp = sp_task
-                    .join()
-                    .unwrap_or_else(|_| Err("Spotify library worker panicked.".to_string()));
-                (Some(ytm), Some(sp))
-            })
-        }
-        (true, false) => (Some(standalone_require_ytm_client()?.fetch_library()), None),
-        (false, true) => (None, Some(standalone_spotify_client().fetch_library())),
-        (false, false) => (None, None),
-    };
-
-    let (ytm_lib, ytm_err) = match ytm_res {
-        Some(Ok(lib)) => (Some(lib), None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
-    let (sp_lib, sp_err) = match sp_res {
-        Some(Ok(lib)) => (Some(lib), None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
+    let (ytm_res, sp_res) = fetch_pair(has_ytm, has_sp, "library", |provider| match provider {
+        MusicProvider::YouTubeMusic => standalone_require_ytm_client()?.fetch_library(),
+        MusicProvider::Spotify => standalone_spotify_client().fetch_library(),
+    });
+    let (ytm_lib, ytm_err) = split_fetch(ytm_res);
+    let (sp_lib, sp_err) = split_fetch(sp_res);
 
     if ytm_lib.is_none() && sp_lib.is_none() {
-        return match (ytm_err, sp_err) {
-            (Some(e1), Some(e2)) => Err(format!(
-                "Failed to load library across all providers (YouTube Music: {e1}; Spotify: {e2})"
-            )),
-            (Some(e), None) | (None, Some(e)) => Err(e),
-            (None, None) => Err("Failed to load library.".to_string()),
-        };
+        return Err(all_providers_failed_error("library", ytm_err, sp_err));
     }
     if let Some(err) = ytm_err {
         eprintln!("IPC: YouTube Music library fetch failed during standalone get_playlists: {err}");
@@ -2784,13 +2700,11 @@ fn standalone_get_playlists(params: &Value) -> Result<Value, String> {
 
     let pooled =
         crate::state::pool_library_data(&ytm_lib.unwrap_or_default(), &sp_lib.unwrap_or_default());
-    let provider_ids = provider_id_list(&providers);
-    Ok(json!({
-        "provider": pooled_provider_label(&providers),
-        "providers": provider_ids,
-        "count": pooled.playlists.len(),
-        "playlists": pooled.playlists.iter().map(browse_summary_json).collect::<Vec<_>>(),
-    }))
+    Ok(playlists_json(
+        pooled_provider_label(&providers),
+        &provider_id_list(&providers),
+        &pooled.playlists,
+    ))
 }
 
 fn standalone_create_playlist(params: &Value) -> Result<Value, String> {
@@ -2819,12 +2733,7 @@ fn standalone_create_playlist(params: &Value) -> Result<Value, String> {
                 is_public,
                 &args.track_ids,
             )?;
-            let effective_privacy = if is_public {
-                PlaylistPrivacy::Public
-            } else {
-                PlaylistPrivacy::Private
-            };
-            (summary, effective_privacy)
+            (summary, spotify_playlist_privacy(is_public))
         }
     };
 
@@ -2857,13 +2766,13 @@ fn standalone_add_to_playlist(params: &Value) -> Result<Value, String> {
         }
     };
 
-    Ok(json!({
-        "playlist_id": normalized_playlist_id,
-        "browse_id": browse_id,
-        "service": provider.id(),
-        "provider": provider.id(),
-        "added_count": added_count,
-    }))
+    Ok(playlist_edit_json(
+        provider,
+        &normalized_playlist_id,
+        &browse_id,
+        "added_count",
+        added_count,
+    ))
 }
 
 fn standalone_remove_from_playlist(params: &Value) -> Result<Value, String> {
@@ -2893,13 +2802,49 @@ fn standalone_remove_from_playlist(params: &Value) -> Result<Value, String> {
         }
     };
 
-    Ok(json!({
-        "playlist_id": normalized_playlist_id,
+    Ok(playlist_edit_json(
+        provider,
+        &normalized_playlist_id,
+        &browse_id,
+        "removed_count",
+        removed_count,
+    ))
+}
+
+/// Spotify only has public and private playlists.
+fn spotify_playlist_privacy(is_public: bool) -> PlaylistPrivacy {
+    if is_public {
+        PlaylistPrivacy::Public
+    } else {
+        PlaylistPrivacy::Private
+    }
+}
+
+fn playlists_json(provider: &str, providers: &[&str], playlists: &[BrowseSummary]) -> Value {
+    json!({
+        "provider": provider,
+        "providers": providers,
+        "count": playlists.len(),
+        "playlists": playlists.iter().map(browse_summary_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Response for add/remove playlist items; `count_key` names the count.
+fn playlist_edit_json(
+    provider: MusicProvider,
+    playlist_id: &str,
+    browse_id: &str,
+    count_key: &str,
+    count: usize,
+) -> Value {
+    let mut out = json!({
+        "playlist_id": playlist_id,
         "browse_id": browse_id,
         "service": provider.id(),
         "provider": provider.id(),
-        "removed_count": removed_count,
-    }))
+    });
+    out[count_key] = json!(count);
+    out
 }
 
 fn create_playlist_response_json(
@@ -3083,39 +3028,12 @@ fn handle_get_history(handle: &AppHandle<AppState>, params: &Value) -> Result<Va
         (connected, need_ytm, need_sp)
     })?;
 
-    let (ytm_fetch, sp_fetch) = match (need_ytm, need_sp) {
-        (true, true) => {
-            let h_ytm = handle.clone();
-            let h_sp = handle.clone();
-            thread::scope(|scope| {
-                let ytm_task =
-                    scope.spawn(move || fetch_history_for(&h_ytm, MusicProvider::YouTubeMusic));
-                let sp_task =
-                    scope.spawn(move || fetch_history_for(&h_sp, MusicProvider::Spotify));
-                let ytm_res = ytm_task
-                    .join()
-                    .unwrap_or_else(|_| Err("YouTube Music history worker panicked.".to_string()));
-                let sp_res = sp_task
-                    .join()
-                    .unwrap_or_else(|_| Err("Spotify history worker panicked.".to_string()));
-                (Some(ytm_res), Some(sp_res))
-            })
-        }
-        (true, false) => (Some(fetch_history_for(handle, MusicProvider::YouTubeMusic)), None),
-        (false, true) => (None, Some(fetch_history_for(handle, MusicProvider::Spotify))),
-        (false, false) => (None, None),
-    };
-
-    let (fetched_ytm, ytm_err) = match ytm_fetch {
-        Some(Ok(data)) => (data, None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
-    let (fetched_sp, sp_err) = match sp_fetch {
-        Some(Ok(data)) => (data, None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
+    let (ytm_fetch, sp_fetch) = fetch_pair(need_ytm, need_sp, "history", |provider| {
+        fetch_history_for(handle, provider)
+    });
+    let (fetched_ytm, ytm_err) = split_fetch(ytm_fetch);
+    let (fetched_sp, sp_err) = split_fetch(sp_fetch);
+    let (fetched_ytm, fetched_sp) = (fetched_ytm.flatten(), fetched_sp.flatten());
 
     let all_attempted_failed = match (need_ytm, need_sp) {
         (true, true) => ytm_err.is_some() && sp_err.is_some(),
@@ -3124,13 +3042,7 @@ fn handle_get_history(handle: &AppHandle<AppState>, params: &Value) -> Result<Va
         (false, false) => false,
     };
     if all_attempted_failed {
-        return match (ytm_err, sp_err) {
-            (Some(e1), Some(e2)) => Err(format!(
-                "Failed to load history across all providers (YouTube Music: {e1}; Spotify: {e2})"
-            )),
-            (Some(e), None) | (None, Some(e)) => Err(e),
-            (None, None) => Err("Failed to load history.".to_string()),
-        };
+        return Err(all_providers_failed_error("history", ytm_err, sp_err));
     }
     if let Some(err) = ytm_err {
         eprintln!("IPC: YouTube Music history fetch failed during unified get_history: {err}");
@@ -3767,15 +3679,6 @@ fn is_youtube_playlist_id(playlist_id: &str) -> bool {
         || crate::clipboard_offer::parse_youtube_url(trimmed).is_some()
 }
 
-fn infer_playlist_provider(
-    playlist_id: &str,
-    track_ids: &[String],
-    explicit_provider: Option<MusicProvider>,
-    default_provider: MusicProvider,
-) -> MusicProvider {
-    infer_playlist_provider_lazy(playlist_id, track_ids, explicit_provider, || default_provider)
-}
-
 fn infer_playlist_provider_lazy(
     playlist_id: &str,
     track_ids: &[String],
@@ -3946,12 +3849,9 @@ fn fetch_home_for(
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 enum LibrarySliceKind {
     LikedSongs,
     Playlists,
-    Albums,
-    Artists,
     Full,
 }
 
@@ -4004,8 +3904,6 @@ fn resolve_pooled_library(
             && match kind {
                 LibrarySliceKind::LikedSongs => !lib.liked_songs.is_empty(),
                 LibrarySliceKind::Playlists => !lib.playlists.is_empty(),
-                LibrarySliceKind::Albums => !lib.albums.is_empty(),
-                LibrarySliceKind::Artists => !lib.artists.is_empty(),
                 LibrarySliceKind::Full => {
                     !lib.liked_songs.is_empty()
                         || !lib.playlists.is_empty()
@@ -4020,51 +3918,21 @@ fn resolve_pooled_library(
     let need_ytm = want_ytm && warm_ytm.is_none();
     let need_sp = want_sp && warm_sp.is_none();
 
-    let (ytm_fetch, sp_fetch) = match (need_ytm, need_sp) {
-        (true, true) => {
-            let h_ytm = handle.clone();
-            let h_sp = handle.clone();
-            thread::scope(|scope| {
-                let ytm_task =
-                    scope.spawn(move || fetch_library_for(&h_ytm, MusicProvider::YouTubeMusic));
-                let sp_task = scope.spawn(move || fetch_library_for(&h_sp, MusicProvider::Spotify));
-                let ytm_res = ytm_task
-                    .join()
-                    .unwrap_or_else(|_| Err("YouTube Music library worker panicked.".to_string()));
-                let sp_res = sp_task
-                    .join()
-                    .unwrap_or_else(|_| Err("Spotify library worker panicked.".to_string()));
-                (Some(ytm_res), Some(sp_res))
-            })
-        }
-        (true, false) => (Some(fetch_library_for(handle, MusicProvider::YouTubeMusic)), None),
-        (false, true) => (None, Some(fetch_library_for(handle, MusicProvider::Spotify))),
-        (false, false) => (None, None),
-    };
+    let (ytm_fetch, sp_fetch) = fetch_pair(need_ytm, need_sp, "library", |provider| {
+        fetch_library_for(handle, provider)
+    });
+    let (fetched_ytm, ytm_err) = split_fetch(ytm_fetch);
+    let (fetched_sp, sp_err) = split_fetch(sp_fetch);
 
-    let (fetched_ytm, ytm_err) = match ytm_fetch {
-        Some(Ok(data)) => (Some(data), None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
-    let (fetched_sp, sp_err) = match sp_fetch {
-        Some(Ok(data)) => (Some(data), None),
-        Some(Err(err)) => (None, Some(err)),
-        None => (None, None),
-    };
-
-    let ytm_lib = fetched_ytm.as_ref().map(|(_, lib)| lib.clone()).or(warm_ytm);
-    let sp_lib = fetched_sp.as_ref().map(|(_, lib)| lib.clone()).or(warm_sp);
+    let ytm_lib = fetched_ytm.as_ref().map(|(_, lib)| lib).or(warm_ytm.as_ref());
+    let sp_lib = fetched_sp.as_ref().map(|(_, lib)| lib).or(warm_sp.as_ref());
 
     if ytm_lib.is_none() && sp_lib.is_none() {
-        return match (ytm_err, sp_err) {
-            (Some(e1), Some(e2)) => Err(format!(
-                "Failed to load library across all providers (YouTube Music: {e1}; Spotify: {e2})"
-            )),
-            (Some(e), None) | (None, Some(e)) => Err(e),
-            (None, None) => Err("Failed to load library.".to_string()),
-        };
+        return Err(all_providers_failed_error("library", ytm_err, sp_err));
     }
+    let empty = LibraryData::default();
+    let pooled =
+        crate::state::pool_library_data(ytm_lib.unwrap_or(&empty), sp_lib.unwrap_or(&empty));
     if let Some(err) = ytm_err {
         eprintln!("IPC: YouTube Music library fetch failed during unified library request: {err}");
     }
@@ -4084,9 +3952,59 @@ fn resolve_pooled_library(
         })?;
     }
 
-    let pooled =
-        crate::state::pool_library_data(&ytm_lib.unwrap_or_default(), &sp_lib.unwrap_or_default());
     Ok((providers, pooled))
+}
+
+/// One provider's fetch: None when it wasn't needed.
+type ProviderFetch<T> = Option<Result<T, String>>;
+
+/// Runs `fetch` for each needed provider, in parallel when both are needed.
+fn fetch_pair<T: Send>(
+    need_ytm: bool,
+    need_sp: bool,
+    what: &str,
+    fetch: impl Fn(MusicProvider) -> Result<T, String> + Sync,
+) -> (ProviderFetch<T>, ProviderFetch<T>) {
+    match (need_ytm, need_sp) {
+        (true, true) => thread::scope(|scope| {
+            let ytm_task = scope.spawn(|| fetch(MusicProvider::YouTubeMusic));
+            let sp_task = scope.spawn(|| fetch(MusicProvider::Spotify));
+            let ytm_res = ytm_task
+                .join()
+                .unwrap_or_else(|_| Err(format!("YouTube Music {what} worker panicked.")));
+            let sp_res = sp_task
+                .join()
+                .unwrap_or_else(|_| Err(format!("Spotify {what} worker panicked.")));
+            (Some(ytm_res), Some(sp_res))
+        }),
+        (true, false) => (Some(fetch(MusicProvider::YouTubeMusic)), None),
+        (false, true) => (None, Some(fetch(MusicProvider::Spotify))),
+        (false, false) => (None, None),
+    }
+}
+
+/// Splits an optional fetch result into (data, error).
+fn split_fetch<T>(res: ProviderFetch<T>) -> (Option<T>, Option<String>) {
+    match res {
+        Some(Ok(data)) => (Some(data), None),
+        Some(Err(err)) => (None, Some(err)),
+        None => (None, None),
+    }
+}
+
+/// Error when no provider produced `what`.
+fn all_providers_failed_error(
+    what: &str,
+    ytm_err: Option<String>,
+    sp_err: Option<String>,
+) -> String {
+    match (ytm_err, sp_err) {
+        (Some(e1), Some(e2)) => format!(
+            "Failed to load {what} across all providers (YouTube Music: {e1}; Spotify: {e2})"
+        ),
+        (Some(e), None) | (None, Some(e)) => e,
+        (None, None) => format!("Failed to load {what}."),
+    }
 }
 
 fn fetch_history_for(
@@ -4436,12 +4354,7 @@ fn parse_track_count_from_subtitle(subtitle: &str) -> Option<u64> {
             continue;
         }
         let num_raw = pair[0].trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if num_raw.is_empty()
-            || num_raw.starts_with(',')
-            || num_raw.ends_with(',')
-            || !num_raw.chars().all(|c| c.is_ascii_digit() || c == ',')
-            || !num_raw.chars().any(|c| c.is_ascii_digit())
-        {
+        if num_raw.is_empty() || !num_raw.chars().all(|c| c.is_ascii_digit() || c == ',') {
             continue;
         }
         let digits: String = num_raw.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -4588,7 +4501,7 @@ fn session_signals_snapshot_json(snapshot: &SessionSignalsSnapshot) -> Value {
         "scope": snapshot.scope.as_str(),
         "cursor": snapshot.cursor,
         "session_started_at_ms": snapshot.session_started_at_ms,
-        "returned_count": snapshot.returned_count,
+        "returned_count": snapshot.signals.len(),
         "truncated": snapshot.truncated,
         "summary": session_signals_summary_json(&snapshot.summary),
         "signals": snapshot.signals.iter().map(session_signal_json).collect::<Vec<_>>(),
@@ -4794,27 +4707,25 @@ fn search_filter_str(filter: SearchFilter) -> &'static str {
 }
 
 fn parse_browse_kind(raw: &str) -> Result<BrowseKind, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "album" => Ok(BrowseKind::Album),
-        "playlist" => Ok(BrowseKind::Playlist),
-        "artist" => Ok(BrowseKind::Artist),
-        _ => Err(format!(
-            "Unknown collection kind '{raw}'. Expected one of: album, playlist, artist."
-        )),
-    }
+    let wanted = raw.trim().to_ascii_lowercase();
+    [BrowseKind::Album, BrowseKind::Playlist, BrowseKind::Artist]
+        .into_iter()
+        .find(|&kind| browse_kind_str(kind) == wanted)
+        .ok_or_else(|| {
+            format!("Unknown collection kind '{raw}'. Expected one of: album, playlist, artist.")
+        })
 }
 
 fn parse_search_filter(raw: &str) -> Result<SearchFilter, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "all" => Ok(SearchFilter::All),
-        "songs" => Ok(SearchFilter::Songs),
-        "albums" => Ok(SearchFilter::Albums),
-        "artists" => Ok(SearchFilter::Artists),
-        "playlists" => Ok(SearchFilter::Playlists),
-        _ => Err(format!(
-            "Unknown search filter '{raw}'. Expected one of: all, songs, albums, artists, playlists."
-        )),
-    }
+    let wanted = raw.trim().to_ascii_lowercase();
+    SearchFilter::ALL
+        .into_iter()
+        .find(|&filter| search_filter_str(filter) == wanted)
+        .ok_or_else(|| {
+            format!(
+                "Unknown search filter '{raw}'. Expected one of: all, songs, albums, artists, playlists."
+            )
+        })
 }
 
 fn parse_theme_mode(raw: &str) -> Result<ThemeMode, String> {
@@ -5185,102 +5096,93 @@ mod tests {
     fn infer_playlist_provider_prefers_explicit_then_prefix_then_default() {
         let no_tracks: &[String] = &[];
         assert_eq!(
-            infer_playlist_provider(
-                "PL123",
-                no_tracks,
-                Some(MusicProvider::Spotify),
+            infer_playlist_provider_lazy("PL123", no_tracks, Some(MusicProvider::Spotify), || {
                 MusicProvider::YouTubeMusic
-            ),
+            }),
             MusicProvider::Spotify
         );
         assert_eq!(
-            infer_playlist_provider(
+            infer_playlist_provider_lazy(
                 "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
                 no_tracks,
                 None,
-                MusicProvider::YouTubeMusic
+                || MusicProvider::YouTubeMusic
             ),
             MusicProvider::Spotify
         );
         assert_eq!(
-            infer_playlist_provider(
+            infer_playlist_provider_lazy(
                 "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
                 no_tracks,
                 None,
-                MusicProvider::YouTubeMusic
+                || MusicProvider::YouTubeMusic
             ),
             MusicProvider::Spotify
         );
         assert_eq!(
-            infer_playlist_provider("VLPLabc123", no_tracks, None, MusicProvider::Spotify),
+            infer_playlist_provider_lazy("VLPLabc123", no_tracks, None, || MusicProvider::Spotify),
             MusicProvider::YouTubeMusic
         );
         assert_eq!(
-            infer_playlist_provider("PLabc123", no_tracks, None, MusicProvider::Spotify),
+            infer_playlist_provider_lazy("PLabc123", no_tracks, None, || MusicProvider::Spotify),
             MusicProvider::YouTubeMusic
         );
         assert_eq!(
-            infer_playlist_provider("FLabc123", no_tracks, None, MusicProvider::Spotify),
+            infer_playlist_provider_lazy("FLabc123", no_tracks, None, || MusicProvider::Spotify),
             MusicProvider::YouTubeMusic
         );
         assert_eq!(
-            infer_playlist_provider("LL", no_tracks, None, MusicProvider::Spotify),
+            infer_playlist_provider_lazy("LL", no_tracks, None, || MusicProvider::Spotify),
             MusicProvider::YouTubeMusic
         );
         assert_eq!(
-            infer_playlist_provider("LM", no_tracks, None, MusicProvider::Spotify),
+            infer_playlist_provider_lazy("LM", no_tracks, None, || MusicProvider::Spotify),
             MusicProvider::YouTubeMusic
         );
         assert_eq!(
-            infer_playlist_provider("UUabc123", no_tracks, None, MusicProvider::Spotify),
+            infer_playlist_provider_lazy("UUabc123", no_tracks, None, || MusicProvider::Spotify),
             MusicProvider::YouTubeMusic
         );
         assert_eq!(
-            infer_playlist_provider("RDCLAK5uy_test", no_tracks, None, MusicProvider::Spotify),
-            MusicProvider::YouTubeMusic
-        );
-        assert_eq!(
-            infer_playlist_provider("OLAK5uy_test", no_tracks, None, MusicProvider::Spotify),
-            MusicProvider::YouTubeMusic
-        );
-        assert_eq!(
-            infer_playlist_provider(
-                "37i9dQZF1DXcBWIGoYBM5M",
-                no_tracks,
-                None,
+            infer_playlist_provider_lazy("RDCLAK5uy_test", no_tracks, None, || {
                 MusicProvider::Spotify
-            ),
+            }),
+            MusicProvider::YouTubeMusic
+        );
+        assert_eq!(
+            infer_playlist_provider_lazy("OLAK5uy_test", no_tracks, None, || {
+                MusicProvider::Spotify
+            }),
+            MusicProvider::YouTubeMusic
+        );
+        assert_eq!(
+            infer_playlist_provider_lazy("37i9dQZF1DXcBWIGoYBM5M", no_tracks, None, || {
+                MusicProvider::Spotify
+            }),
             MusicProvider::Spotify
         );
         assert_eq!(
-            infer_playlist_provider(
-                "37i9dQZF1DXcBWIGoYBM5M",
-                no_tracks,
-                None,
+            infer_playlist_provider_lazy("37i9dQZF1DXcBWIGoYBM5M", no_tracks, None, || {
                 MusicProvider::YouTubeMusic
-            ),
+            }),
             MusicProvider::Spotify
         );
         assert_eq!(
-            infer_playlist_provider(
+            infer_playlist_provider_lazy(
                 "custom_ambiguous_id",
                 &["spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string()],
                 None,
-                MusicProvider::YouTubeMusic
+                || MusicProvider::YouTubeMusic
             ),
             MusicProvider::Spotify
         );
         assert_eq!(
-            infer_playlist_provider(
-                "custom_ambiguous_id",
-                no_tracks,
-                None,
+            infer_playlist_provider_lazy("custom_ambiguous_id", no_tracks, None, || {
                 MusicProvider::YouTubeMusic
-            ),
+            }),
             MusicProvider::YouTubeMusic
         );
     }
-
     #[test]
     fn normalize_playlist_ids_validates_spotify_playlist_kind_and_format() {
         assert_eq!(
@@ -5771,7 +5673,6 @@ mod tests {
             scope: SessionSignalsScope::All,
             cursor: 12,
             session_started_at_ms: 1_700_000_000_000,
-            returned_count: 2,
             truncated: true,
             summary: SessionSignalsSummary {
                 liked_count: 3,
@@ -6487,18 +6388,15 @@ mod tests {
         );
         let ids: Vec<&str> = plan.tracks.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(ids, vec!["trusted", "norf", "tms", "hair_live", "norf"]);
-        let matched: Vec<(usize, MatchConfidence, bool)> = plan
-            .matched
-            .iter()
-            .map(|m| (m.index, m.confidence, m.weak))
-            .collect();
+        let matched: Vec<(usize, MatchConfidence)> =
+            plan.matched.iter().map(|m| (m.index, m.confidence)).collect();
         assert_eq!(
             matched,
             vec![
-                (1, MatchConfidence::Exact, false),
-                (3, MatchConfidence::Weak, true),
-                (5, MatchConfidence::Exact, false),
-                (6, MatchConfidence::Exact, false),
+                (1, MatchConfidence::Exact),
+                (3, MatchConfidence::Weak),
+                (5, MatchConfidence::Exact),
+                (6, MatchConfidence::Exact),
             ]
         );
         let unmatched: Vec<(usize, MatchConfidence)> = plan

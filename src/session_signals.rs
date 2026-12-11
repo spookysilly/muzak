@@ -139,26 +139,19 @@ impl SessionSignalKind {
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "liked" => Ok(Self::Liked),
-            "unliked" => Ok(Self::Unliked),
-            "completed" => Ok(Self::Completed),
-            "skipped_early" => Ok(Self::SkippedEarly),
-            "skipped_mid" => Ok(Self::SkippedMid),
-            "replayed" => Ok(Self::Replayed),
-            "queue_removed" => Ok(Self::QueueRemoved),
-            "queue_replaced" => Ok(Self::QueueReplaced),
-            _ => {
+        let wanted = raw.trim().to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == wanted)
+            .ok_or_else(|| {
                 let valid = Self::ALL
                     .iter()
                     .map(|kind| kind.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                Err(format!(
-                    "Unknown session signal kind '{raw}'. Expected one of: {valid}."
-                ))
-            }
-        }
+                format!("Unknown session signal kind '{raw}'. Expected one of: {valid}.")
+            })
     }
 }
 
@@ -247,30 +240,6 @@ impl QueueOrigin {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("agent:") {
-            // ASCII lowercasing keeps byte offsets, so slicing `trimmed` is safe.
-            return Some(Self::agent(Some(&trimmed["agent:".len()..])));
-        }
-        match lower.as_str() {
-            "user" => Some(Self::User),
-            "liked" => Some(Self::Liked),
-            "history" => Some(Self::History),
-            "playlist" => Some(Self::Playlist),
-            "album" => Some(Self::Album),
-            "artist" => Some(Self::Artist),
-            "search" => Some(Self::Search),
-            "home" => Some(Self::Home),
-            "clipboard" => Some(Self::Clipboard),
-            "radio" => Some(Self::Radio),
-            "agent" | "mcp" | "ipc" => Some(Self::Agent(None)),
-            _ => None,
-        }
-    }
-
     /// Coarse persisted source: agents map to `mcp`, radio to `radio`, and
     /// every in-app action to `user`.
     pub const fn source(&self) -> QueueSource {
@@ -311,7 +280,6 @@ pub enum SessionSignalsScope {
 }
 
 impl SessionSignalsScope {
-    #[allow(dead_code)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Session => "session",
@@ -319,7 +287,6 @@ impl SessionSignalsScope {
         }
     }
 
-    #[allow(dead_code)]
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "session" => Ok(Self::Session),
@@ -379,7 +346,6 @@ pub struct SessionSignalsSnapshot {
     pub scope: SessionSignalsScope,
     pub cursor: u64,
     pub session_started_at_ms: u64,
-    pub returned_count: usize,
     pub truncated: bool,
     pub summary: SessionSignalsSummary,
     pub signals: Vec<SessionSignal>,
@@ -641,21 +607,6 @@ impl SessionSignalsLog {
         self.scope_cursor(SessionSignalsScope::Session)
     }
 
-    #[allow(dead_code)]
-    pub fn clear(&mut self) {
-        if self.is_in_memory {
-            if let Err(err) = self.conn.execute("DELETE FROM session_signals", []) {
-                eprintln!("session_signals: failed to clear in-memory rows: {err}");
-            }
-            let _ = self.conn.execute(
-                "DELETE FROM sqlite_sequence WHERE name = 'session_signals'",
-                [],
-            );
-        }
-        self.session_started_at_ms = now_epoch_ms();
-        self.session_id = next_session_id(self.session_started_at_ms);
-    }
-
     pub fn record(
         &mut self,
         kind: SessionSignalKind,
@@ -897,7 +848,7 @@ impl SessionSignalsLog {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn query(
         &self,
         since_id: Option<u64>,
@@ -1057,20 +1008,17 @@ impl SessionSignalsLog {
             signals.truncate(limit);
         }
         signals.reverse();
-        let returned_count = signals.len();
 
         SessionSignalsSnapshot {
             scope,
             cursor,
             session_started_at_ms: self.session_started_at_ms,
-            returned_count,
             truncated,
             summary,
             signals,
         }
     }
 
-    #[allow(dead_code)]
     pub fn taste_profile(
         &self,
         days: u32,
@@ -2099,7 +2047,7 @@ mod tests {
         assert_eq!(snap.scope, SessionSignalsScope::Session);
         assert_eq!(snap.cursor, 0);
         assert_eq!(snap.session_started_at_ms, 1_700_000_000_000);
-        assert_eq!(snap.returned_count, 0);
+        assert_eq!(snap.signals.len(), 0);
         assert!(!snap.truncated);
         assert_eq!(snap.summary, SessionSignalsSummary::default());
         assert!(snap.signals.is_empty());
@@ -2179,7 +2127,7 @@ mod tests {
         let snap = log.query(None, None, None);
         assert_eq!(snap.scope, SessionSignalsScope::Session);
         assert_eq!(snap.cursor, 7);
-        assert_eq!(snap.returned_count, 7);
+        assert_eq!(snap.signals.len(), 7);
         assert!(!snap.truncated);
         assert_eq!(
             snap.summary,
@@ -2241,7 +2189,7 @@ mod tests {
 
         let snap = log.query(None, Some(MAX_SESSION_SIGNALS), None);
         assert_eq!(snap.cursor, 250);
-        assert_eq!(snap.returned_count, MAX_SESSION_SIGNALS);
+        assert_eq!(snap.signals.len(), MAX_SESSION_SIGNALS);
         assert!(snap.truncated);
         assert_eq!(snap.signals.first().map(|s| s.id), Some(51));
         assert_eq!(snap.signals.last().map(|s| s.id), Some(250));
@@ -2279,45 +2227,29 @@ mod tests {
 
         let empty_filtered = log.query(None, None, Some(&[SessionSignalKind::QueueRemoved]));
         assert_eq!(empty_filtered.cursor, 10);
-        assert_eq!(empty_filtered.returned_count, 0);
+        assert_eq!(empty_filtered.signals.len(), 0);
         assert!(!empty_filtered.truncated);
         assert!(empty_filtered.signals.is_empty());
 
         let liked_recent = log.query(Some(1), Some(2), Some(&[SessionSignalKind::Liked]));
         assert_eq!(liked_recent.cursor, 10);
-        assert_eq!(liked_recent.returned_count, 2);
+        assert_eq!(liked_recent.signals.len(), 2);
         assert!(liked_recent.truncated);
         let ids: Vec<u64> = liked_recent.signals.iter().map(|s| s.id).collect();
         assert_eq!(ids, vec![6, 8]);
 
         let clamped_min = log.query(None, Some(0), None);
         assert_eq!(clamped_min.cursor, 10);
-        assert_eq!(clamped_min.returned_count, 1);
+        assert_eq!(clamped_min.signals.len(), 1);
         assert!(clamped_min.truncated);
         assert_eq!(clamped_min.signals[0].id, 10);
 
         let empty_kinds_slice = log.query(Some(8), Some(500), Some(&[]));
         assert_eq!(empty_kinds_slice.cursor, 10);
-        assert_eq!(empty_kinds_slice.returned_count, 2);
+        assert_eq!(empty_kinds_slice.signals.len(), 2);
         assert!(!empty_kinds_slice.truncated);
         let ids: Vec<u64> = empty_kinds_slice.signals.iter().map(|s| s.id).collect();
         assert_eq!(ids, vec![9, 10]);
-
-        log.clear();
-        assert_eq!(log.last_id(), 0);
-        let after_clear = log.query(None, None, None);
-        assert_eq!(after_clear.cursor, 0);
-        assert_eq!(after_clear.returned_count, 0);
-        assert_eq!(after_clear.summary, SessionSignalsSummary::default());
-        let next_id = log.record(
-            SessionSignalKind::Liked,
-            sample_track("after-clear", Some(100.0)),
-            Some(10.0),
-            Some(100.0),
-            None::<&str>,
-            None,
-        );
-        assert_eq!(next_id, 1);
     }
 
     #[test]
@@ -2369,14 +2301,14 @@ mod tests {
             log_b.query_with_options(SessionSignalsScope::Session, None, None, None, None);
         assert_eq!(b_session_before.scope, SessionSignalsScope::Session);
         assert_eq!(b_session_before.cursor, 0);
-        assert_eq!(b_session_before.returned_count, 0);
+        assert_eq!(b_session_before.signals.len(), 0);
         assert_eq!(b_session_before.summary, SessionSignalsSummary::default());
 
         let b_all_before =
             log_b.query_with_options(SessionSignalsScope::All, None, None, None, None);
         assert_eq!(b_all_before.scope, SessionSignalsScope::All);
         assert_eq!(b_all_before.cursor, 2);
-        assert_eq!(b_all_before.returned_count, 2);
+        assert_eq!(b_all_before.signals.len(), 2);
         assert_eq!(b_all_before.summary.completed_count, 1);
         assert_eq!(b_all_before.summary.liked_count, 1);
         assert_eq!(b_all_before.signals[0].queued_by, Some(QueueSource::User));
@@ -2411,7 +2343,7 @@ mod tests {
         let b_session =
             log_b.query_with_options(SessionSignalsScope::Session, None, None, None, None);
         assert_eq!(b_session.cursor, 3);
-        assert_eq!(b_session.returned_count, 1);
+        assert_eq!(b_session.signals.len(), 1);
         assert_eq!(b_session.signals[0].id, 3);
         assert_eq!(b_session.signals[0].queued_by, Some(QueueSource::Radio));
         assert_eq!(b_session.summary.replayed_count, 1);
@@ -2440,15 +2372,7 @@ mod tests {
             None,
         );
         assert_eq!(session_since_ms.cursor, 3);
-        assert_eq!(session_since_ms.returned_count, 0);
-
-        // Clearing a disk-backed log rotates session_id without deleting persisted rows.
-        log_b.clear();
-        assert_eq!(log_b.last_id(), 0);
-        let all_after_clear =
-            log_b.query_with_options(SessionSignalsScope::All, None, None, None, None);
-        assert_eq!(all_after_clear.cursor, 3);
-        assert_eq!(all_after_clear.returned_count, 3);
+        assert_eq!(session_since_ms.signals.len(), 0);
 
         drop(log_b);
         let _ = fs::remove_dir_all(&dir);
@@ -2886,12 +2810,8 @@ mod tests {
         ];
         for (origin, label, source) in cases {
             assert_eq!(origin.label(), label);
-            assert_eq!(QueueOrigin::parse(label), Some(origin.clone()));
             assert_eq!(origin.source(), source);
         }
-        assert_eq!(QueueOrigin::parse("mcp"), Some(QueueOrigin::Agent(None)));
-        assert_eq!(QueueOrigin::parse("Agent:"), Some(QueueOrigin::Agent(None)));
-        assert_eq!(QueueOrigin::parse("autoplay"), None);
         assert_eq!(QueueOrigin::agent(Some("   ")), QueueOrigin::Agent(None));
         assert_eq!(
             QueueOrigin::agent(Some(" dj\u{7}\n ")),
@@ -2932,7 +2852,7 @@ mod tests {
         );
 
         let snap = log.query(None, None, Some(&[SessionSignalKind::QueueReplaced]));
-        assert_eq!(snap.returned_count, 2);
+        assert_eq!(snap.signals.len(), 2);
         assert_eq!(snap.summary.queue_replaced_count, 2);
         let first = &snap.signals[0];
         assert_eq!(first.kind, SessionSignalKind::QueueReplaced);
@@ -3013,7 +2933,7 @@ mod tests {
 
         let mut log = SessionSignalsLog::open_path_with_started_at(&path, 10_000).unwrap();
         let all = log.query_with_options(SessionSignalsScope::All, None, None, None, None);
-        assert_eq!(all.returned_count, 1);
+        assert_eq!(all.signals.len(), 1);
         assert_eq!(all.signals[0].track.video_id, "legacy");
         assert_eq!(all.signals[0].queued_by, Some(QueueSource::Mcp));
         assert!(all.signals[0].queue_change.is_none());
@@ -3032,7 +2952,7 @@ mod tests {
         // Reopening an already-migrated database is a no-op.
         let log = SessionSignalsLog::open_path_with_started_at(&path, 12_000).unwrap();
         let all = log.query_with_options(SessionSignalsScope::All, None, None, None, None);
-        assert_eq!(all.returned_count, 2);
+        assert_eq!(all.signals.len(), 2);
         assert_eq!(all.signals[1].queue_change.as_ref().unwrap().origin, "history");
         assert_eq!(all.signals[1].queue_change.as_ref().unwrap().new_len, 12);
         let _ = std::fs::remove_dir_all(&dir);

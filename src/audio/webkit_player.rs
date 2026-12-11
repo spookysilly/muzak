@@ -68,9 +68,6 @@ pub enum WebKitBridgeEvent {
 pub struct ParsedCookie {
     pub name: String,
     pub value: String,
-    pub domain: String,
-    pub path: String,
-    pub secure: bool,
 }
 
 #[derive(Serialize)]
@@ -187,6 +184,7 @@ fn parse_webkit_event_json_value(value: &Value) -> Result<WebKitPlayerEvent, Str
     })
 }
 
+#[cfg(test)]
 pub fn parse_webkit_event_json(raw: &str) -> Result<WebKitPlayerEvent, String> {
     let value: Value =
         serde_json::from_str(raw).map_err(|err| format!("Invalid WebKit event JSON: {err}"))?;
@@ -255,17 +253,9 @@ pub fn parse_cookie_header(cookie_header: &str) -> Vec<ParsedCookie> {
         if has_invalid_cookie_chars(name) || has_invalid_cookie_chars(value) {
             continue;
         }
-        let domain = if name.starts_with("__Host-") {
-            "music.youtube.com"
-        } else {
-            ".youtube.com"
-        };
         cookies.push(ParsedCookie {
             name: name.to_string(),
             value: value.to_string(),
-            domain: domain.to_string(),
-            path: "/".to_string(),
-            secure: true,
         });
     }
     cookies
@@ -411,21 +401,23 @@ impl WebKitYtmPlayer {
         })
     }
 
+    /// Runs `f` with the native player pointer while holding the lock, if the
+    /// player hasn't been shut down.
+    fn with_raw(&self, f: impl FnOnce(*mut c_void)) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = guard.as_ref() {
+            f(handle.raw.as_ptr());
+        }
+    }
+
     pub fn seed_cookies(&self, cookie_header: &str, force_overwrite: bool) {
         if cookie_header.is_empty() {
             if force_overwrite {
                 return;
             }
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(handle) = guard.as_ref() {
-                unsafe {
-                    macos_ffi::muzak_webkit_seed_cookies(
-                        handle.raw.as_ptr(),
-                        std::ptr::null(),
-                        false,
-                    );
-                }
-            }
+            self.with_raw(|raw| unsafe {
+                macos_ffi::muzak_webkit_seed_cookies(raw, std::ptr::null(), false);
+            });
             return;
         }
         let c_header = match CString::new(cookie_header) {
@@ -440,16 +432,9 @@ impl WebKitYtmPlayer {
                     if force_overwrite {
                         return;
                     }
-                    let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(handle) = guard.as_ref() {
-                        unsafe {
-                            macos_ffi::muzak_webkit_seed_cookies(
-                                handle.raw.as_ptr(),
-                                std::ptr::null(),
-                                false,
-                            );
-                        }
-                    }
+                    self.with_raw(|raw| unsafe {
+                        macos_ffi::muzak_webkit_seed_cookies(raw, std::ptr::null(), false);
+                    });
                     return;
                 }
                 match CString::new(sanitized) {
@@ -458,25 +443,15 @@ impl WebKitYtmPlayer {
                 }
             }
         };
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_seed_cookies(
-                    handle.raw.as_ptr(),
-                    c_header.as_ptr(),
-                    force_overwrite,
-                );
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_seed_cookies(raw, c_header.as_ptr(), force_overwrite);
+        });
     }
 
     pub fn clear_cookies(&self) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_clear_cookies(handle.raw.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_clear_cookies(raw);
+        });
     }
 
     pub fn load_and_play(
@@ -518,56 +493,41 @@ impl WebKitYtmPlayer {
         } else {
             1.0
         };
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_load_and_play(
-                    handle.raw.as_ptr(),
-                    generation,
-                    c_video_id.as_ptr(),
-                    clamped_vol,
-                    muted,
-                    c_eq_json.as_ptr(),
-                );
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_load_and_play(
+                raw,
+                generation,
+                c_video_id.as_ptr(),
+                clamped_vol,
+                muted,
+                c_eq_json.as_ptr(),
+            );
+        });
     }
 
     pub fn play(&self) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_play(handle.raw.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_play(raw);
+        });
     }
 
     pub fn pause(&self) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_pause(handle.raw.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_pause(raw);
+        });
     }
 
     pub fn stop(&self) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_stop(handle.raw.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_stop(raw);
+        });
     }
 
     pub fn seek(&self, secs: f64) {
         let clamped = sanitize_non_negative_secs(secs);
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_seek(handle.raw.as_ptr(), clamped);
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_seek(raw, clamped);
+        });
     }
 
     pub fn set_volume(&self, vol: f32) {
@@ -576,21 +536,15 @@ impl WebKitYtmPlayer {
         } else {
             1.0
         };
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_set_volume(handle.raw.as_ptr(), clamped);
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_set_volume(raw, clamped);
+        });
     }
 
     pub fn set_muted(&self, muted: bool) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_set_muted(handle.raw.as_ptr(), muted);
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_set_muted(raw, muted);
+        });
     }
 
     pub fn set_eq(&self, eq: &EqSettings) {
@@ -598,30 +552,21 @@ impl WebKitYtmPlayer {
         let Ok(c_eq_json) = CString::new(eq_json) else {
             return;
         };
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_set_eq(handle.raw.as_ptr(), c_eq_json.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_set_eq(raw, c_eq_json.as_ptr());
+        });
     }
 
     pub fn open_login_window(&self) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_open_login_window(handle.raw.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_open_login_window(raw);
+        });
     }
 
     pub fn prewarm(&self) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_prewarm(handle.raw.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_prewarm(raw);
+        });
     }
 
     pub fn prebuffer(&self, video_id: &str) {
@@ -632,12 +577,9 @@ impl WebKitYtmPlayer {
         let Ok(c_video_id) = CString::new(trimmed) else {
             return;
         };
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            unsafe {
-                macos_ffi::muzak_webkit_prebuffer(handle.raw.as_ptr(), c_video_id.as_ptr());
-            }
-        }
+        self.with_raw(|raw| unsafe {
+            macos_ffi::muzak_webkit_prebuffer(raw, c_video_id.as_ptr());
+        });
     }
 
     pub fn shutdown(&self) {
@@ -831,9 +773,6 @@ mod tests {
             ParsedCookie {
                 name: "SAPISID".to_string(),
                 value: "abc123".to_string(),
-                domain: ".youtube.com".to_string(),
-                path: "/".to_string(),
-                secure: true,
             }
         );
         assert_eq!(
@@ -841,9 +780,6 @@ mod tests {
             ParsedCookie {
                 name: "__Secure-3PAPISID".to_string(),
                 value: "tok==end".to_string(),
-                domain: ".youtube.com".to_string(),
-                path: "/".to_string(),
-                secure: true,
             }
         );
         assert_eq!(
@@ -851,9 +787,6 @@ mod tests {
             ParsedCookie {
                 name: "__Host-GAPS".to_string(),
                 value: "host_val=123".to_string(),
-                domain: "music.youtube.com".to_string(),
-                path: "/".to_string(),
-                secure: true,
             }
         );
         assert_eq!(
@@ -861,9 +794,6 @@ mod tests {
             ParsedCookie {
                 name: "SID".to_string(),
                 value: "xyz789".to_string(),
-                domain: ".youtube.com".to_string(),
-                path: "/".to_string(),
-                secure: true,
             }
         );
     }

@@ -160,7 +160,6 @@ for sz in 16 32 128 256 512; do
   sips -z "$dbl" "$dbl" "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET_DIR" -o "$ICNS_OUT"
-rm -rf "$ICONSET_DIR"
 
 mkdir -p "$OUTPUT_DIR"
 APP_DIR="${OUTPUT_DIR}/${APP_NAME}.app"

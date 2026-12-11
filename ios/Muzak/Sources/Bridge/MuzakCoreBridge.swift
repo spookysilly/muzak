@@ -67,22 +67,10 @@ final class MuzakCoreBridge: @unchecked Sendable {
                 let rawPtr = dataDir.path.withCString { cPath in
                     muzak_ios_init(cPath)
                 }
-                guard let rawPtr else {
-                    continuation.resume(throwing: MuzakBridgeError.nullResponse)
-                    return
-                }
-                let responseStr = String(cString: rawPtr)
-                muzak_ios_free_string(rawPtr)
-
-                guard let data = responseStr.data(using: .utf8),
-                      let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let ok = parsed["ok"] as? Bool else {
-                    continuation.resume(throwing: MuzakBridgeError.invalidResponse)
-                    return
-                }
-                guard ok else {
-                    let msg = (parsed["error"] as? String) ?? "Core init failed"
-                    continuation.resume(throwing: MuzakBridgeError.rpcFailed(msg))
+                do {
+                    try Self.checkOk(Self.takeResponse(rawPtr), defaultError: "Core init failed")
+                } catch {
+                    continuation.resume(throwing: error)
                     return
                 }
 
@@ -130,17 +118,7 @@ final class MuzakCoreBridge: @unchecked Sendable {
                 let rawPtr = requestString.withCString { cReq in
                     muzak_ios_call(cReq)
                 }
-                guard let rawPtr else {
-                    continuation.resume(throwing: MuzakBridgeError.nullResponse)
-                    return
-                }
-                let responseString = String(cString: rawPtr)
-                muzak_ios_free_string(rawPtr)
-                guard let data = responseString.data(using: .utf8) else {
-                    continuation.resume(throwing: MuzakBridgeError.invalidResponse)
-                    return
-                }
-                continuation.resume(returning: data)
+                continuation.resume(with: Swift.Result { try Self.takeResponse(rawPtr) })
             }
         }
 
@@ -164,6 +142,30 @@ final class MuzakCoreBridge: @unchecked Sendable {
         throw MuzakBridgeError.rpcFailed(envelope.error ?? "Unknown error")
     }
 
+    /// Copies and frees a string returned by the core FFI.
+    private static func takeResponse(_ rawPtr: UnsafeMutablePointer<CChar>?) throws -> Data {
+        guard let rawPtr else {
+            throw MuzakBridgeError.nullResponse
+        }
+        let responseString = String(cString: rawPtr)
+        muzak_ios_free_string(rawPtr)
+        guard let data = responseString.data(using: .utf8) else {
+            throw MuzakBridgeError.invalidResponse
+        }
+        return data
+    }
+
+    /// Throws unless the response is `{"ok": true, ...}`.
+    private static func checkOk(_ data: Data, defaultError: String) throws {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ok = json["ok"] as? Bool else {
+            throw MuzakBridgeError.invalidResponse
+        }
+        guard ok else {
+            throw MuzakBridgeError.rpcFailed((json["error"] as? String) ?? defaultError)
+        }
+    }
+
     // MARK: - Spotify Direct PCM FFI
 
     func spotifyLoad(trackId: String, quality: AudioQuality, startPositionMs: UInt32 = 0) async throws {
@@ -175,23 +177,9 @@ final class MuzakCoreBridge: @unchecked Sendable {
                         muzak_ios_spotify_load(cTrack, cQuality, startPositionMs)
                     }
                 }
-                guard let rawPtr else {
-                    continuation.resume(throwing: MuzakBridgeError.nullResponse)
-                    return
-                }
-                let responseString = String(cString: rawPtr)
-                muzak_ios_free_string(rawPtr)
-                guard let data = responseString.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let ok = json["ok"] as? Bool else {
-                    continuation.resume(throwing: MuzakBridgeError.invalidResponse)
-                    return
-                }
-                guard ok else {
-                    continuation.resume(throwing: MuzakBridgeError.rpcFailed((json["error"] as? String) ?? "Spotify load failed"))
-                    return
-                }
-                continuation.resume()
+                continuation.resume(with: Result {
+                    try Self.checkOk(Self.takeResponse(rawPtr), defaultError: "Spotify load failed")
+                })
             }
         }
     }

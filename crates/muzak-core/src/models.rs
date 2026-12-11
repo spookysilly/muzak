@@ -91,14 +91,6 @@ impl AudioQuality {
         }
     }
 
-    pub fn cache_tier(self) -> &'static str {
-        match self {
-            Self::Best => "best",
-            Self::High => "high",
-            Self::Standard => "std",
-        }
-    }
-
     pub fn index(self) -> usize {
         match self {
             Self::Best => 0,
@@ -538,14 +530,6 @@ impl ShareTarget {
     }
 
     #[allow(dead_code)]
-    pub fn from_shelf_item(item: &ShelfItem) -> Self {
-        match item {
-            ShelfItem::Track(track) => Self::from_track(track),
-            ShelfItem::Browse(browse) => Self::from_browse(browse),
-        }
-    }
-
-    #[allow(dead_code)]
     pub fn provider(&self) -> MusicProvider {
         match self {
             Self::Track { provider, .. } | Self::Browse { provider, .. } => *provider,
@@ -637,11 +621,6 @@ impl ShareTarget {
             }
         }
     }
-
-    #[allow(dead_code)]
-    pub fn youtube_music_url(&self) -> Option<String> {
-        self.share_url()
-    }
 }
 
 fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -690,14 +669,6 @@ impl ContextMenuTarget {
             Self::Browse(browse) => ShareTarget::from_browse(browse),
         }
     }
-
-    #[allow(dead_code)]
-    pub fn title(&self) -> &str {
-        match self {
-            Self::Track { track, .. } => &track.title,
-            Self::Browse(browse) => &browse.title,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -738,16 +709,6 @@ impl AudioOutputKind {
             Self::Bluetooth => "bluetooth",
             Self::External => "external",
             Self::AirPlay => "air_play",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::BuiltIn => "Built-in",
-            Self::AirPods => "AirPods",
-            Self::Bluetooth => "Bluetooth",
-            Self::External => "External",
-            Self::AirPlay => "AirPlay",
         }
     }
 
@@ -899,7 +860,6 @@ mod tests {
             track.share_url().as_deref(),
             Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
         );
-        assert_eq!(track.youtube_music_url(), track.share_url());
 
         let with_playlist_id = ShareTarget::Browse {
             provider: MusicProvider::YouTubeMusic,
@@ -909,7 +869,7 @@ mod tests {
             title: "Album".to_string(),
         };
         assert_eq!(
-            with_playlist_id.youtube_music_url().as_deref(),
+            with_playlist_id.share_url().as_deref(),
             Some("https://music.youtube.com/playlist?list=OLAK5uy_abc123")
         );
 
@@ -921,7 +881,7 @@ mod tests {
             title: "Playlist".to_string(),
         };
         assert_eq!(
-            vl_playlist.youtube_music_url().as_deref(),
+            vl_playlist.share_url().as_deref(),
             Some("https://music.youtube.com/playlist?list=PL_late_night")
         );
 
@@ -933,7 +893,7 @@ mod tests {
             title: "Daft Punk".to_string(),
         };
         assert_eq!(
-            artist.youtube_music_url().as_deref(),
+            artist.share_url().as_deref(),
             Some("https://music.youtube.com/channel/UC_daft_punk")
         );
 
@@ -945,7 +905,7 @@ mod tests {
             title: "Daft Punk".to_string(),
         };
         assert_eq!(
-            artist_with_radio.youtube_music_url().as_deref(),
+            artist_with_radio.share_url().as_deref(),
             Some("https://music.youtube.com/channel/UC_daft_punk")
         );
 
@@ -957,7 +917,7 @@ mod tests {
             title: "Random Access Memories".to_string(),
         };
         assert_eq!(
-            album.youtube_music_url().as_deref(),
+            album.share_url().as_deref(),
             Some("https://music.youtube.com/browse/MPREb_ram")
         );
     }
@@ -974,7 +934,6 @@ mod tests {
             track.share_url().as_deref(),
             Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
         );
-        assert_eq!(track.youtube_music_url(), track.share_url());
 
         let track_uri = ShareTarget::Track {
             provider: MusicProvider::Spotify,
@@ -1080,7 +1039,7 @@ mod tests {
             video_id: "   ".to_string(),
             title: "Empty".to_string(),
         };
-        assert_eq!(empty_track.youtube_music_url(), None);
+        assert_eq!(empty_track.share_url(), None);
 
         let empty_browse = ShareTarget::Browse {
             provider: MusicProvider::YouTubeMusic,
@@ -1089,7 +1048,7 @@ mod tests {
             kind: BrowseKind::Album,
             title: "Empty".to_string(),
         };
-        assert_eq!(empty_browse.youtube_music_url(), None);
+        assert_eq!(empty_browse.share_url(), None);
 
         let bare_uc_artist = ShareTarget::Browse {
             provider: MusicProvider::YouTubeMusic,
@@ -1098,7 +1057,7 @@ mod tests {
             kind: BrowseKind::Artist,
             title: "Bare UC".to_string(),
         };
-        assert_eq!(bare_uc_artist.youtube_music_url(), None);
+        assert_eq!(bare_uc_artist.share_url(), None);
 
         let bare_uc_browse = ShareTarget::Browse {
             provider: MusicProvider::YouTubeMusic,
@@ -1107,7 +1066,7 @@ mod tests {
             kind: BrowseKind::Playlist,
             title: "Bare UC".to_string(),
         };
-        assert_eq!(bare_uc_browse.youtube_music_url(), None);
+        assert_eq!(bare_uc_browse.share_url(), None);
 
         let empty_spotify_track = ShareTarget::Track {
             provider: MusicProvider::Spotify,

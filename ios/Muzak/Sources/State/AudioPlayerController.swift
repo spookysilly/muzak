@@ -851,15 +851,15 @@ final class AudioPlayerController: ObservableObject {
         startDemoTimer()
     }
 
-    func loadHttpStream(
-        track: Track,
-        stream: ResolvedStream,
-        quality: AudioQuality,
-        onNeedsFreshResolve: (() -> Void)? = nil
-    ) {
-        guard case .http(let urlString, let fallbackUrlString, let userAgent, _, _, let durationSecs, let ext) = stream else {
-            return
-        }
+    /// Shared prologue for loading a new track: settles interruption state, stops the
+    /// previous backend, and publishes the incoming track. Returns the load generation
+    /// (read after the previous backend is stopped) and whether playback should autoplay.
+    private func beginIncomingTrack(
+        _ track: Track,
+        qualityBadge: String,
+        clearHttpItem: Bool,
+        freshResolve: (() -> Void)?
+    ) -> (generation: UInt64, shouldAutoplay: Bool) {
         let wasPreparingIncoming = isPreparingIncomingTrack
         let wasActivelyPlaying = (isPlaying && !wasPreparingIncoming && backend != .none && backend != .demo) || isAutoAdvancing
         if wasPreparingIncoming {
@@ -870,16 +870,15 @@ final class AudioPlayerController: ObservableObject {
         }
         let shouldAutoplay = pendingAutoplay && !isInterrupted
         pendingAutoplay = true
-        stopActiveBackend(preservingArtworkFor: track, clearHttpItem: false)
+        stopActiveBackend(preservingArtworkFor: track, clearHttpItem: clearHttpItem)
         let generation = loadGeneration
-        let qualityBadge = stream.qualityBadgeText
         currentTrack = track
         playbackError = nil
         isPlaying = shouldAutoplay
         isBuffering = shouldAutoplay
         qualityLabel = qualityBadge
         lastReportedNowPlayingDuration = 0
-        pendingFreshResolve = onNeedsFreshResolve
+        pendingFreshResolve = freshResolve
 
         if shouldAutoplay {
             activateAudioSession(force: !wasPreparingIncoming && !wasActivelyPlaying)
@@ -887,6 +886,37 @@ final class AudioPlayerController: ObservableObject {
             scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
         }
         ensureArtworkLoaded(for: track)
+        return (generation, shouldAutoplay)
+    }
+
+    /// Publishes the stopped state, auto-advances via `onTrackEnded`, and releases the
+    /// audio session if nothing picked up playback.
+    private func handleNaturalTrackEnd() {
+        updateNowPlayingInfo()
+        isAutoAdvancing = true
+        onTrackEnded?()
+        isAutoAdvancing = false
+        if !isPlaying && !isActivelyPreparingToPlay && !isInterrupted && sessionDeactivationTask == nil {
+            scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
+        }
+    }
+
+    func loadHttpStream(
+        track: Track,
+        stream: ResolvedStream,
+        quality: AudioQuality,
+        onNeedsFreshResolve: (() -> Void)? = nil
+    ) {
+        guard case .http(let urlString, let fallbackUrlString, let userAgent, _, _, let durationSecs, let ext) = stream else {
+            return
+        }
+        let qualityBadge = stream.qualityBadgeText
+        let (generation, shouldAutoplay) = beginIncomingTrack(
+            track,
+            qualityBadge: qualityBadge,
+            clearHttpItem: false,
+            freshResolve: onNeedsFreshResolve
+        )
 
         beginHttpPlayback(
             track: track,
@@ -918,32 +948,12 @@ final class AudioPlayerController: ObservableObject {
             )
 
         case .spotifyPcm(let trackId, _, _, _, _, let durationSecs):
-            let wasPreparingIncoming = isPreparingIncomingTrack
-            let wasActivelyPlaying = (isPlaying && !wasPreparingIncoming && backend != .none && backend != .demo) || isAutoAdvancing
-            if wasPreparingIncoming {
-                cancelTransientInterruptionTasks()
-            } else {
-                clearInterruptionAndDuckState()
-                isInterrupted = false
-            }
-            let shouldAutoplay = pendingAutoplay && !isInterrupted
-            pendingAutoplay = true
-            stopActiveBackend(preservingArtworkFor: track)
-            let generation = loadGeneration
-            currentTrack = track
-            playbackError = nil
-            isPlaying = shouldAutoplay
-            isBuffering = shouldAutoplay
-            qualityLabel = stream.qualityBadgeText
-            lastReportedNowPlayingDuration = 0
-            pendingFreshResolve = nil
-
-            if shouldAutoplay {
-                activateAudioSession(force: !wasPreparingIncoming && !wasActivelyPlaying)
-            } else if !isInterrupted && isAudioSessionActive && sessionDeactivationTask == nil {
-                scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
-            }
-            ensureArtworkLoaded(for: track)
+            let (generation, _) = beginIncomingTrack(
+                track,
+                qualityBadge: stream.qualityBadgeText,
+                clearHttpItem: true,
+                freshResolve: nil
+            )
 
             backend = .spotifyPcm
             do {
@@ -1507,13 +1517,7 @@ final class AudioPlayerController: ObservableObject {
                 self.pendingFreshResolve = nil
                 self.isPlaying = false
                 self.isBuffering = false
-                self.updateNowPlayingInfo()
-                self.isAutoAdvancing = true
-                self.onTrackEnded?()
-                self.isAutoAdvancing = false
-                if !self.isPlaying && !self.isActivelyPreparingToPlay && !self.isInterrupted && self.sessionDeactivationTask == nil {
-                    self.scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
-                }
+                self.handleNaturalTrackEnd()
             }
         }
 
@@ -1745,13 +1749,7 @@ final class AudioPlayerController: ObservableObject {
                     self.isPlaying = false
                     self.pollTimer?.invalidate()
                     self.pollTimer = nil
-                    self.updateNowPlayingInfo()
-                    self.isAutoAdvancing = true
-                    self.onTrackEnded?()
-                    self.isAutoAdvancing = false
-                    if !self.isPlaying && !self.isActivelyPreparingToPlay && !self.isInterrupted && self.sessionDeactivationTask == nil {
-                        self.scheduleSessionDeactivationAfterPause(delaySeconds: 3.0)
-                    }
+                    self.handleNaturalTrackEnd()
                 }
             }
         }

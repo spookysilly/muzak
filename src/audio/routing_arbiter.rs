@@ -2,6 +2,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::lock_unpoison;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArbitrationResult {
     Completed { default_device_changed: bool },
@@ -396,28 +398,19 @@ impl RoutingArbiterController {
     }
 
     pub fn leave_now(&self) {
-        let leave_guard = {
-            let mut inner = lock_unpoison(&self.state.inner);
-            inner.immediate_leave_seq = inner.immediate_leave_seq.wrapping_add(1);
-            inner.desired_participating = false;
-            inner.pending_leave_deadline = None;
-            inner.needs_arbitration = true;
-            self.state.cv.notify_all();
-            if inner.is_participating && inner.arbitration_in_flight.is_none() {
-                Some(begin_leave_locked(&self.state, &mut inner))
-            } else {
-                None
-            }
-        };
-        if let Some(_guard) = leave_guard {
-            self.state.backend.leave();
-        }
+        self.leave_immediately(false);
     }
 
     pub fn shutdown(&self) {
+        self.leave_immediately(true);
+    }
+
+    fn leave_immediately(&self, mark_shutdown: bool) {
         let leave_guard = {
             let mut inner = lock_unpoison(&self.state.inner);
-            inner.is_shutdown = true;
+            if mark_shutdown {
+                inner.is_shutdown = true;
+            }
             inner.immediate_leave_seq = inner.immediate_leave_seq.wrapping_add(1);
             inner.desired_participating = false;
             inner.pending_leave_deadline = None;
@@ -490,10 +483,6 @@ fn run_delayed_leave_timer(state: Arc<ArbiterState>) {
             state.backend.leave();
         }
     }
-}
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::f64::consts::{PI, SQRT_2};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -204,13 +202,6 @@ impl EqSettings {
         self.bands = [0.0; EQ_BAND_COUNT];
         self.preamp_db = 0.0;
         self.preset = EqPreset::Flat;
-    }
-
-    pub fn response_db(&self, freq_hz: f32, sample_rate: f32) -> f32 {
-        if !self.enabled {
-            return 0.0;
-        }
-        self.curve_response_db(freq_hz, sample_rate)
     }
 
     pub fn curve_response_db(&self, freq_hz: f32, sample_rate: f32) -> f32 {
@@ -715,8 +706,8 @@ mod tests {
         assert_eq!(settings.preset, EqPreset::BassBoost);
 
         let sample_rate = 48_000.0;
-        let analytical_64 = settings.response_db(64.0, sample_rate);
-        let analytical_4k = settings.response_db(4000.0, sample_rate);
+        let analytical_64 = settings.curve_response_db(64.0, sample_rate);
+        let analytical_4k = settings.curve_response_db(4000.0, sample_rate);
         assert!(
             analytical_64 > 4.5,
             "expected analytical BassBoost > +4.5 dB at 64 Hz, got {analytical_64} dB"

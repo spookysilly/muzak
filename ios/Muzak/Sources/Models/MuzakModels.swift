@@ -841,6 +841,19 @@ struct CreatePlaylistResponse: Codable, Sendable {
     var playlist: BrowseSummary
 }
 
+fileprivate extension KeyedDecodingContainer {
+    /// Decodes a count that the core may send as an Int or a Bool (true = 1); missing or invalid is 0.
+    func decodeCountOrFlag(forKey key: Key) -> Int {
+        if let count = try? decode(Int.self, forKey: key) {
+            return count
+        }
+        if let flag = try? decode(Bool.self, forKey: key) {
+            return flag ? 1 : 0
+        }
+        return 0
+    }
+}
+
 struct AddToPlaylistResponse: Codable, Sendable {
     var added: Int
 
@@ -849,14 +862,7 @@ struct AddToPlaylistResponse: Codable, Sendable {
     }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        if let count = try? c.decode(Int.self, forKey: .added) {
-            added = count
-        } else if let flag = try? c.decode(Bool.self, forKey: .added) {
-            added = flag ? 1 : 0
-        } else {
-            added = 0
-        }
+        added = try decoder.container(keyedBy: CodingKeys.self).decodeCountOrFlag(forKey: .added)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -872,14 +878,7 @@ struct RemoveFromPlaylistResponse: Codable, Sendable {
     }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        if let count = try? c.decode(Int.self, forKey: .removed) {
-            removed = count
-        } else if let flag = try? c.decode(Bool.self, forKey: .removed) {
-            removed = flag ? 1 : 0
-        } else {
-            removed = 0
-        }
+        removed = try decoder.container(keyedBy: CodingKeys.self).decodeCountOrFlag(forKey: .removed)
     }
 
     enum CodingKeys: String, CodingKey {
