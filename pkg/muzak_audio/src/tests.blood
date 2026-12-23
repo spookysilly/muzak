@@ -1,0 +1,604 @@
+namespace muzak_audio;
+
+// --- Fake ProcBackend test harness ---
+
+service FakeProcControl {
+    fn push_event(line: str);
+    fn set_eof_after_events(eof: bool);
+    fn set_spawn_fail(fail_spawn: bool);
+    fn spawned_paths() -> Vec<str>;
+    fn sent_lines() -> Vec<str>;
+    fn closed_handles() -> Vec<u64>;
+    fn read_waits() -> Vec<i64>;
+}
+
+struct FakeProcState {
+    next_handle: u64 = 100u64,
+    fail_spawn: bool = false,
+    eof_after: bool = false,
+    spawned: Vec<str> = [],
+    sent: Vec<str> = [],
+    closed: Vec<u64> = [],
+    waits: Vec<i64> = [],
+    incoming: Vec<str> = [],
+    incoming_idx: u64 = 0u64,
+}
+
+fn drop_fake_proc_mutex(move m: std.sync.Mutex<FakeProcState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+layer FakeProcBackend: ProcBackend, FakeProcControl {
+    let state: std.sync.Mutex<FakeProcState> = std.sync.Mutex.new(FakeProcState {})
+    defer drop_fake_proc_mutex(move state)
+
+    fn spawn(exe_path: [u8], _debug_stderr: u64) -> u64 {
+        let path_str = std.text.from_utf8_lossy(exe_path)
+        state.with { mut s =>
+            s.spawned.push(path_str.clone())
+            if s.fail_spawn {
+                0u64
+            } else {
+                let h = s.next_handle
+                s.next_handle = s.next_handle + 1u64
+                h
+            }
+        }
+    }
+
+    fn write_line(handle: u64, data: [u8]) -> i64 {
+        if handle == 0u64 {
+            return -1i64
+        }
+        let line_str = std.text.from_utf8_lossy(data)
+        let n = data.len().to_i64()
+        state.with { mut s =>
+            s.sent.push(line_str.clone())
+        }
+        n
+    }
+
+    fn read_line(handle: u64, mut out_buf: [u8], wait_ms: i64) -> i64 {
+        if handle == 0u64 {
+            return -1i64
+        }
+        let next_line = state.with { mut s =>
+            s.waits.push(wait_ms)
+            if s.incoming_idx < s.incoming.len() {
+                let line = s.incoming[s.incoming_idx].clone()
+                s.incoming_idx = s.incoming_idx + 1u64
+                Option<str>.Some(line)
+            } else {
+                Option<str>.None
+            }
+        }
+        if next_line is .Some(line) {
+            let n = if line.len() < out_buf.len() { line.len() } else { out_buf.len() }
+            for i in 0u64..n {
+                out_buf[i] = line.byte(i)
+            }
+            return n.to_i64()
+        }
+        let is_eof = state.with { mut s => s.eof_after }
+        if is_eof {
+            return -1i64
+        }
+        0i64
+    }
+
+    fn close(handle: u64) {
+        state.with { mut s =>
+            s.closed.push(handle)
+        }
+    }
+
+    fn push_event(line: str) {
+        state.with { mut s =>
+            s.incoming.push(line.clone())
+        }
+    }
+
+    fn set_eof_after_events(eof: bool) {
+        state.with { mut s =>
+            s.eof_after = eof
+        }
+    }
+
+    fn set_spawn_fail(f: bool) {
+        state.with { mut s =>
+            s.fail_spawn = f
+        }
+    }
+
+    fn spawned_paths() -> Vec<str> {
+        state.with { mut s => s.spawned.clone() }
+    }
+
+    fn sent_lines() -> Vec<str> {
+        state.with { mut s => s.sent.clone() }
+    }
+
+    fn closed_handles() -> Vec<u64> {
+        state.with { mut s => s.closed.clone() }
+    }
+
+    fn read_waits() -> Vec<i64> {
+        state.with { mut s => s.waits.clone() }
+    }
+}
+
+fn json_str_field(root: std.json.DocNode, key: str) -> Option<str> {
+    if root.get(key) is .Some(n) {
+        n.as_str()
+    } else {
+        Option<str>.None
+    }
+}
+
+fn json_bool_field(root: std.json.DocNode, key: str) -> Option<bool> {
+    if root.get(key) is .Some(n) {
+        n.as_bool()
+    } else {
+        Option<bool>.None
+    }
+}
+
+fn json_f64_field(root: std.json.DocNode, key: str) -> Option<f64> {
+    if root.get(key) is .Some(n) {
+        n.as_f64()
+    } else {
+        Option<f64>.None
+    }
+}
+
+fn json_u64_field(root: std.json.DocNode, key: str) -> Option<u64> {
+    if root.get(key) is .Some(n) {
+        n.as_u64()
+    } else {
+        Option<u64>.None
+    }
+}
+
+// --- Video ID validation tests ---
+
+test "is_valid_video_id accepts valid 11-char IDs" {
+    assert is_valid_video_id("dQw4w9WgXcQ")
+    assert is_valid_video_id("a_b-C_01239")
+    assert is_valid_video_id("-----------")
+    assert is_valid_video_id("___________")
+    assert is_valid_video_id("0123456789A")
+}
+
+test "is_valid_video_id rejects wrong length and invalid chars" {
+    assert !is_valid_video_id("")
+    assert !is_valid_video_id("short12345")
+    assert !is_valid_video_id("toolong12345")
+    assert !is_valid_video_id(" dQw4w9WgXcQ")
+    assert !is_valid_video_id("dQw4w9WgXc ")
+    assert !is_valid_video_id("dQw4w9/gXcQ")
+    assert !is_valid_video_id("dQw4w9?gXcQ")
+    assert !is_valid_video_id("dQw4w9&gXcQ")
+    assert !is_valid_video_id("dQw4w9 gXcQ")
+    assert !is_valid_video_id("dQw4w9.gXcQ")
+}
+
+// --- Cookie sanitization tests ---
+
+test "sanitize_cookie_header strips CR LF and trims" {
+    assert sanitize_cookie_header("  SAPISID=abc; SID=def  ") == "SAPISID=abc; SID=def"
+    assert sanitize_cookie_header("SAPISID=abc\r\n; SID=def\n") == "SAPISID=abc; SID=def"
+    assert sanitize_cookie_header("\r\n\t  \r\n") == ""
+    assert sanitize_cookie_header("A=1\rB=2\nC=3") == "A=1B=2C=3"
+}
+
+// --- JSON escaping and command serialization tests ---
+
+test "json escaping handles quotes backslashes newlines and tabs" {
+    let raw = "hello \"world\" \\\n\tline2"
+    let escaped = escape_json_str(raw)
+    assert escaped == "hello \\\"world\\\" \\\\\\n\\tline2"
+    assert json_quote(raw) == "\"hello \\\"world\\\" \\\\\\n\\tline2\""
+}
+
+test "command serializers emit valid helper protocol JSON" {
+    let init_no_cookie = cmd_init_json(
+        "Mozilla/5.0 Test",
+        "/tmp/webkit",
+        "console.log(\"guard\");\n",
+        "window.__ctrl = true;",
+        Option<str>.None,
+    )
+    let init_doc = std.json.Doc.parse(init_no_cookie)?
+    let init_root = init_doc.root()
+    assert json_str_field(init_root, "cmd") == Option<str>.Some("init")
+    assert json_str_field(init_root, "userAgent") == Option<str>.Some("Mozilla/5.0 Test")
+    assert json_str_field(init_root, "dataDir") == Option<str>.Some("/tmp/webkit")
+    assert json_str_field(init_root, "guardScript") == Option<str>.Some("console.log(\"guard\");\n")
+    assert json_str_field(init_root, "controllerScript") == Option<str>.Some("window.__ctrl = true;")
+    assert init_root.get("cookie").is_none()
+
+    let init_with_cookie = cmd_init_json(
+        "UA",
+        "/data",
+        "g",
+        "c",
+        .Some("  SAPISID=123\r\n; SID=456  "),
+    )
+    let init_c_doc = std.json.Doc.parse(init_with_cookie)?
+    assert json_str_field(init_c_doc.root(), "cookie") == Option<str>.Some("SAPISID=123; SID=456")
+
+    let seed_doc = std.json.Doc.parse(cmd_seed_cookies_json("SAPISID=tok\r\n", true))?
+    assert json_str_field(seed_doc.root(), "cmd") == Option<str>.Some("seedCookies")
+    assert json_str_field(seed_doc.root(), "cookieHeader") == Option<str>.Some("SAPISID=tok")
+    assert json_bool_field(seed_doc.root(), "forceOverwrite") == Option<bool>.Some(true)
+
+    assert cmd_clear_cookies_json() == "{\"cmd\":\"clearCookies\"}"
+    assert cmd_prewarm_json() == "{\"cmd\":\"prewarm\"}"
+    assert cmd_prebuffer_json(" dQw4w9WgXcQ ") == "{\"cmd\":\"prebuffer\",\"videoId\":\"dQw4w9WgXcQ\"}"
+    assert cmd_play_json() == "{\"cmd\":\"play\"}"
+    assert cmd_pause_json() == "{\"cmd\":\"pause\"}"
+    assert cmd_stop_json() == "{\"cmd\":\"stop\"}"
+    assert cmd_open_login_window_json() == "{\"cmd\":\"openLoginWindow\"}"
+    assert cmd_shutdown_json() == "{\"cmd\":\"shutdown\"}"
+
+    let seek_neg = std.json.Doc.parse(cmd_seek_json(-5.0))?
+    assert json_str_field(seek_neg.root(), "cmd") == Option<str>.Some("seek")
+    assert json_f64_field(seek_neg.root(), "seconds") == Option<f64>.Some(0.0)
+
+    let seek_pos = std.json.Doc.parse(cmd_seek_json(42.5))?
+    assert json_f64_field(seek_pos.root(), "seconds") == Option<f64>.Some(42.5)
+
+    let vol_hi = std.json.Doc.parse(cmd_set_volume_json(2.5))?
+    assert json_str_field(vol_hi.root(), "cmd") == Option<str>.Some("setVolume")
+    assert json_f64_field(vol_hi.root(), "volume") == Option<f64>.Some(1.0)
+
+    let vol_lo = std.json.Doc.parse(cmd_set_volume_json(-1.0))?
+    assert json_f64_field(vol_lo.root(), "volume") == Option<f64>.Some(0.0)
+
+    let muted_doc = std.json.Doc.parse(cmd_set_muted_json(true))?
+    assert json_str_field(muted_doc.root(), "cmd") == Option<str>.Some("setMuted")
+    assert json_bool_field(muted_doc.root(), "muted") == Option<bool>.Some(true)
+
+    let eq = muzak_core.EqSettings {
+        enabled: true,
+        preset: muzak_core.EqPreset.BassBoost,
+        preamp_db: 18.0,
+        bands: [6.0, 4.0, -20.0],
+    }
+    let set_eq_doc = std.json.Doc.parse(cmd_set_eq_json(eq))?
+    assert json_str_field(set_eq_doc.root(), "cmd") == Option<str>.Some("setEq")
+    let eq_inner_str = json_str_field(set_eq_doc.root(), "eqJson") ?? ""
+    let eq_inner = std.json.Doc.parse(eq_inner_str)?
+    assert json_bool_field(eq_inner.root(), "enabled") == Option<bool>.Some(true)
+    assert json_f64_field(eq_inner.root(), "preampDb") == Option<f64>.Some(12.0)
+    if eq_inner.root().get("bands") is .Some(bands_node) {
+        assert bands_node.len() == 10u64
+        if bands_node.at(0u64) is .Some(b0) {
+            assert b0.as_f64() == Option<f64>.Some(6.0)
+        } else {
+            assert false
+        }
+        if bands_node.at(2u64) is .Some(b2) {
+            assert b2.as_f64() == Option<f64>.Some(-12.0)
+        } else {
+            assert false
+        }
+        if bands_node.at(9u64) is .Some(b9) {
+            assert b9.as_f64() == Option<f64>.Some(0.0)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let load_doc = std.json.Doc.parse(cmd_load_and_play_json(7u64, "dQw4w9WgXcQ", 0.75, false, eq))?
+    assert json_str_field(load_doc.root(), "cmd") == Option<str>.Some("loadAndPlay")
+    assert json_u64_field(load_doc.root(), "generation") == Option<u64>.Some(7u64)
+    assert json_str_field(load_doc.root(), "videoId") == Option<str>.Some("dQw4w9WgXcQ")
+    assert json_f64_field(load_doc.root(), "volume") == Option<f64>.Some(0.75)
+    assert json_bool_field(load_doc.root(), "muted") == Option<bool>.Some(false)
+    assert json_str_field(load_doc.root(), "eqJson").is_some()
+}
+
+// --- Helper event parsing tests ---
+
+test "parse_helper_event parses state event" {
+    let raw = "{\"type\":\"state\",\"generation\":42,\"videoId\":\"dQw4w9WgXcQ\",\"status\":\"playing\",\"positionSecs\":12.5,\"durationSecs\":213.25,\"volume\":0.6,\"muted\":true,\"codec\":\"WebKit · Opus\",\"bitrateKbps\":160,\"error\":null}"
+    let ev = parse_helper_event(raw)
+    assert ev == .Some(AudioEvent.StateUpdate {
+        snapshot: muzak_core.PlaybackSnapshot {
+            status: muzak_core.PlaybackStatus.Playing,
+            video_id: .Some("dQw4w9WgXcQ"),
+            position_secs: 12.5,
+            duration_secs: 213.25,
+            volume: 0.6,
+            muted: true,
+            codec: .Some("WebKit · Opus"),
+            bitrate_kbps: .Some(160u64),
+            error: Option<str>.None,
+        },
+    })
+}
+
+test "parse_helper_event parses ended error and cookies events" {
+    let ended_raw = "{\"type\":\"ended\",\"generation\":7,\"videoId\":\"abc12345678\",\"status\":\"ended\",\"positionSecs\":180.0,\"durationSecs\":180.0}"
+    assert parse_helper_event(ended_raw) == .Some(AudioEvent.TrackEnded { video_id: "abc12345678" })
+
+    let err_raw = "{\"type\":\"error\",\"generation\":8,\"videoId\":\"badVideo123\",\"status\":\"error\",\"error\":\"YouTube player error code 150\"}"
+    assert parse_helper_event(err_raw) == .Some(AudioEvent.Error { message: "YouTube player error code 150" })
+
+    let cookie_raw = "{\"type\":\"cookies\",\"cookieHeader\":\"SAPISID=tok1; SID=tok2\",\"fromLogin\":true}"
+    assert parse_helper_event(cookie_raw) == .Some(AudioEvent.CookiesUpdated { cookie: "SAPISID=tok1; SID=tok2" })
+}
+
+test "parse_helper_event rejects invalid and internal events" {
+    assert parse_helper_event("").is_none()
+    assert parse_helper_event("not json").is_none()
+    assert parse_helper_event("[]").is_none()
+    assert parse_helper_event("{\"type\":\"prebufferReady\",\"videoId\":\"dQw4w9WgXcQ\",\"seq\":1}").is_none()
+    assert parse_helper_event("{\"type\":\"prebufferError\",\"videoId\":\"dQw4w9WgXcQ\",\"seq\":2}").is_none()
+    assert parse_helper_event("{\"type\":\"state\",\"status\":\"bogus\"}").is_none()
+    assert parse_helper_event("{\"type\":\"cookies\",\"cookieHeader\":\"\"}").is_none()
+    assert parse_helper_event("{\"type\":\"cookies\",\"cookieHeader\":\"SAPISID=a\\r\\nSID=b\"}").is_none()
+    assert parse_helper_event("{\"type\":\"cookies\",\"cookieHeader\":\"SAPISID=a\",\"fromLogin\":\"yes\"}").is_none()
+}
+
+test "parse_helper_event handles integer numbers negative secs rounding and all statuses" {
+    let raw = "{\"type\":\"state\",\"videoId\":\"dQw4w9WgXcQ\",\"status\":\"paused\",\"positionSecs\":-3,\"durationSecs\":180,\"bitrateKbps\":159.6,\"codec\":\"  \"}"
+    let ev = parse_helper_event(raw)
+    assert ev == .Some(AudioEvent.StateUpdate {
+        snapshot: muzak_core.PlaybackSnapshot {
+            status: muzak_core.PlaybackStatus.Paused,
+            video_id: .Some("dQw4w9WgXcQ"),
+            position_secs: 0.0,
+            duration_secs: 180.0,
+            volume: 0.85,
+            muted: false,
+            codec: Option<str>.None,
+            bitrate_kbps: .Some(160u64),
+            error: Option<str>.None,
+        },
+    })
+
+    let zero_br = "{\"type\":\"state\",\"status\":\"buffering\",\"positionSecs\":0,\"durationSecs\":0,\"bitrateKbps\":0}"
+    if parse_helper_event(zero_br) is .Some(.StateUpdate { snapshot }) {
+        assert snapshot.status == muzak_core.PlaybackStatus.Buffering
+        assert snapshot.bitrate_kbps.is_none()
+    } else {
+        assert false
+    }
+
+    let stopped = "{\"type\":\"state\",\"status\":\"stopped\"}"
+    if parse_helper_event(stopped) is .Some(.StateUpdate { snapshot }) {
+        assert snapshot.status == muzak_core.PlaybackStatus.Stopped
+    } else {
+        assert false
+    }
+
+    let cookies_no_flag = "{\"type\":\"cookies\",\"cookieHeader\":\"SAPISID=tok7; SID=tok8\"}"
+    assert parse_helper_event(cookies_no_flag) == .Some(AudioEvent.CookiesUpdated { cookie: "SAPISID=tok7; SID=tok8" })
+
+    let err_default = "{\"type\":\"error\",\"error\":null}"
+    assert parse_helper_event(err_default) == .Some(AudioEvent.Error { message: "Unknown WebKit playback error" })
+}
+
+// --- AudioEngine lifecycle tests over fake ProcBackend layer ---
+
+test "AudioEngine lifecycle start load_and_play set_eq poll_events shutdown" {
+    provide { FakeProcBackend } {
+        let eng = AudioEngine.new()
+        assert !eng.is_running()
+
+        let started = start_backend(
+            mut eng,
+            "/usr/local/bin/muzak-webkit-helper",
+            "/tmp/muzak-data",
+            "// guard",
+            "// controller",
+            .Some("SAPISID=abc\r\n; SID=def"),
+            0u64,
+        )
+        assert started
+        assert eng.is_running()
+        assert eng.handle == 100u64
+
+        let paths = FakeProcControl.spawned_paths()
+        assert paths.len() == 1u64
+        assert paths[0u64] == "/usr/local/bin/muzak-webkit-helper"
+
+        // start sends init + seedCookies
+        let after_start = FakeProcControl.sent_lines()
+        assert after_start.len() == 2u64
+        let init_doc = std.json.Doc.parse(after_start[0u64])?
+        assert json_str_field(init_doc.root(), "cmd") == Option<str>.Some("init")
+        assert json_str_field(init_doc.root(), "userAgent") == Option<str>.Some(muzak_core.client_user_agent())
+        assert json_str_field(init_doc.root(), "dataDir") == Option<str>.Some("/tmp/muzak-data")
+        assert json_str_field(init_doc.root(), "guardScript") == Option<str>.Some("// guard")
+        assert json_str_field(init_doc.root(), "controllerScript") == Option<str>.Some("// controller")
+        assert json_str_field(init_doc.root(), "cookie") == Option<str>.Some("SAPISID=abc; SID=def")
+
+        let seed_doc = std.json.Doc.parse(after_start[1u64])?
+        assert json_str_field(seed_doc.root(), "cmd") == Option<str>.Some("seedCookies")
+        assert json_str_field(seed_doc.root(), "cookieHeader") == Option<str>.Some("SAPISID=abc; SID=def")
+        assert json_bool_field(seed_doc.root(), "forceOverwrite") == Option<bool>.Some(false)
+
+        // set_volume, set_muted, set_eq update state and send commands
+        assert set_volume_backend(mut eng, 0.5)
+        assert set_muted_backend(mut eng, false)
+        let eq = muzak_core.EqSettings {
+            enabled: true,
+            preset: muzak_core.EqPreset.Electronic,
+            preamp_db: -2.0,
+            bands: [3.0, 2.0, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 2.0],
+        }
+        assert set_eq_backend(mut eng, eq)
+
+        // Reject invalid video ID
+        assert !load_and_play_backend(mut eng, "bad", "Bad", "Artist")
+        assert eng.snap.status == muzak_core.PlaybackStatus.Error
+
+        // Valid load_and_play
+        assert load_and_play_backend(mut eng, "dQw4w9WgXcQ", "Never Gonna Give You Up", "Rick Astley")
+        assert eng.snap.status == muzak_core.PlaybackStatus.Buffering
+        assert eng.snap.video_id == .Some("dQw4w9WgXcQ")
+        assert eng.generation == 1u64
+
+        // Verify loadAndPlay JSON includes generation, volume, muted, eqJson
+        let lines = FakeProcControl.sent_lines()
+        let load_doc = std.json.Doc.parse(lines[lines.len() - 1u64])?
+        assert json_str_field(load_doc.root(), "cmd") == Option<str>.Some("loadAndPlay")
+        assert json_u64_field(load_doc.root(), "generation") == Option<u64>.Some(1u64)
+        assert json_str_field(load_doc.root(), "videoId") == Option<str>.Some("dQw4w9WgXcQ")
+        assert json_f64_field(load_doc.root(), "volume") == Option<f64>.Some(0.5)
+        let eq_payload = std.json.Doc.parse(json_str_field(load_doc.root(), "eqJson") ?? "")?
+        assert json_bool_field(eq_payload.root(), "enabled") == Option<bool>.Some(true)
+
+        // Queue multiple helper events and drain them in one poll_events(50) call
+        FakeProcControl.push_event("{\"type\":\"state\",\"generation\":1,\"videoId\":\"dQw4w9WgXcQ\",\"status\":\"playing\",\"positionSecs\":30.5,\"durationSecs\":212.0,\"codec\":\"WebKit · Opus\",\"bitrateKbps\":160,\"error\":null}")
+        FakeProcControl.push_event("{\"type\":\"cookies\",\"cookieHeader\":\"SAPISID=fresh; SID=fresh2\",\"fromLogin\":false}")
+        FakeProcControl.push_event("{\"type\":\"ended\",\"generation\":1,\"videoId\":\"dQw4w9WgXcQ\"}")
+
+        let events = poll_events_backend(mut eng, 50i64)
+        assert events.len() == 3u64
+
+        // Verify first read waited 50ms and subsequent drains used 0ms
+        let waits = FakeProcControl.read_waits()
+        assert waits.len() == 4u64
+        assert waits[0u64] == 50i64
+        assert waits[1u64] == 0i64
+        assert waits[2u64] == 0i64
+        assert waits[3u64] == 0i64
+
+        // Snapshot preserves volume (0.5) when state event omits volume,
+        // and reflects TrackEnded status
+        assert eng.snap.status == muzak_core.PlaybackStatus.Ended
+        assert eng.snap.volume == 0.5
+        assert eng.snap.duration_secs == 212.0
+        assert eng.snap.position_secs == 212.0
+        assert eng.snap.codec == .Some("WebKit · Opus")
+        assert eng.snap.bitrate_kbps == .Some(160u64)
+
+        // Error event updates snapshot status and error
+        FakeProcControl.push_event("{\"type\":\"error\",\"generation\":1,\"videoId\":\"dQw4w9WgXcQ\",\"error\":\"Stream failed\"}")
+        let err_events = poll_events_backend(mut eng, 10i64)
+        assert err_events.len() == 1u64
+        assert eng.snap.status == muzak_core.PlaybackStatus.Error
+        assert eng.snap.error == .Some("Stream failed")
+
+        // Shutdown sends shutdown cmd, closes handle, resets status to Stopped
+        shutdown_backend(mut eng)
+        assert !eng.is_running()
+        assert eng.handle == 0u64
+        assert eng.snap.status == muzak_core.PlaybackStatus.Stopped
+
+        let all_sent = FakeProcControl.sent_lines()
+        assert all_sent[all_sent.len() - 1u64] == "{\"cmd\":\"shutdown\"}"
+        let closed = FakeProcControl.closed_handles()
+        assert closed.len() == 1u64
+        assert closed[0u64] == 100u64
+    }
+}
+
+test "AudioEngine start_default discovers helper and scripts via Env and MemFs" {
+    provide { FakeProcBackend, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("./bin")?
+        std.sys.Fs.write("./bin/muzak-webkit-helper", std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Fs.make_dir_all("./pkg/muzak_audio/csrc")?
+        std.sys.Fs.write("./pkg/muzak_audio/csrc/webkit_media_session_guard.js", std.bytes.of_str("// guard-js"))?
+        std.sys.Fs.write("./pkg/muzak_audio/csrc/webkit_controller.js", std.bytes.of_str("// ctrl-js"))?
+
+        let eng = AudioEngine.new()
+        assert start_default_backend(mut eng, Option<str>.None)
+        assert eng.is_running()
+
+        let paths = FakeProcControl.spawned_paths()
+        assert paths.len() == 1u64
+        assert paths[0u64] == "./bin/muzak-webkit-helper"
+
+        let lines = FakeProcControl.sent_lines()
+        assert lines.len() == 1u64
+        let init_doc = std.json.Doc.parse(lines[0u64])?
+        assert json_str_field(init_doc.root(), "guardScript") == Option<str>.Some("// guard-js")
+        assert json_str_field(init_doc.root(), "controllerScript") == Option<str>.Some("// ctrl-js")
+
+        shutdown_backend(mut eng)
+    }
+}
+
+test "AudioEngine start_default respects MUZAK_WEBKIT_HELPER env var" {
+    provide { FakeProcBackend, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/custom/bin")?
+        std.sys.Fs.write("/custom/bin/my-helper", std.bytes.of_str("bin"))?
+        std.sys.Fs.make_dir_all("./pkg/muzak_audio/csrc")?
+        std.sys.Fs.write("./pkg/muzak_audio/csrc/webkit_media_session_guard.js", std.bytes.of_str("g"))?
+        std.sys.Fs.write("./pkg/muzak_audio/csrc/webkit_controller.js", std.bytes.of_str("c"))?
+        std.sys.Env.Test.set("MUZAK_WEBKIT_HELPER", "/custom/bin/my-helper")
+
+        let eng = AudioEngine.new()
+        assert start_default_backend(mut eng, Option<str>.None)
+        let paths = FakeProcControl.spawned_paths()
+        assert paths[0u64] == "/custom/bin/my-helper"
+        shutdown_backend(mut eng)
+    }
+}
+
+test "AudioEngine handles spawn failure EOF and playback controls" {
+    provide { FakeProcBackend } {
+        FakeProcControl.set_spawn_fail(true)
+        let eng = AudioEngine.new()
+        assert !start_backend(mut eng, "/missing/helper", "/tmp/d", "g", "c", Option<str>.None, 0u64)
+        assert !eng.is_running()
+
+        FakeProcControl.set_spawn_fail(false)
+        assert start_backend(mut eng, "/ok/helper", "/tmp/d", "g", "c", Option<str>.None, 0u64)
+        assert send_cmd_backend(eng, cmd_prewarm_json())
+        assert prebuffer_backend(mut eng, "dQw4w9WgXcQ")
+        assert !prebuffer_backend(mut eng, "invalid")
+        assert load_and_play_backend(mut eng, "dQw4w9WgXcQ", "Title", "Artist")
+        assert pause_backend(mut eng)
+        assert eng.snap.status == muzak_core.PlaybackStatus.Paused
+        assert play_backend(mut eng)
+        assert eng.snap.status == muzak_core.PlaybackStatus.Playing
+        assert seek_backend(mut eng, 45.0)
+        assert eng.snap.position_secs == 45.0
+        assert seed_cookies_backend(mut eng, "SAPISID=new; SID=new2")
+        assert send_cmd_backend(eng, cmd_clear_cookies_json())
+        assert send_cmd_backend(eng, cmd_open_login_window_json())
+        assert stop_backend(mut eng)
+        assert eng.snap.status == muzak_core.PlaybackStatus.Stopped
+        assert eng.snap.video_id.is_none()
+
+        // EOF on poll_events closes handle and marks engine stopped
+        FakeProcControl.set_eof_after_events(true)
+        let eof_events = poll_events_backend(mut eng, 5i64)
+        assert eof_events.len() == 0u64
+        assert !eng.is_running()
+        assert eng.handle == 0u64
+        assert eng.snap.status == muzak_core.PlaybackStatus.Stopped
+    }
+}
+
+test "AudioEngine real LinuxProc FFI round-trip via /bin/cat" {
+    provide { LinuxProc } {
+        let eng = AudioEngine.new()
+        assert eng.start("/bin/cat", "/tmp/muzak-test", "// g", "// c", Option<str>.None)
+        assert eng.is_running()
+        // /bin/cat echoes the init JSON back, which is not a helper event -> ignored cleanly.
+        // Now write a synthetic state event directly through LinuxProc.write_line so /bin/cat
+        // echoes it back and AudioEngine.poll_events parses it through the real C FFI pipe!
+        let state_line = "{\"type\":\"state\",\"generation\":1,\"videoId\":\"dQw4w9WgXcQ\",\"status\":\"playing\",\"positionSecs\":5.5,\"durationSecs\":100.0,\"codec\":\"WebKit · Opus\",\"bitrateKbps\":160}"
+        assert LinuxProc.write_line(eng.handle, state_line) > 0i64
+        let evs = eng.poll_events(500i64)
+        assert evs.len() == 1u64
+        assert eng.snap.status == muzak_core.PlaybackStatus.Playing
+        assert eng.snap.video_id == .Some("dQw4w9WgXcQ")
+        assert eng.snap.position_secs == 5.5
+        assert eng.snap.duration_secs == 100.0
+        assert eng.snap.codec == .Some("WebKit · Opus")
+        assert eng.snap.bitrate_kbps == .Some(160u64)
+        eng.shutdown()
+        assert !eng.is_running()
+        assert eng.snap.status == muzak_core.PlaybackStatus.Stopped
+    }
+}
