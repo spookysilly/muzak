@@ -1267,6 +1267,8 @@ priv fn parse_search_card(
         Option<std.json.Value>.None
     }
 
+    let card_artist_name = ""
+    let card_artist_id = Option<str>.None
     if !title.is_empty() && nav is .Some(n) {
         if jget(n, "watchEndpoint") is .Some(watch) {
             let vid = jstr(watch, "videoId") ?? ""
@@ -1300,6 +1302,10 @@ priv fn parse_search_card(
             let bid = normalize_artist_browse_id(jstr(browse, "browseId") ?? "")
             if !bid.is_empty() {
                 let kind = infer_browse_kind(bid, extract_page_type(browse), subtitle)
+                if kind is .Artist {
+                    card_artist_name = title.clone()
+                    card_artist_id = .Some(bid.clone())
+                }
                 let pid: Option<str> = if bid.starts_with("VL") && bid.len() > 2u64 {
                     .Some(normalize_playlist_id(bid))
                 } else {
@@ -1330,8 +1336,21 @@ priv fn parse_search_card(
             if items.at_view(i) is .Some(entry) {
                 if entry.get_view("musicResponsiveListItemRenderer") is .Some(rl) {
                     if parse_responsive_shelf_item(rl) is .Some(si) {
+                        let fixed = match move si {
+                            .TrackItem { track } => {
+                                let t = track
+                                if t.artist.is_empty() && !card_artist_name.is_empty() {
+                                    t.artist = card_artist_name.clone()
+                                }
+                                if t.artist_browse_id.is_none() && card_artist_id.is_some() {
+                                    t.artist_browse_id = card_artist_id.clone()
+                                }
+                                ShelfItem.TrackItem { track: t }
+                            },
+                            other => other,
+                        }
                         push_search_item(
-                            move si,
+                            move fixed,
                             mut results,
                             mut seen_tracks,
                             mut seen_albums,

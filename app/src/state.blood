@@ -288,6 +288,10 @@ pub struct AppState {
     pub list_limit: u64 = 60u64,
     pub pending_artwork_uploads: Vec<PendingArtworkUpload> = [],
 
+    // UI Memoization revisions (keep sidebar & page views cached during playback ticks!)
+    pub sidebar_rev: u64 = 1u64,
+    pub view_rev: u64 = 1u64,
+
     // Queued side effects & background work
     pub pending_bg: Vec<BgReq> = [],
     pub pending_effects: Vec<AppEffect> = [],
@@ -314,9 +318,23 @@ pub fn AppState.init(
     s
 }
 
+pub fn AppState.bump_sidebar(mut s: AppState) {
+    s.sidebar_rev += 1u64
+}
+
+pub fn AppState.bump_view(mut s: AppState) {
+    s.view_rev += 1u64
+}
+
+pub fn AppState.bump_all_views(mut s: AppState) {
+    s.sidebar_rev += 1u64
+    s.view_rev += 1u64
+}
+
 pub fn AppState.refresh_palette(mut s: AppState) {
     let tc = muzak_core.resolve_theme(s.themes, s.settings.theme_id, s.settings.mode)
     s.palette = palette_from(tc, s.settings.mode)
+    s.bump_all_views()
 }
 
 pub fn AppState.is_signed_in(s: AppState) -> bool {
@@ -427,6 +445,7 @@ pub fn AppState.register_uploaded_artwork(mut s: AppState, url: str, image_id: u
     if image_id.is_none() { return }
     let _ = s.artwork_map.insert(url.clone(), image_id)
     s.artwork.push(ArtworkSlot { url: url.clone(), image_id })
+    s.bump_view()
 }
 
 // --- Background Trigger Helpers ---
@@ -535,6 +554,7 @@ pub fn AppState.go_forward(mut s: AppState) {
 
 priv fn AppState.on_route_entered(mut s: AppState, r: ViewRoute) {
     s.list_limit = 60u64
+    s.bump_all_views()
     match r {
         .Home => {
             if s.home_shelves.is_empty() && !s.home_loading {
@@ -895,11 +915,15 @@ pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) 
             }
             s.playback.error = snapshot.error.clone()
 
-            prev_status != s.playback.status
+            let changed = prev_status != s.playback.status
                 || prev_vid != s.playback.video_id
                 || prev_sec != s.playback.position_secs.to_i64()
                 || prev_dur != s.playback.duration_secs.to_i64()
                 || prev_err != s.playback.error
+            if prev_vid != s.playback.video_id {
+                s.bump_view()
+            }
+            changed
         },
         .TrackEnded { video_id: _ } => {
             if s.repeat is .One {
@@ -943,6 +967,10 @@ pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) 
 // --- Background Worker Response Handling ---
 
 pub fn AppState.handle_bg_resp(mut s: AppState, move resp: BgResp) {
+    let is_art = resp is .ArtworkLoaded { .. }
+    if !is_art {
+        s.bump_all_views()
+    }
     match move resp {
         .HomeLoaded { seq, shelves, err } => {
             if seq != s.home_seq { return }
@@ -1205,6 +1233,7 @@ priv fn queue_contains_video(q: Vec<muzak_core.Track>, video_id: str) -> bool {
 }
 
 priv fn AppState.set_track_liked_local(mut s: AppState, video_id: str, liked: bool) {
+    s.bump_all_views()
     if liked {
         let _ = s.liked_ids.insert(video_id.clone())
     } else {
@@ -1253,6 +1282,18 @@ pub fn AppState.needs_fast_tick(s: AppState) -> bool {
 // --- Message Update Reducer ---
 
 pub fn AppState.update(mut s: AppState, move msg: Msg) {
+    // Only non-timer/non-scrub/non-volume interactions can alter sidebar/view trees
+    let keep_memo = msg is .Noop
+        || msg is .Tick
+        || msg is .ScrubPreview(_)
+        || msg is .SeekTo(_)
+        || msg is .SetVolume(_)
+        || msg is .ToggleMute
+        || msg is .SetSearchQuery(_)
+        || msg is .DismissToast
+    if !keep_memo {
+        s.bump_all_views()
+    }
     match move msg {
         .Noop => {},
         .Tick => {

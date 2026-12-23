@@ -345,7 +345,6 @@ pub fn draw_icon_btn(
             opacity: if disabled { 0.32 } else { 1.0 },
         }
     }
-    let st = v.style(base_st)
     v.col(
         key,
         ui.Box {
@@ -353,7 +352,7 @@ pub fn draw_icon_btn(
             h: .Fixed { pt: btn_size },
             align: .Center,
             justify: .Center,
-            style: st,
+            style: v.style(base_st),
         },
         |mut v| {
             if !disabled {

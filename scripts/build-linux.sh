@@ -19,7 +19,7 @@ cc -O2 -Wall -Wextra -Werror $EXTRA_FLAGS $CFLAGS \
 
 echo "==> Building Muzak (Blood native binary)"
 cd "$ROOT"
-blood build muzak.main --release -o "$ROOT/bin/muzak"
+blood build muzak.main --release --lto thin -o "$ROOT/bin/muzak"
 
 echo "==> Built:"
 ls -lh "$ROOT/bin/muzak" "$ROOT/bin/muzak-webkit-helper"

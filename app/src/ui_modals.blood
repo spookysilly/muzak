@@ -8,8 +8,7 @@ namespace muzak;
 pub fn draw_modals(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     if s.modal is .None { return }
 
-    let backdrop_st = v.style(st_modal_backdrop(p))
-    v.stack("modal_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st }, |mut v| {
+    v.stack("modal_backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(st_modal_backdrop(p)) }, |mut v| {
         let dismiss_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
         v.col("backdrop_hit", ui.Box { w: .Fill, h: .Fill, style: dismiss_st }, |mut v| {
             v.on_click(Msg.CloseModal)
@@ -99,8 +98,7 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     v.col("accounts_modal", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 14.0, style: card_st }, |mut v| {
         draw_modal_header(mut v, "YouTube Music Account", p)
 
-        let info_st = v.style(st_card_static(p))
-        v.col("acct_status", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: info_st }, |mut v| {
+        v.col("acct_status", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: v.style(st_card_static(p)) }, |mut v| {
             v.row("st_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
                 v.text("badge", if s.is_signed_in() { "Connected" } else { "Not Connected" }, status_st)
                 if s.is_signed_in() {
@@ -186,11 +184,9 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
 priv fn draw_eq_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let card_st = v.style(st_modal_card(p))
     let div_st = v.style(st_divider(p))
-    let badge_st = v.style(st_badge(p))
     let reset_st = v.style(st_btn_secondary(p))
     let reset_lbl_st = v.style(st_text_primary(p, font_small_medium()))
     let lbl_st = v.style(st_text_muted(p, font_caption()))
-    let kbd_st = v.style(st_keybind(p))
     let pri_st = v.style(st_btn_primary(p))
     let axis_st = v.style(st_text_muted(p, ui.Font.sized(9.5, ui.FACE_TABULAR_MONO)))
 
@@ -609,8 +605,7 @@ priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
         draw_modal_header(mut v, "Add to Playlist", p)
 
         if s.add_to_pl_track is .Some(tr) {
-            let info_st = v.style(st_card_static(p))
-            v.row("tr_info", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: info_st }, |mut v| {
+            v.row("tr_info", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: v.style(st_card_static(p)) }, |mut v| {
                 draw_cover_art(mut v, "art", 36.0, 6.0, tr.thumbnail_url, tr.title, s, p)
                 v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
                     v.text("t", truncate_text(tr.title, 34u64), title_st)
@@ -630,8 +625,7 @@ priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
                         .Some(id) => id.clone(),
                         .None => pl.browse_id.clone(),
                     }
-                    let row_st = v.style(st_row(p, false))
-                    v.row_at("pl_opt", i, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+                    v.row_at("pl_opt", i, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, style: v.style(st_row(p, false)) }, |mut v| {
                         v.on_click(Msg.ConfirmAddToPlaylist { playlist_id: pid, playlist_title: pl.title.clone() })
                         draw_cover_art(mut v, "art", 30.0, 5.0, pl.thumbnail_url, pl.title, s, p)
                         v.text("name", truncate_text(pl.title, 32u64), title_st)

@@ -364,3 +364,40 @@ test "headless view draw across routes and modals" {
     draw_app(s, mut v)
     v.finish_build()
 }
+
+test "memo revisions stay stable on playback ticks and bump on state changes" {
+    let s = make_test_state()
+    let sb0 = s.sidebar_rev
+    let vw0 = s.view_rev
+
+    // Playback position tick, scrub preview, and volume changes must NOT bust sidebar/view memo
+    s.update(Msg.Tick)
+    s.update(Msg.ScrubPreview(42.0))
+    s.update(Msg.SetVolume(0.65))
+    let _ = s.handle_audio_event(muzak_audio.AudioEvent.StateUpdate {
+        snapshot: muzak_core.PlaybackSnapshot {
+            status: muzak_core.PlaybackStatus.Playing,
+            position_secs: 12.0,
+            duration_secs: 200.0,
+        },
+    })
+    assert s.sidebar_rev == sb0
+    assert s.view_rev == vw0
+
+    // Route change bumps both revisions
+    s.update(Msg.Navigate(ViewRoute.LikedSongs))
+    assert s.sidebar_rev > sb0
+    assert s.view_rev > vw0
+
+    // Render two consecutive frames to exercise v.memo record + replay
+    let v = ui.View.empty<Msg>(1240.0, 800.0)
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+    let nodes1 = v.node_count()
+
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+    assert v.node_count() == nodes1
+}

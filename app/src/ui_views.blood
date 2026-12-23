@@ -718,7 +718,6 @@ priv fn draw_history_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let danger_st = v.style(st_btn_danger(p))
     let title_st = v.style(st_text_primary(p, font_body_medium()))
     let sub_st = v.style(st_text_muted(p, font_caption()))
-    let badge_st = v.style(st_badge(p))
 
     v.row("hist_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
         v.text("h1", "History", h1_st)
@@ -760,8 +759,7 @@ priv fn draw_history_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
                 duration_secs: entry.duration_secs,
                 thumbnail_url: entry.thumbnail_url.clone(),
             }
-            let row_st = v.style(st_row(p, false))
-            v.row_at("hist_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+            v.row_at("hist_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: v.style(st_row(p, false)) }, |mut v| {
                 v.on_click(Msg.PlayTrack(tr.clone()))
                 draw_cover_art(mut v, "art", 40.0, 6.0, entry.thumbnail_url, entry.title, s, p)
                 v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
@@ -871,8 +869,6 @@ priv fn draw_collection_view(
     let h1_st = v.style(st_text_primary(p, ui.Font.sized(28.0, ui.FACE_BOLD)))
     let sub_st = v.style(st_text_secondary(p, font_body()))
     let desc_st = v.style(st_text_muted(p, font_small()))
-    let badge_acc_st = v.style(st_badge_accent(p))
-    let badge_st = v.style(st_badge(p))
     let danger_st = v.style(st_btn_danger(p))
     let div_st = v.style(st_divider(p))
 
@@ -976,8 +972,6 @@ priv fn draw_artist_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette, browse_
     let h1_st = v.style(st_text_primary(p, ui.Font.sized(28.0, ui.FACE_BOLD)))
     let sec_st = v.style(st_text_primary(p, font_section()))
     let sub_st = v.style(st_text_muted(p, font_small()))
-    let badge_acc_st = v.style(st_badge_accent(p))
-    let badge_st = v.style(st_badge(p))
     let div_st = v.style(st_divider(p))
 
     draw_back_pill(mut v, p)

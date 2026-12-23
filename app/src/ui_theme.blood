@@ -6,7 +6,7 @@ namespace muzak;
 //   Layer 2 (bg_player): Floating player capsule with crisp rim & raised drop shadow
 //   Layer 3 (modals):    Deep scrim + elevated dialog cards
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct UiPalette {
     pub bg_app: ui.Color,
     pub bg_stage: ui.Color,

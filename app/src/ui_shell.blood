@@ -6,10 +6,7 @@ namespace muzak;
 //   - Layer 2 (floating player): overlaid centered capsule pinned 12pt above stage bottom
 
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
-    let p = s.palette
-    let root_st = v.style(st_app_bg(p))
-
-    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(st_app_bg(s.palette)) }, |mut v| {
         if !(s.modal is .None) {
             v.key(.Escape, ui.Mods {}, Msg.CloseModal)
         }
@@ -20,7 +17,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         v.key(.Left, ui.Mods { ctrl: true }, Msg.PrevTrack)
 
         v.col("shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-            draw_topbar(s, mut v, p)
+            draw_topbar(s, mut v, s.palette)
 
             let body_pad = if s.sidebar_collapsed {
                 ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 }
@@ -29,14 +26,16 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             }
             v.row("body", ui.Box { w: .Fill, h: .Fill, pad: body_pad }, |mut v| {
                 if !s.sidebar_collapsed {
-                    draw_sidebar(s, mut v, p)
+                    v.memo("sidebar_memo", s.sidebar_rev, |mut v| {
+                        draw_sidebar(s, mut v, s.palette)
+                    })
                 }
-                draw_stage(s, mut v, p)
+                draw_stage(s, mut v, s.palette)
             })
         })
 
-        draw_modals(s, mut v, p)
-        draw_toast(s, mut v, p)
+        draw_modals(s, mut v, s.palette)
+        draw_toast(s, mut v, s.palette)
     })
 }
 
@@ -51,7 +50,6 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
         pad: ui.Insets.xy(8.0, 0.0),
     })
     let field_st = v.style(st_input_plain(p))
-    let kbd_st = v.style(st_keybind(p))
 
     let can_back = !s.nav_back.is_empty()
     let can_fwd = !s.nav_forward.is_empty()
@@ -351,11 +349,9 @@ priv fn draw_nav_row(
 }
 
 priv fn draw_stage(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
-    let stage_st = v.style(st_stage(p))
-
     // Layer 1 stage + Layer 2 floating player capsule overlaid on top via v.stack!
-    v.stack("stage_stack", ui.Box { w: .Fill, h: .Fill, style: stage_st }, |mut v| {
-        // Scrollable primary view; generous bottom padding clears the floating capsule
+    v.stack("stage_stack", ui.Box { w: .Fill, h: .Fill, style: v.style(st_stage(p)) }, |mut v| {
+        // Scrollable primary view; memoized by s.view_rev so playback ticks skip rebuilding it!
         v.scroll(
             "stage_scroll",
             ui.Box {
@@ -365,7 +361,9 @@ priv fn draw_stage(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
                 pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 108.0 },
             },
             |mut v| {
-                draw_active_view(s, mut v, p)
+                v.memo("stage_view_memo", s.view_rev, |mut v| {
+                    draw_active_view(s, mut v, p)
+                })
             },
         )
 

@@ -109,7 +109,7 @@ fn start_backend(
         data_dir,
         guard_js,
         controller_js,
-        cookie.clone(),
+        cookie,
     )
     if ProcBackend.write_line(handle, init_json) < 0i64 {
         ProcBackend.close(handle)

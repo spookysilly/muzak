@@ -64,9 +64,9 @@ pub fn record_play_at(db_path: str, track: Track, played_at_unix: i64) needs { s
         bsqlite.OwnedVal.text(vid),
         bsqlite.OwnedVal.text(track.title),
         bsqlite.OwnedVal.text(track.artist),
-        opt_str_param(track.album.clone()),
+        opt_str_param(track.album),
         opt_f64_param(track.duration_secs),
-        opt_str_param(track.thumbnail_url.clone()),
+        opt_str_param(track.thumbnail_url),
         bsqlite.OwnedVal.Int(played_at_unix),
     ]
     let _ = try { db.exec_params(sql, params.view_of())? } catch {
