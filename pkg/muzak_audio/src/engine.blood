@@ -1,0 +1,16 @@
+namespace muzak_audio;
+
+pub extern service LinuxProc {
+    fn spawn(exe_path: [u8], debug_stderr: u64) -> u64 = "muzak_linux_proc_spawn";
+    fn write_line(handle: u64, data: [u8]) -> i64 = "muzak_linux_proc_write_line";
+    fn read_line(handle: u64, mut out_buf: [u8], wait_ms: i64) -> i64 = "muzak_linux_proc_read_line";
+    fn close(handle: u64) = "muzak_linux_proc_close";
+}
+
+pub struct AudioEngine {
+    pub handle: u64 = 0u64,
+}
+
+pub fn AudioEngine.new() -> AudioEngine {
+    AudioEngine { handle: 0u64 }
+}

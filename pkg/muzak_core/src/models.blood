@@ -1,0 +1,348 @@
+namespace muzak_core;
+
+/// Canonical Linux WebKitGTK (GNOME Web / Epiphany) desktop User-Agent.
+/// Shared across WebKitGTK, InnerTube API requests, and artwork fetches so all
+/// cookie-bearing YouTube Music traffic presents one authentic Linux WebKit identity.
+pub fn client_user_agent() -> str {
+    "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"
+}
+
+pub fn ytm_origin() -> str {
+    "https://music.youtube.com"
+}
+
+pub fn ytm_referer() -> str {
+    "https://music.youtube.com/"
+}
+
+pub fn ytm_client_name() -> str {
+    "WEB_REMIX"
+}
+
+pub fn ytm_client_name_id() -> str {
+    "67"
+}
+
+pub fn ytm_client_version() -> str {
+    "1.20261208.11.00"
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum AudioQuality {
+    Best,
+    High,
+    Standard,
+}
+
+pub fn AudioQuality.label(q: AudioQuality) -> str {
+    match q {
+        .Best => "Best",
+        .High => "High",
+        .Standard => "Standard",
+    }
+}
+
+pub fn AudioQuality.detail_label(q: AudioQuality) -> str {
+    match q {
+        .Best => "Up to 256k Opus",
+        .High => "Up to 256k AAC",
+        .Standard => "128k AAC",
+    }
+}
+
+pub fn AudioQuality.index(q: AudioQuality) -> u64 {
+    match q {
+        .Best => 0u64,
+        .High => 1u64,
+        .Standard => 2u64,
+    }
+}
+
+pub fn AudioQuality.from_index(idx: u64) -> AudioQuality {
+    match idx {
+        1u64 => AudioQuality.High,
+        2u64 => AudioQuality.Standard,
+        _ => AudioQuality.Best,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum PlaylistPrivacy {
+    Private,
+    Unlisted,
+    Public,
+}
+
+pub fn PlaylistPrivacy.label(p: PlaylistPrivacy) -> str {
+    match p {
+        .Private => "Private",
+        .Unlisted => "Unlisted",
+        .Public => "Public",
+    }
+}
+
+pub fn PlaylistPrivacy.innertube_status(p: PlaylistPrivacy) -> str {
+    match p {
+        .Private => "PRIVATE",
+        .Unlisted => "UNLISTED",
+        .Public => "PUBLIC",
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum PlaybackStatus {
+    Stopped,
+    Buffering,
+    Playing,
+    Paused,
+    Ended,
+    Error,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+pub fn RepeatMode.next(r: RepeatMode) -> RepeatMode {
+    match r {
+        .Off => RepeatMode.All,
+        .All => RepeatMode.One,
+        .One => RepeatMode.Off,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum NavTab {
+    Home,
+    Search,
+    LikedSongs,
+    Playlists,
+    Albums,
+    History,
+    Queue,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SearchFilter {
+    All,
+    Songs,
+    Videos,
+    Albums,
+    Artists,
+    Playlists,
+}
+
+pub fn SearchFilter.label(f: SearchFilter) -> str {
+    match f {
+        .All => "Top",
+        .Songs => "Songs",
+        .Videos => "Videos",
+        .Albums => "Albums",
+        .Artists => "Artists",
+        .Playlists => "Playlists",
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum BrowseKind {
+    Album,
+    Playlist,
+    Artist,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum EqPreset {
+    Flat,
+    BassBoost,
+    Electronic,
+    Vocal,
+    Acoustic,
+    LateNight,
+    TrebleBoost,
+    Custom,
+}
+
+@derive(Eq, std.Json)
+pub struct EqSettings {
+    pub enabled: bool = false,
+    pub preset: EqPreset = EqPreset.Flat,
+    pub preamp_db: f64 = 0.0,
+    pub bands: Vec<f64> = [],
+}
+
+pub fn EqSettings.default() -> EqSettings {
+    EqSettings {
+        enabled: false,
+        preset: EqPreset.Flat,
+        preamp_db: 0.0,
+        bands: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Track {
+    pub video_id: str,
+    pub title: str,
+    pub artist: str = "",
+    pub artist_browse_id: Option<str> = Option<str>.None,
+    pub album: Option<str> = Option<str>.None,
+    pub album_browse_id: Option<str> = Option<str>.None,
+    pub duration_text: Option<str> = Option<str>.None,
+    pub duration_secs: Option<f64> = Option<f64>.None,
+    pub thumbnail_url: Option<str> = Option<str>.None,
+    pub playlist_id: Option<str> = Option<str>.None,
+    pub set_video_id: Option<str> = Option<str>.None,
+    pub is_liked: bool = false,
+}
+
+pub fn format_seconds(secs: f64) -> str {
+    if secs < 0.0 || secs != secs {
+        return "0:00"
+    }
+    let total = secs.to_u64()
+    let hours = total / 3600u64
+    let mins = (total % 3600u64) / 60u64
+    let rem = total % 60u64
+    let rem_str = if rem < 10u64 { "0${rem}" } else { "${rem}" }
+    if hours > 0u64 {
+        let min_str = if mins < 10u64 { "0${mins}" } else { "${mins}" }
+        "${hours}:${min_str}:${rem_str}"
+    } else {
+        "${mins}:${rem_str}"
+    }
+}
+
+pub fn Track.display_duration(t: Track) -> str {
+    if t.duration_text is .Some(txt) {
+        if !txt.is_empty() {
+            return txt.clone()
+        }
+    }
+    if t.duration_secs is .Some(secs) {
+        return format_seconds(secs)
+    }
+    "--:--"
+}
+
+@derive(Eq, std.Json)
+pub struct BrowseSummary {
+    pub browse_id: str,
+    pub title: str,
+    pub subtitle: str = "",
+    pub thumbnail_url: Option<str> = Option<str>.None,
+    pub kind: BrowseKind = BrowseKind.Playlist,
+    pub playlist_id: Option<str> = Option<str>.None,
+}
+
+@derive(Eq, std.Json)
+pub enum ShelfItem {
+    TrackItem { track: Track },
+    BrowseItem { summary: BrowseSummary },
+}
+
+@derive(Eq, std.Json)
+pub struct HomeShelf {
+    pub title: str,
+    pub items: Vec<ShelfItem> = [],
+    pub is_grid: bool = false,
+}
+
+@derive(Eq, std.Json)
+pub struct SearchResults {
+    pub query: str,
+    pub tracks: Vec<Track> = [],
+    pub albums: Vec<BrowseSummary> = [],
+    pub artists: Vec<BrowseSummary> = [],
+    pub playlists: Vec<BrowseSummary> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct CollectionDetail {
+    pub browse_id: str,
+    pub playlist_id: Option<str> = Option<str>.None,
+    pub title: str,
+    pub subtitle: str = "",
+    pub description: str = "",
+    pub thumbnail_url: Option<str> = Option<str>.None,
+    pub kind: BrowseKind = BrowseKind.Playlist,
+    pub tracks: Vec<Track> = [],
+    pub is_editable: bool = false,
+}
+
+@derive(Eq, std.Json)
+pub struct ArtistPage {
+    pub browse_id: str,
+    pub name: str,
+    pub description: str = "",
+    pub subscribers: str = "",
+    pub thumbnail_url: Option<str> = Option<str>.None,
+    pub top_songs: Vec<Track> = [],
+    pub albums: Vec<BrowseSummary> = [],
+    pub singles: Vec<BrowseSummary> = [],
+    pub related_artists: Vec<BrowseSummary> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct LibraryData {
+    pub liked_tracks: Vec<Track> = [],
+    pub playlists: Vec<BrowseSummary> = [],
+    pub albums: Vec<BrowseSummary> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct HistoryEntry {
+    pub video_id: str,
+    pub title: str,
+    pub artist: str = "",
+    pub album: Option<str> = Option<str>.None,
+    pub duration_secs: Option<f64> = Option<f64>.None,
+    pub thumbnail_url: Option<str> = Option<str>.None,
+    pub played_at_unix: i64 = 0,
+    pub play_count: i64 = 1,
+}
+
+@derive(Eq, std.Json)
+pub struct AuthCredentials {
+    pub cookie: str,
+    pub auth_user: Option<str> = Option<str>.None,
+    pub account_name: Option<str> = Option<str>.None,
+    pub account_email: Option<str> = Option<str>.None,
+    pub account_handle: Option<str> = Option<str>.None,
+    pub avatar_url: Option<str> = Option<str>.None,
+}
+
+@derive(Eq, std.Json)
+pub struct AppSettings {
+    pub theme_id: str = "opencode",
+    pub mode: ThemeMode = ThemeMode.Dark,
+    pub eq: EqSettings = EqSettings {},
+    pub audio_quality: AudioQuality = AudioQuality.Best,
+    pub volume: f64 = 0.85,
+}
+
+@derive(Eq, std.Json)
+pub struct PlaybackSnapshot {
+    pub status: PlaybackStatus = PlaybackStatus.Stopped,
+    pub video_id: Option<str> = Option<str>.None,
+    pub position_secs: f64 = 0.0,
+    pub duration_secs: f64 = 0.0,
+    pub volume: f64 = 0.85,
+    pub muted: bool = false,
+    pub codec: Option<str> = Option<str>.None,
+    pub bitrate_kbps: Option<u64> = Option<u64>.None,
+    pub error: Option<str> = Option<str>.None,
+}
+
+pub struct CoreError {
+    pub message: str,
+    pub session_expired: bool = false,
+}

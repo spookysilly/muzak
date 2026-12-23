@@ -1,0 +1,26 @@
+namespace muzak;
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Noop,
+}
+
+@derive(Copy)
+pub struct AppState {
+    ready: bool = true,
+}
+
+fn draw(_s: AppState, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {})
+    v.col("root", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", "Muzak (Blood)", st)
+    }
+}
+
+fn on(mut _s: AppState, move _msg: Msg, mut _cmds: ui.Cmds<Msg>) {}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run("Muzak", 1240.0, 800.0, AppState {}, draw, on)
+    }
+}

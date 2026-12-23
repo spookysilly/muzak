@@ -1,0 +1,9 @@
+/// Synchronous lifetimes, displayed routes and request admission.
+Package {
+    name: "ui.authority"
+    caps: []
+    batches: [
+        Batch { name: "ui.authority", include: ["pkg/ui/authority/*.blood"], exclude: ["pkg/ui/authority/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/authority/*_tests.blood"] }
+    ]
+}

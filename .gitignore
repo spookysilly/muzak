@@ -1,17 +1,6 @@
 /target
 /dist
-**/*.rs.bk
+/.blood
+/bin
+*.dmg
 .DS_Store
-
-# iOS generated artifacts & XCFramework static libs
-/ios/Frameworks/
-/ios/Muzak.xcodeproj/
-/ios/build/
-/ios/DerivedData/
-*.xcuserstate
-
-# Local design & marketing assets
-/design/
-/marketing/
-
-
