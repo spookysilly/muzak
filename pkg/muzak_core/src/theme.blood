@@ -1,0 +1,220 @@
+namespace muzak_core;
+
+@derive(Copy, Eq)
+pub struct ThemeColors {
+    pub bg_app: u32 = 0x141416u32,
+    pub bg_stage: u32 = 0x1b1b1eu32,
+    pub bg_sidebar: u32 = 0x141416u32,
+    pub bg_card: u32 = 0x222226u32,
+    pub bg_card_hover: u32 = 0x2c2c31u32,
+    pub bg_player: u32 = 0x232327u32,
+    pub bg_input: u32 = 0x1f1f23u32,
+    pub border: u32 = 0x323238u32,
+    pub border_subtle: u32 = 0x26262cu32,
+    pub text_primary: u32 = 0xededf0u32,
+    pub text_secondary: u32 = 0xa0a0a8u32,
+    pub text_muted: u32 = 0x71717au32,
+    pub accent: u32 = 0xfc533au32,
+    pub accent_hover: u32 = 0xff6b54u32,
+    pub accent_text: u32 = 0xffffffu32,
+    pub danger: u32 = 0xef4444u32,
+    pub success: u32 = 0x4ade80u32,
+}
+
+@derive(Eq)
+pub struct ThemeEntry {
+    pub id: str,
+    pub name: str,
+    pub dark: ThemeColors = ThemeColors {},
+    pub light: ThemeColors = ThemeColors {},
+}
+
+priv fn opencode_light_colors() -> ThemeColors {
+    ThemeColors {
+        bg_app: 0xf2f2f2u32,
+        bg_stage: 0xffffffu32,
+        bg_sidebar: 0xf2f2f2u32,
+        bg_card: 0xf5f5f7u32,
+        bg_card_hover: 0xebebeeu32,
+        bg_player: 0xffffffu32,
+        bg_input: 0xeaeaeau32,
+        border: 0xd4d4d8u32,
+        border_subtle: 0xe6e6e9u32,
+        text_primary: 0x171717u32,
+        text_secondary: 0x52525bu32,
+        text_muted: 0x787882u32,
+        accent: 0xfc533au32,
+        accent_hover: 0xe5452du32,
+        accent_text: 0xffffffu32,
+        danger: 0xdc2626u32,
+        success: 0x16a34au32,
+    }
+}
+
+priv fn default_light_colors() -> ThemeColors {
+    ThemeColors {
+        bg_app: 0xf2f2f4u32,
+        bg_stage: 0xffffffu32,
+        bg_sidebar: 0xf2f2f4u32,
+        bg_card: 0xf5f5f8u32,
+        bg_card_hover: 0xeaeaf0u32,
+        bg_player: 0xffffffu32,
+        bg_input: 0xebebefu32,
+        border: 0xd4d4dcu32,
+        border_subtle: 0xe5e5ecu32,
+        text_primary: 0x17171au32,
+        text_secondary: 0x52525cu32,
+        text_muted: 0x767684u32,
+        accent: 0x3b82f6u32,
+        accent_hover: 0x2563ebu32,
+        accent_text: 0xffffffu32,
+        danger: 0xdc2626u32,
+        success: 0x16a34au32,
+    }
+}
+
+/// Curated themes: OpenCode, Default, and Tokyo Night.
+pub fn builtin_themes() -> Vec<ThemeEntry> {
+    [
+        ThemeEntry {
+            id: "opencode",
+            name: "OpenCode",
+            dark: ThemeColors {
+                bg_app: 0x131315u32,
+                bg_stage: 0x1c1c1fu32,
+                bg_sidebar: 0x131315u32,
+                bg_card: 0x252529u32,
+                bg_card_hover: 0x2f2f35u32,
+                bg_player: 0x27272bu32,
+                bg_input: 0x1f1f23u32,
+                border: 0x323238u32,
+                border_subtle: 0x26262cu32,
+                text_primary: 0xededf0u32,
+                text_secondary: 0xa0a0a8u32,
+                text_muted: 0x71717au32,
+                accent: 0xfc533au32,
+                accent_hover: 0xff6b54u32,
+                accent_text: 0xffffffu32,
+                danger: 0xf17471u32,
+                success: 0x4ade80u32,
+            },
+            light: opencode_light_colors(),
+        },
+        ThemeEntry {
+            id: "default",
+            name: "Default",
+            dark: ThemeColors {
+                bg_app: 0x131316u32,
+                bg_stage: 0x1c1c20u32,
+                bg_sidebar: 0x131316u32,
+                bg_card: 0x25252bu32,
+                bg_card_hover: 0x2f2f37u32,
+                bg_player: 0x27272eu32,
+                bg_input: 0x1f1f25u32,
+                border: 0x33333bu32,
+                border_subtle: 0x26262eu32,
+                text_primary: 0xeeeef2u32,
+                text_secondary: 0xa2a2aeu32,
+                text_muted: 0x72727eu32,
+                accent: 0x3b82f6u32,
+                accent_hover: 0x60a5fau32,
+                accent_text: 0xffffffu32,
+                danger: 0xef4444u32,
+                success: 0x4ade80u32,
+            },
+            light: default_light_colors(),
+        },
+        ThemeEntry {
+            id: "tokyo-night",
+            name: "Tokyo Night",
+            dark: ThemeColors {
+                bg_app: 0x16161eu32,
+                bg_stage: 0x1f212eu32,
+                bg_sidebar: 0x16161eu32,
+                bg_card: 0x282b3du32,
+                bg_card_hover: 0x32364cu32,
+                bg_player: 0x2a2e42u32,
+                bg_input: 0x222536u32,
+                border: 0x3b4261u32,
+                border_subtle: 0x292e42u32,
+                text_primary: 0xc0caf5u32,
+                text_secondary: 0xa9b1d6u32,
+                text_muted: 0x6b7499u32,
+                accent: 0x7aa2f7u32,
+                accent_hover: 0x89b4fau32,
+                accent_text: 0x15161eu32,
+                danger: 0xf7768eu32,
+                success: 0x9ece6au32,
+            },
+            light: ThemeColors {
+                bg_app: 0xd5d6dbu32,
+                bg_stage: 0xe6e7ecu32,
+                bg_sidebar: 0xd5d6dbu32,
+                bg_card: 0xf0f1f5u32,
+                bg_card_hover: 0xdcdfe8u32,
+                bg_player: 0xf5f6fau32,
+                bg_input: 0xebecf0u32,
+                border: 0xb4b8c8u32,
+                border_subtle: 0xc4c8dau32,
+                text_primary: 0x343b58u32,
+                text_secondary: 0x6172b0u32,
+                text_muted: 0x8990b3u32,
+                accent: 0x2e7de9u32,
+                accent_hover: 0x1b66c9u32,
+                accent_text: 0xffffffu32,
+                danger: 0xf52a65u32,
+                success: 0x587539u32,
+            },
+        },
+    ]
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        let lc = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(lc)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn canonical_theme_key(id: str) -> str {
+    let lower = ascii_lower_str(id.trim())
+    if lower == "oc-2" || lower == "opencode" {
+        "opencode"
+    } else if lower == "default" {
+        "default"
+    } else if lower == "tokyonight" || lower == "tokyo-night" {
+        "tokyo-night"
+    } else {
+        lower
+    }
+}
+
+pub fn load_themes() -> Vec<ThemeEntry> needs { std.sys.Fs } {
+    builtin_themes()
+}
+
+pub fn resolve_theme(themes: Vec<ThemeEntry>, theme_id: str, mode: ThemeMode) -> ThemeColors {
+    let want = canonical_theme_key(theme_id)
+    for entry in themes {
+        if canonical_theme_key(entry.id) == want {
+            return match mode {
+                .Dark => entry.dark,
+                .Light => entry.light,
+            }
+        }
+    }
+    if themes.len() > 0u64 {
+        match mode {
+            .Dark => themes[0u64].dark,
+            .Light => themes[0u64].light,
+        }
+    } else {
+        match mode {
+            .Dark => ThemeColors {},
+            .Light => opencode_light_colors(),
+        }
+    }
+}

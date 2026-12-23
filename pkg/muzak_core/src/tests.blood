@@ -1,0 +1,405 @@
+namespace muzak_core;
+
+// --- SHA-1, Cookie & SAPISIDHASH Tests ---
+
+test "sha1 standard FIPS 180-4 vectors" {
+    let empty = std.bytes.of_str("")
+    assert sha1_hex(empty.view_of()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+    let abc = std.bytes.of_str("abc")
+    assert sha1_hex(abc.view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+    let two_block = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert sha1_hex(two_block.view_of()) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+
+    let multi = std.bytes.of_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+    assert sha1_hex(multi.view_of()) == "a49b2446a02c645bf419f995b67091253a04a259"
+}
+
+test "cookie extraction and validation" {
+    let hdr = "Cookie: SID=abc; SAPISID=\"tok123/xyz\"; __Secure-3PAPISID=sec3p_val"
+    assert validate_cookie(hdr)
+    assert extract_cookie_value(hdr, "SAPISID") == .Some("tok123/xyz")
+    assert extract_cookie_value(hdr, "__Secure-3PAPISID") == .Some("sec3p_val")
+    assert extract_cookie_value(hdr, "MISSING") == Option<str>.None
+
+    assert validate_cookie("__Secure-3PAPISID=only_3p")
+    assert validate_cookie("__Secure-1PAPISID=only_1p")
+    assert !validate_cookie("SID=no_sapisid_here")
+    assert !validate_cookie("   ")
+    assert !validate_cookie("SAPISID=bad\x01ctrl")
+}
+
+test "sapisidhash header generation" {
+    let ts: i64 = 1700000000i64
+    let origin = "https://music.youtube.com"
+    let expected_input = std.bytes.of_str("1700000000 my_sapisid https://music.youtube.com")
+    let expected_digest = sha1_hex(expected_input.view_of())
+
+    let single = sapisidhash_header("SAPISID=my_sapisid", origin, ts)
+    assert single == .Some("SAPISIDHASH 1700000000_${expected_digest}")
+
+    let multi = sapisidhash_header(
+        "SAPISID=my_sapisid; __Secure-1PAPISID=p1; __Secure-3PAPISID=p3",
+        origin,
+        ts,
+    )
+    assert multi.is_some()
+    if multi is .Some(v) {
+        assert v.starts_with("SAPISIDHASH 1700000000_${expected_digest}")
+        assert v.contains("SAPISID1PHASH 1700000000_")
+        assert v.contains("SAPISID3PHASH 1700000000_")
+    }
+
+    assert sapisidhash_header("SID=only_sid", origin, ts) == Option<str>.None
+}
+
+// --- EQ Presets & Clamping Tests ---
+
+test "eq presets and clamping" {
+    let freqs = eq_band_freqs()
+    let labels = eq_band_labels()
+    assert freqs.len() == 10u64
+    assert labels.len() == 10u64
+    assert freqs[0u64] == 32.0
+    assert freqs[9u64] == 16000.0
+    assert labels[0u64] == "32"
+    assert labels[9u64] == "16K"
+
+    let presets = all_eq_presets()
+    assert presets.len() == 7u64
+
+    let bass = eq_preset_values(EqPreset.BassBoost)
+    assert bass.bands.len() == 10u64
+    assert bass.bands[0u64] == 5.5
+    assert bass.bands[1u64] == 6.0
+    assert eq_preset_label(EqPreset.BassBoost) == "Bass Boost"
+
+    let elec = eq_preset_values(EqPreset.Electronic)
+    assert elec.bands[4u64] == -1.5
+    assert elec.bands[8u64] == 4.0
+
+    let treble = eq_preset_values(EqPreset.TrebleBoost)
+    assert treble.bands[9u64] == 6.0
+
+    let bad = EqSettings {
+        enabled: true,
+        preset: EqPreset.Custom,
+        preamp_db: 25.0,
+        bands: [-20.0, 15.0, 3.5],
+    }
+    let clamped = clamp_eq(bad)
+    assert clamped.preamp_db == 12.0
+    assert clamped.bands.len() == 10u64
+    assert clamped.bands[0u64] == -12.0
+    assert clamped.bands[1u64] == 12.0
+    assert clamped.bands[2u64] == 3.5
+    assert clamped.bands[3u64] == 0.0
+    assert clamped.bands[9u64] == 0.0
+}
+
+// --- Theme Tests ---
+
+test "curated themes opencode default and tokyonight" {
+    let builtins = builtin_themes()
+    assert builtins.len() == 3u64
+    let oc = resolve_theme(builtins, "oc-2", ThemeMode.Dark)
+    assert oc.accent == 0xfc533au32
+    let def = resolve_theme(builtins, "default", ThemeMode.Dark)
+    assert def.accent == 0x3b82f6u32
+    let tn_dark = resolve_theme(builtins, "tokyonight", ThemeMode.Dark)
+    assert tn_dark.accent == 0x7aa2f7u32
+    let tn_light = resolve_theme(builtins, "TOKYO-NIGHT", ThemeMode.Light)
+    assert tn_light.accent == 0x2e7de9u32
+    let fb = resolve_theme(builtins, "nonexistent", ThemeMode.Dark)
+    assert fb.accent == 0xfc533au32
+
+    provide { std.sys.MemFs() } {
+        let loaded = load_themes()
+        assert loaded.len() == 3u64
+    }
+}
+
+// --- Paths, Settings & Auth Roundtrip Tests ---
+
+test "paths settings and auth roundtrip" {
+    provide { std.sys.Env.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert config_dir() == "/home/tester/.config/youtube-rune"
+        assert cache_dir() == "/home/tester/.cache/youtube-rune"
+        assert auth_path() == "/home/tester/.config/youtube-rune/auth.json"
+        assert settings_path() == "/home/tester/.config/youtube-rune/settings.json"
+        assert history_db_path() == "/home/tester/.config/youtube-rune/history.db"
+        assert control_sock_path() == "/home/tester/.config/youtube-rune/control.sock"
+        assert webkit_data_dir() == "/home/tester/.config/youtube-rune/webkit-linux"
+
+        // Default settings when file absent
+        let def = load_settings()
+        assert def.theme_id == "opencode"
+        assert def.volume == 0.85
+        assert def.eq.bands.len() == 10u64
+
+        // Save and reload settings
+        let custom = AppSettings {
+            theme_id: "catppuccin",
+            mode: ThemeMode.Light,
+            eq: eq_preset_values(EqPreset.Vocal),
+            audio_quality: AudioQuality.High,
+            volume: 0.65,
+        }
+        save_settings(custom)?
+        let reloaded = load_settings()
+        assert reloaded.theme_id == "catppuccin"
+        assert reloaded.mode == ThemeMode.Light
+        assert reloaded.audio_quality == AudioQuality.High
+        assert reloaded.volume == 0.65
+        assert reloaded.eq.bands[5u64] == 3.5
+
+        // Auth roundtrip and clear
+        assert load_auth().is_none()
+        let creds = AuthCredentials {
+            cookie: "Cookie: SAPISID=abc123; __Secure-3PAPISID=def456",
+            auth_user: .Some(" 1 "),
+            account_name: .Some("Listener"),
+            account_email: .Some("listener@example.com"),
+            account_handle: .Some("@listener"),
+            avatar_url: .Some("https://example.com/a.jpg"),
+        }
+        save_auth(creds)?
+        let loaded_auth = load_auth()
+        assert loaded_auth is .Some(_)
+        if loaded_auth is .Some(a) {
+            assert a.cookie == "SAPISID=abc123; __Secure-3PAPISID=def456"
+            assert a.auth_user == .Some("1")
+            assert a.account_name == .Some("Listener")
+            assert a.account_email == .Some("listener@example.com")
+        }
+
+        clear_auth()?
+        clear_auth()?
+        assert load_auth().is_none()
+    }
+}
+
+// --- bsqlite History Roundtrip Tests ---
+
+test "bsqlite history record query dedupe and clear" {
+    provide { std.sys.Env.Test, std.sys.MemFs() } {
+        let db_path = "/tmp/test-history/history.db"
+
+        let empty = recent_history_at(db_path, 10u64)?
+        assert empty.is_empty()
+
+        let t1 = Track {
+            video_id: "vid1",
+            title: "First Track",
+            artist: "Artist A",
+            album: .Some("Album One"),
+            duration_secs: .Some(210.0),
+            thumbnail_url: .Some("https://img.example/1.jpg"),
+        }
+        let t2 = Track {
+            video_id: "vid2",
+            title: "Second Track",
+            artist: "Artist B",
+            duration_secs: .Some(185.5),
+        }
+
+        record_play_at(db_path, t1.clone(), 1000i64)?
+        record_play_at(db_path, t2, 2000i64)?
+        record_play_at(db_path, t1, 3000i64)?
+
+        let rows = recent_history_at(db_path, 10u64)?
+        assert rows.len() == 2u64
+        assert rows[0u64].video_id == "vid1"
+        assert rows[0u64].play_count == 2i64
+        assert rows[0u64].played_at_unix == 3000i64
+        assert rows[0u64].album == .Some("Album One")
+        assert rows[1u64].video_id == "vid2"
+        assert rows[1u64].play_count == 1i64
+
+        let limited = recent_history_at(db_path, 1u64)?
+        assert limited.len() == 1u64
+        assert limited[0u64].video_id == "vid1"
+
+        clear_history_at(db_path)?
+        let after = recent_history_at(db_path, 10u64)?
+        assert after.is_empty()
+    }
+}
+
+// --- InnerTube JSON Parser Fixture Tests ---
+
+test "innertube parse home shelves fixture" {
+    let raw = "{\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicCarouselShelfRenderer\":{\"header\":{\"musicCarouselShelfBasicHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"Quick picks\"}]}}},\"contents\":[{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"dQw4w9WgXcQ\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Never Gonna Give You Up\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Rick Astley\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UC_rick\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"3:33\"}]}}}],\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/small.jpg\",\"width\":60,\"height\":60},{\"url\":\"https://i.ytimg.com/large.jpg\",\"width\":544,\"height\":544}]}}}}}]}},{\"musicCarouselShelfRenderer\":{\"header\":{\"musicCarouselShelfBasicHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"Mixed for you\"}]}}},\"contents\":[{\"musicTwoRowItemRenderer\":{\"title\":{\"runs\":[{\"text\":\"Chill Mix\"}]},\"subtitle\":{\"runs\":[{\"text\":\"Playlist • YouTube Music\"}]},\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"VLPL_chill\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_PLAYLIST\"}}}}}}]}}]}}}}]}}}"
+    let doc = std.json.Value.parse(raw)?
+    let shelves = parse_home_shelves(doc)
+    assert shelves.len() == 2u64
+    assert shelves[0u64].title == "Quick picks"
+    assert !shelves[0u64].is_grid
+    assert shelves[0u64].items.len() == 1u64
+    if shelves[0u64].items[0u64] is .TrackItem { track } {
+        assert track.video_id == "dQw4w9WgXcQ"
+        assert track.title == "Never Gonna Give You Up"
+        assert track.artist == "Rick Astley"
+        assert track.artist_browse_id == .Some("UC_rick")
+        assert track.duration_text == .Some("3:33")
+        assert track.duration_secs == .Some(213.0)
+        assert track.thumbnail_url == .Some("https://i.ytimg.com/large.jpg")
+    } else {
+        assert false
+    }
+
+    assert shelves[1u64].title == "Mixed for you"
+    assert shelves[1u64].is_grid
+    if shelves[1u64].items[0u64] is .BrowseItem { summary } {
+        assert summary.browse_id == "VLPL_chill"
+        assert summary.playlist_id == .Some("PL_chill")
+        assert summary.kind == BrowseKind.Playlist
+    } else {
+        assert false
+    }
+}
+
+test "innertube parse search collection artist up_next and account fixtures" {
+    // Search fixture
+    let search_raw = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicCardShelfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Daft Punk\"}]},\"subtitle\":{\"runs\":[{\"text\":\"Artist\"}]},\"onTap\":{\"browseEndpoint\":{\"browseId\":\"MPLAUC_daft\",\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}}},{\"musicShelfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Songs\"}]},\"contents\":[{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"vid_around\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Around the World\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Daft Punk\"},{\"text\":\" • \"},{\"text\":\"Homework\"},{\"text\":\" • \"},{\"text\":\"7:09\"}]}}}]}}]}}]}}}}]}}}"
+    let sdoc = std.json.Value.parse(search_raw)?
+    let sr = parse_search_response("daft punk", sdoc)
+    assert sr.query == "daft punk"
+    assert sr.artists.len() == 1u64
+    assert sr.artists[0u64].browse_id == "UC_daft"
+    assert sr.tracks.len() == 1u64
+    assert sr.tracks[0u64].video_id == "vid_around"
+    assert sr.tracks[0u64].album == .Some("Homework")
+    assert sr.tracks[0u64].duration_secs == .Some(429.0)
+
+    // Collection fixture (editable playlist with setVideoId)
+    let col_raw = "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicEditablePlaylistDetailHeaderRenderer\":{\"header\":{\"musicResponsiveHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"My Favs\"}]},\"subtitle\":{\"runs\":[{\"text\":\"Playlist • 2026\"}]}}}}}]}}}}],\"secondaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"musicPlaylistShelfRenderer\":{\"contents\":[{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"v_1\",\"playlistSetVideoId\":\"sv_99\"},\"likeStatus\":\"LIKE\",\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Track One\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Artist One\"}]}}}]}}]}}]}}}}}"
+    let cdoc = std.json.Value.parse(col_raw)?
+    let col = parse_collection_response("VLPL_mine", cdoc)
+    assert col.title == "My Favs"
+    assert col.playlist_id == .Some("PL_mine")
+    assert col.is_editable
+    assert col.tracks.len() == 1u64
+    assert col.tracks[0u64].set_video_id == .Some("sv_99")
+    assert col.tracks[0u64].is_liked
+
+    // Artist fixture
+    let art_raw = "{\"header\":{\"musicImmersiveHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"Boards of Canada\"}]},\"description\":{\"runs\":[{\"text\":\"Scottish duo\"}]},\"subscriptionButton\":{\"subscribeButtonRenderer\":{\"longSubscriberCountText\":{\"runs\":[{\"text\":\"500K subscribers\"}]}}}}},\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicShelfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Songs\"}]},\"contents\":[{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"boc_1\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Roygbiv\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"2:31\"}]}}}]}}]}},{\"musicCarouselShelfRenderer\":{\"header\":{\"musicCarouselShelfBasicHeaderRenderer\":{\"title\":{\"runs\":[{\"text\":\"Albums\"}]}}},\"contents\":[{\"musicTwoRowItemRenderer\":{\"title\":{\"runs\":[{\"text\":\"Music Has the Right to Children\"}]},\"subtitle\":{\"runs\":[{\"text\":\"Album • 1998\"}]},\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"MPREb_mhtrtc\"}}}}]}}]}}}}]}}}"
+    let adoc = std.json.Value.parse(art_raw)?
+    let artist = parse_artist_response("UC_boc", adoc)
+    assert artist.name == "Boards of Canada"
+    assert artist.description == "Scottish duo"
+    assert artist.subscribers == "500K subscribers"
+    assert artist.top_songs.len() == 1u64
+    assert artist.top_songs[0u64].artist == "Boards of Canada"
+    assert artist.albums.len() == 1u64
+    assert artist.albums[0u64].browse_id == "MPREb_mhtrtc"
+
+    // Up Next fixture
+    let next_raw = "{\"contents\":{\"singleColumnMusicWatchNextResultsRenderer\":{\"tabbedRenderer\":{\"watchNextTabbedResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"musicQueueRenderer\":{\"content\":{\"playlistPanelRenderer\":{\"contents\":[{\"playlistPanelVideoRenderer\":{\"videoId\":\"q1\",\"title\":{\"runs\":[{\"text\":\"Queue Song\"}]},\"shortBylineText\":{\"runs\":[{\"text\":\"Q Artist\"}]},\"lengthText\":{\"runs\":[{\"text\":\"4:00\"}]}}}]}}}}}}]}}}}}"
+    let ndoc = std.json.Value.parse(next_raw)?
+    let queue = parse_up_next_response(ndoc, "RDAMVMq1")
+    assert queue.len() == 1u64
+    assert queue[0u64].video_id == "q1"
+    assert queue[0u64].artist == "Q Artist"
+    assert queue[0u64].duration_secs == .Some(240.0)
+
+    // Account info fixture
+    let acc_raw = "{\"actions\":[{\"openPopupAction\":{\"popup\":{\"multiPageMenuRenderer\":{\"header\":{\"activeAccountHeaderRenderer\":{\"accountName\":{\"runs\":[{\"text\":\"Chaz\"}]},\"email\":{\"runs\":[{\"text\":\"chaz@example.com\"}]},\"channelHandle\":{\"runs\":[{\"text\":\"@chaz\"}]},\"accountPhoto\":{\"thumbnails\":[{\"url\":\"https://lh3.example/p.jpg\",\"width\":88,\"height\":88}]}}}}}}}]}"
+    let acc_doc = std.json.Value.parse(acc_raw)?
+    let updated = parse_account_info(acc_doc, AuthCredentials { cookie: "SAPISID=abc" })
+    assert updated.account_name == .Some("Chaz")
+    assert updated.account_email == .Some("chaz@example.com")
+    assert updated.account_handle == .Some("@chaz")
+    assert updated.avatar_url == .Some("https://lh3.example/p.jpg")
+
+    // Logged-out detection
+    let lo1 = std.json.Value.parse("{\"responseContext\":{\"mainAppWebResponseContext\":{\"loggedOut\":true}}}")?
+    assert is_response_logged_out(lo1)
+    let lo2 = std.json.Value.parse("{\"responseContext\":{\"serviceTrackingParams\":[{\"service\":\"GFEEDBACK\",\"params\":[{\"key\":\"logged_in\",\"value\":\"0\"}]}]}}")?
+    assert is_response_logged_out(lo2)
+    let li = std.json.Value.parse("{\"responseContext\":{\"serviceTrackingParams\":[{\"service\":\"GFEEDBACK\",\"params\":[{\"key\":\"logged_in\",\"value\":\"1\"}]}]}}")?
+    assert !is_response_logged_out(li)
+}
+
+test "innertube client stub handles 401 session expiry and playlist create" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/youtubei/v1/browse", 401u16, "{\"error\":\"unauthorized\"}")
+        http.ClientStubCtrl.on_post("/youtubei/v1/playlist/create", 200u16, "{\"playlistId\":\"PL_created_42\"}")
+        http.ClientStubCtrl.on_post("/youtubei/v1/browse/edit_playlist", 200u16, "{\"status\":\"STATUS_SUCCEEDED\"}")
+        http.ClientStubCtrl.on_post("/youtubei/v1/playlist/delete", 200u16, "{\"status\":\"STATUS_SUCCEEDED\"}")
+        http.ClientStubCtrl.on_post("/youtubei/v1/like/like", 200u16, "{}")
+        http.ClientStubCtrl.on_post("/youtubei/v1/like/removelike", 403u16, "{\"error\":\"forbidden\"}")
+        http.ClientStubCtrl.on_post("/youtubei/v1/account/account_menu", 200u16, "{\"actions\":[{\"openPopupAction\":{\"popup\":{\"multiPageMenuRenderer\":{\"header\":{\"activeAccountHeaderRenderer\":{\"accountName\":{\"runs\":[{\"text\":\"Test User\"}]},\"email\":{\"runs\":[{\"text\":\"u@example.com\"}]}}}}}}}]}")
+        http.ClientStubCtrl.on_post("/youtubei/v1/next", 200u16, "{\"contents\":{\"singleColumnMusicWatchNextResultsRenderer\":{\"tabbedRenderer\":{\"watchNextTabbedResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"musicQueueRenderer\":{\"content\":{\"playlistPanelRenderer\":{\"contents\":[{\"playlistPanelVideoRenderer\":{\"videoId\":\"n1\",\"title\":{\"runs\":[{\"text\":\"Next Song\"}]},\"shortBylineText\":{\"runs\":[{\"text\":\"Next Artist\"}]}}}]}}}}}}]}}}}}")
+
+        let authed = YtmClient.new(.Some(AuthCredentials { cookie: "SAPISID=test_val" }))
+        let expired_401 = try {
+            let _ = authed.fetch_home()?
+            false
+        } catch {
+            CoreError { session_expired, .. } => session_expired,
+        }
+        assert expired_401
+
+        let expired_403 = try {
+            authed.rate_track("v1", false)?
+            false
+        } catch {
+            CoreError { session_expired, .. } => session_expired,
+        }
+        assert expired_403
+
+        authed.rate_track("v1", true)?
+        let pid = authed.create_playlist("Roadtrip", "Good tunes", PlaylistPrivacy.Private, ["v1"])?
+        assert pid == "PL_created_42"
+        authed.add_to_playlist(pid.clone(), "v2")?
+        authed.remove_from_playlist(pid.clone(), "v2", "sv_2")?
+        authed.delete_playlist(pid)?
+
+        let info = authed.fetch_account_info()?
+        assert info.account_name == .Some("Test User")
+        assert info.account_email == .Some("u@example.com")
+
+        let up_next = authed.fetch_up_next("n1", Option<str>.None)?
+        assert up_next.len() == 1u64
+        assert up_next[0u64].video_id == "n1"
+    }
+}
+
+test "innertube logged out response flags session_expired only for authed client" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/youtubei/v1/search", 200u16, "{\"responseContext\":{\"mainAppWebResponseContext\":{\"loggedOut\":true}}}")
+
+        let authed = YtmClient.new(.Some(AuthCredentials { cookie: "SAPISID=test_val" }))
+        let expired = try {
+            let _ = authed.search("radiohead", SearchFilter.Songs)?
+            false
+        } catch {
+            CoreError { session_expired, .. } => session_expired,
+        }
+        assert expired
+
+        let guest = YtmClient.new(Option<AuthCredentials>.None)
+        let res = guest.search("radiohead", SearchFilter.Songs)?
+        assert res.query == "radiohead"
+    }
+}
+
+test "bsqlite history roundtrip on real host tempdir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("muzak-core-hist-")?
+        defer { let _ = try dir.close() }
+        let db_path = std.path.join(dir.path(), "history.db")
+
+        record_play_at(db_path, Track { video_id: "real1", title: "Real Song", artist: "Real Artist" }, 5000i64)?
+        let rows = recent_history_at(db_path, 5u64)?
+        assert rows.len() == 1u64
+        assert rows[0u64].video_id == "real1"
+        assert rows[0u64].play_count == 1i64
+        clear_history_at(db_path)?
+        assert recent_history_at(db_path, 5u64)?.is_empty()
+    }
+}

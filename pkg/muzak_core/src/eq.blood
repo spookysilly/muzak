@@ -1,0 +1,84 @@
+namespace muzak_core;
+
+pub const EQ_BAND_COUNT: u64 = 10u64;
+pub const EQ_MIN_DB: f64 = -12.0;
+pub const EQ_MAX_DB: f64 = 12.0;
+
+pub fn eq_band_freqs() -> Vec<f64> {
+    [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+}
+
+pub fn eq_band_labels() -> Vec<str> {
+    ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
+}
+
+pub fn eq_preset_values(preset: EqPreset) -> EqSettings {
+    let bands: Vec<f64> = match preset {
+        .Flat => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        .BassBoost => [5.5, 6.0, 4.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.5],
+        .Electronic => [4.5, 3.5, 1.5, 0.0, -1.5, 1.0, 2.5, 3.5, 4.0, 3.0],
+        .Vocal => [-2.0, -1.5, -0.5, 1.5, 3.0, 3.5, 3.0, 1.5, 0.5, -0.5],
+        .Acoustic => [2.0, 1.5, 1.0, 0.5, 1.5, 1.5, 2.0, 2.5, 2.0, 1.0],
+        .LateNight => [2.5, 2.0, 1.0, 0.0, -0.5, -0.5, 0.0, -1.0, -2.0, -3.0],
+        .TrebleBoost => [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 2.5, 4.0, 5.5, 6.0],
+        .Custom => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    EqSettings {
+        enabled: true,
+        preset: preset,
+        preamp_db: 0.0,
+        bands: bands,
+    }
+}
+
+pub fn eq_preset_label(preset: EqPreset) -> str {
+    match preset {
+        .Flat => "Flat",
+        .BassBoost => "Bass Boost",
+        .Electronic => "Electronic",
+        .Vocal => "Vocal",
+        .Acoustic => "Acoustic",
+        .LateNight => "Late Night",
+        .TrebleBoost => "Treble Boost",
+        .Custom => "Custom",
+    }
+}
+
+pub fn all_eq_presets() -> Vec<EqPreset> {
+    [
+        EqPreset.Flat,
+        EqPreset.BassBoost,
+        EqPreset.Electronic,
+        EqPreset.Vocal,
+        EqPreset.Acoustic,
+        EqPreset.LateNight,
+        EqPreset.TrebleBoost,
+    ]
+}
+
+priv fn clamp_db(val: f64) -> f64 {
+    if val != val {
+        return 0.0
+    }
+    if val < EQ_MIN_DB {
+        EQ_MIN_DB
+    } else if val > EQ_MAX_DB {
+        EQ_MAX_DB
+    } else {
+        val
+    }
+}
+
+pub fn clamp_eq(eq: EqSettings) -> EqSettings {
+    let out_bands: Vec<f64> = Vec.with_capacity<f64>(EQ_BAND_COUNT)
+    for i in 0u64..EQ_BAND_COUNT {
+        let raw = if i < eq.bands.len() { eq.bands[i] } else { 0.0 }
+        out_bands.push(clamp_db(raw))
+    }
+    EqSettings {
+        enabled: eq.enabled,
+        preset: eq.preset,
+        preamp_db: clamp_db(eq.preamp_db),
+        bands: out_bands,
+    }
+}

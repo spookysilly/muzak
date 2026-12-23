@@ -1,0 +1,11 @@
+/// `ui.inbox`: pure-Blood, renderer-free generational ticket table for async host completions.
+/// Provides bounded reservation, single-winner terminal completion/cancellation, endpoint
+/// shutdown, and a `TestTier.Pure` `Inbox.Memory` layer.
+Package {
+    name: "ui.inbox"
+    caps: []
+    batches: [
+        Batch { name: "ui.inbox", include: ["pkg/ui/inbox/*.blood"], exclude: ["pkg/ui/inbox/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/inbox/*_tests.blood"] }
+    ]
+}

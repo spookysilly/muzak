@@ -1,0 +1,513 @@
+namespace muzak_audio;
+
+pub extern service LinuxProc {
+    fn spawn(exe_path: [u8], debug_stderr: u64) -> u64 = "muzak_linux_proc_spawn";
+    fn write_line(handle: u64, data: [u8]) -> i64 = "muzak_linux_proc_write_line";
+    fn read_line(handle: u64, mut out_buf: [u8], wait_ms: i64) -> i64 = "muzak_linux_proc_read_line";
+    fn close(handle: u64) = "muzak_linux_proc_close";
+}
+
+// Internal mockable backend service so unit tests can substitute a fake process
+// layer while keeping `pub extern service LinuxProc` and all public signatures intact.
+service ProcBackend {
+    fn spawn(exe_path: [u8], debug_stderr: u64) -> u64;
+    fn write_line(handle: u64, data: [u8]) -> i64;
+    fn read_line(handle: u64, mut out_buf: [u8], wait_ms: i64) -> i64;
+    fn close(handle: u64);
+}
+
+layer RealProcBackend: ProcBackend needs { LinuxProc } {
+    fn spawn(exe_path: [u8], debug_stderr: u64) -> u64 {
+        LinuxProc.spawn(exe_path, debug_stderr)
+    }
+    fn write_line(handle: u64, data: [u8]) -> i64 {
+        LinuxProc.write_line(handle, data)
+    }
+    fn read_line(handle: u64, mut out_buf: [u8], wait_ms: i64) -> i64 {
+        LinuxProc.read_line(handle, mut out_buf, wait_ms)
+    }
+    fn close(handle: u64) {
+        LinuxProc.close(handle)
+    }
+}
+
+@derive(Eq)
+pub enum AudioEvent {
+    StateUpdate { snapshot: muzak_core.PlaybackSnapshot },
+    TrackEnded { video_id: str },
+    Error { message: str },
+    CookiesUpdated { cookie: str },
+}
+
+pub struct AudioEngine {
+    pub handle: u64 = 0u64,
+    pub snap: muzak_core.PlaybackSnapshot = muzak_core.PlaybackSnapshot {},
+    pub generation: u64 = 0u64,
+    pub eq: muzak_core.EqSettings = muzak_core.EqSettings {},
+}
+
+pub fn AudioEngine.new() -> AudioEngine {
+    AudioEngine {}
+}
+
+pub fn AudioEngine.is_running(eng: AudioEngine) -> bool {
+    eng.handle != 0u64
+}
+
+pub fn AudioEngine.snapshot(eng: AudioEngine) -> muzak_core.PlaybackSnapshot {
+    eng.snap.clone()
+}
+
+// --- Internal backend-agnostic engine operations ---
+
+fn send_cmd_backend(eng: AudioEngine, json_line: str) -> bool needs { ProcBackend } {
+    if eng.handle == 0u64 {
+        return false
+    }
+    let rc = ProcBackend.write_line(eng.handle, json_line)
+    rc >= 0i64
+}
+
+fn shutdown_backend(mut eng: AudioEngine) needs { ProcBackend } {
+    if eng.handle != 0u64 {
+        let _ = ProcBackend.write_line(eng.handle, cmd_shutdown_json())
+        ProcBackend.close(eng.handle)
+        eng.handle = 0u64
+    }
+    eng.snap.status = muzak_core.PlaybackStatus.Stopped
+    eng.snap.video_id = Option<str>.None
+    eng.snap.position_secs = 0.0
+    eng.snap.duration_secs = 0.0
+    eng.snap.codec = Option<str>.None
+    eng.snap.bitrate_kbps = Option<u64>.None
+    eng.snap.error = Option<str>.None
+}
+
+fn start_backend(
+    mut eng: AudioEngine,
+    helper_path: str,
+    data_dir: str,
+    guard_js: str,
+    controller_js: str,
+    cookie: Option<str>,
+    debug_stderr: u64,
+) -> bool needs { ProcBackend } {
+    if eng.handle != 0u64 {
+        shutdown_backend(mut eng)
+    }
+    let trimmed_path = helper_path.trim()
+    if trimmed_path.is_empty() {
+        return false
+    }
+    let handle = ProcBackend.spawn(trimmed_path, debug_stderr)
+    if handle == 0u64 {
+        return false
+    }
+    eng.handle = handle
+    let init_json = cmd_init_json(
+        muzak_core.client_user_agent(),
+        data_dir,
+        guard_js,
+        controller_js,
+        cookie,
+    )
+    if ProcBackend.write_line(handle, init_json) < 0i64 {
+        ProcBackend.close(handle)
+        eng.handle = 0u64
+        return false
+    }
+    if cookie is .Some(raw_cookie) {
+        let clean = sanitize_cookie_header(raw_cookie)
+        if !clean.is_empty() {
+            let seed_json = cmd_seed_cookies_json(clean, false)
+            if ProcBackend.write_line(handle, seed_json) < 0i64 {
+                ProcBackend.close(handle)
+                eng.handle = 0u64
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
+    }
+}
+
+fn discover_helper_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("MUZAK_WEBKIT_HELPER") is .Some(env_path) {
+        let p = env_path.trim()
+        if !p.is_empty() && path_exists(p) {
+            return .Some(p)
+        }
+    }
+    let candidates: Vec<str> = [
+        "./bin/muzak-webkit-helper",
+        "/home/chaz/Projects/muzak/bin/muzak-webkit-helper",
+        "/home/chaz/.local/bin/muzak-webkit-helper",
+    ]
+    for p in candidates {
+        if path_exists(p) {
+            return .Some(p.clone())
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            let home_bin = "${h}/.local/bin/muzak-webkit-helper"
+            if path_exists(home_bin) {
+                return .Some(home_bin)
+            }
+        }
+    }
+    Option<str>.None
+}
+
+fn discover_csrc_scripts() -> Option<(str, str)> needs { std.sys.Fs } {
+    let dirs: Vec<str> = [
+        "./pkg/muzak_audio/csrc",
+        "/home/chaz/Projects/muzak/pkg/muzak_audio/csrc",
+    ]
+    for dir in dirs {
+        let guard_path = "${dir}/webkit_media_session_guard.js"
+        let ctrl_path = "${dir}/webkit_controller.js"
+        if read_text_opt(guard_path) is .Some(guard_js) {
+            if read_text_opt(ctrl_path) is .Some(ctrl_js) {
+                return .Some((guard_js, ctrl_js))
+            }
+        }
+    }
+    Option<(str, str)>.None
+}
+
+fn start_default_backend(
+    mut eng: AudioEngine,
+    cookie: Option<str>,
+) -> bool needs { ProcBackend, std.sys.Fs, std.sys.Env } {
+    let .Some(helper_path) = discover_helper_path() else {
+        return false
+    }
+    let .Some(scripts) = discover_csrc_scripts() else {
+        return false
+    }
+    let data_dir = muzak_core.webkit_data_dir()
+    let debug_stderr = if std.sys.Env.var("MUZAK_WEBKIT_DEBUG") is .Some(v) {
+        let tv = v.trim()
+        if tv == "1" || tv == "true" || tv == "TRUE" { 1u64 } else { 0u64 }
+    } else {
+        0u64
+    }
+    start_backend(
+        mut eng,
+        helper_path,
+        data_dir,
+        scripts.0,
+        scripts.1,
+        cookie,
+        debug_stderr,
+    )
+}
+
+fn seed_cookies_backend(mut eng: AudioEngine, cookie: str) -> bool needs { ProcBackend } {
+    if eng.handle == 0u64 {
+        return false
+    }
+    let clean = sanitize_cookie_header(cookie)
+    if clean.is_empty() {
+        return false
+    }
+    send_cmd_backend(eng, cmd_seed_cookies_json(clean, true))
+}
+
+fn prebuffer_backend(mut eng: AudioEngine, video_id: str) -> bool needs { ProcBackend } {
+    if eng.handle == 0u64 {
+        return false
+    }
+    let vid = video_id.trim()
+    if !is_valid_video_id(vid) {
+        return false
+    }
+    send_cmd_backend(eng, cmd_prebuffer_json(vid))
+}
+
+fn load_and_play_backend(
+    mut eng: AudioEngine,
+    video_id: str,
+    _title: str,
+    _artist: str,
+) -> bool needs { ProcBackend } {
+    if eng.handle == 0u64 {
+        return false
+    }
+    let vid = video_id.trim()
+    if !is_valid_video_id(vid) {
+        eng.snap.status = muzak_core.PlaybackStatus.Error
+        eng.snap.error = .Some("Invalid video ID")
+        return false
+    }
+    eng.generation = eng.generation + 1u64
+    eng.snap.volume = clamp_volume(eng.snap.volume)
+    let cmd = cmd_load_and_play_json(
+        eng.generation,
+        vid,
+        eng.snap.volume,
+        eng.snap.muted,
+        eng.eq,
+    )
+    if !send_cmd_backend(eng, cmd) {
+        return false
+    }
+    eng.snap.status = muzak_core.PlaybackStatus.Buffering
+    eng.snap.video_id = .Some(vid)
+    eng.snap.position_secs = 0.0
+    eng.snap.duration_secs = 0.0
+    eng.snap.codec = Option<str>.None
+    eng.snap.bitrate_kbps = Option<u64>.None
+    eng.snap.error = Option<str>.None
+    true
+}
+
+fn play_backend(mut eng: AudioEngine) -> bool needs { ProcBackend } {
+    if !send_cmd_backend(eng, cmd_play_json()) {
+        return false
+    }
+    if eng.snap.video_id.is_some() && eng.snap.status is .Paused {
+        eng.snap.status = muzak_core.PlaybackStatus.Playing
+    }
+    true
+}
+
+fn pause_backend(mut eng: AudioEngine) -> bool needs { ProcBackend } {
+    if !send_cmd_backend(eng, cmd_pause_json()) {
+        return false
+    }
+    if eng.snap.video_id.is_some() && (eng.snap.status is .Playing | .Buffering) {
+        eng.snap.status = muzak_core.PlaybackStatus.Paused
+    }
+    true
+}
+
+fn stop_backend(mut eng: AudioEngine) -> bool needs { ProcBackend } {
+    if !send_cmd_backend(eng, cmd_stop_json()) {
+        return false
+    }
+    eng.snap.status = muzak_core.PlaybackStatus.Stopped
+    eng.snap.video_id = Option<str>.None
+    eng.snap.position_secs = 0.0
+    eng.snap.duration_secs = 0.0
+    eng.snap.codec = Option<str>.None
+    eng.snap.bitrate_kbps = Option<u64>.None
+    eng.snap.error = Option<str>.None
+    true
+}
+
+fn seek_backend(mut eng: AudioEngine, position_secs: f64) -> bool needs { ProcBackend } {
+    if eng.handle == 0u64 {
+        return false
+    }
+    let pos = sanitize_non_negative_secs(position_secs)
+    if !send_cmd_backend(eng, cmd_seek_json(pos)) {
+        return false
+    }
+    eng.snap.position_secs = pos
+    true
+}
+
+fn set_volume_backend(mut eng: AudioEngine, volume: f64) -> bool needs { ProcBackend } {
+    let vol = clamp_volume(volume)
+    eng.snap.volume = vol
+    send_cmd_backend(eng, cmd_set_volume_json(vol))
+}
+
+fn set_muted_backend(mut eng: AudioEngine, muted: bool) -> bool needs { ProcBackend } {
+    eng.snap.muted = muted
+    send_cmd_backend(eng, cmd_set_muted_json(muted))
+}
+
+fn set_eq_backend(mut eng: AudioEngine, eq: muzak_core.EqSettings) -> bool needs { ProcBackend } {
+    eng.eq = eq.clone()
+    send_cmd_backend(eng, cmd_set_eq_json(eq))
+}
+
+fn poll_events_backend(mut eng: AudioEngine, wait_ms: i64) -> Vec<AudioEvent> needs { ProcBackend } {
+    let events: Vec<AudioEvent> = []
+    if eng.handle == 0u64 {
+        return events
+    }
+    let buf_cap = 65536u64
+    let buf = std.bytes.Bytes.zeroed(buf_cap)
+    let first_wait = if wait_ms < 0i64 { 0i64 } else { wait_ms }
+
+    loop (cur_wait: i64 = first_wait) {
+        let n = ProcBackend.read_line(eng.handle, mut buf.slice_mut(0u64, buf_cap), cur_wait)
+        if n < 0i64 {
+            ProcBackend.close(eng.handle)
+            eng.handle = 0u64
+            eng.snap.status = muzak_core.PlaybackStatus.Stopped
+            break
+        }
+        if n == 0i64 {
+            break
+        }
+        let line = std.text.from_utf8_lossy(buf.view_range(0u64, n.to_u64()))
+        if parse_helper_event_with_defaults(line, eng.snap.volume, eng.snap.muted) is .Some(ev) {
+            match ev {
+                .StateUpdate { snapshot } => {
+                    eng.snap = snapshot.clone()
+                },
+                .TrackEnded { video_id } => {
+                    eng.snap.status = muzak_core.PlaybackStatus.Ended
+                    if !video_id.is_empty() {
+                        eng.snap.video_id = .Some(video_id.clone())
+                    }
+                    if eng.snap.duration_secs > 0.0 {
+                        eng.snap.position_secs = eng.snap.duration_secs
+                    }
+                },
+                .Error { message } => {
+                    eng.snap.status = muzak_core.PlaybackStatus.Error
+                    eng.snap.error = .Some(message.clone())
+                },
+                .CookiesUpdated { .. } => {},
+            }
+            events.push(move ev)
+        }
+        continue(0i64)
+    }
+
+    events
+}
+
+// --- Public AudioEngine API (over LinuxProc FFI) ---
+
+pub fn AudioEngine.start(
+    mut eng: AudioEngine,
+    helper_path: str,
+    data_dir: str,
+    guard_js: str,
+    controller_js: str,
+    cookie: Option<str>,
+) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        start_backend(mut eng, helper_path, data_dir, guard_js, controller_js, cookie, 0u64)
+    }
+}
+
+pub fn AudioEngine.start_default(
+    mut eng: AudioEngine,
+    cookie: Option<str>,
+) -> bool needs { LinuxProc, std.sys.Fs, std.sys.Env } {
+    provide { RealProcBackend } {
+        start_default_backend(mut eng, cookie)
+    }
+}
+
+pub fn AudioEngine.seed_cookies(mut eng: AudioEngine, cookie: str) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        seed_cookies_backend(mut eng, cookie)
+    }
+}
+
+pub fn AudioEngine.clear_cookies(mut eng: AudioEngine) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        send_cmd_backend(eng, cmd_clear_cookies_json())
+    }
+}
+
+pub fn AudioEngine.prewarm(mut eng: AudioEngine) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        send_cmd_backend(eng, cmd_prewarm_json())
+    }
+}
+
+pub fn AudioEngine.prebuffer(mut eng: AudioEngine, video_id: str) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        prebuffer_backend(mut eng, video_id)
+    }
+}
+
+pub fn AudioEngine.load_and_play(
+    mut eng: AudioEngine,
+    video_id: str,
+    title: str,
+    artist: str,
+) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        load_and_play_backend(mut eng, video_id, title, artist)
+    }
+}
+
+pub fn AudioEngine.play(mut eng: AudioEngine) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        play_backend(mut eng)
+    }
+}
+
+pub fn AudioEngine.pause(mut eng: AudioEngine) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        pause_backend(mut eng)
+    }
+}
+
+pub fn AudioEngine.stop(mut eng: AudioEngine) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        stop_backend(mut eng)
+    }
+}
+
+pub fn AudioEngine.seek(mut eng: AudioEngine, position_secs: f64) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        seek_backend(mut eng, position_secs)
+    }
+}
+
+pub fn AudioEngine.set_volume(mut eng: AudioEngine, volume: f64) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        set_volume_backend(mut eng, volume)
+    }
+}
+
+pub fn AudioEngine.set_muted(mut eng: AudioEngine, muted: bool) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        set_muted_backend(mut eng, muted)
+    }
+}
+
+pub fn AudioEngine.set_eq(mut eng: AudioEngine, eq: muzak_core.EqSettings) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        set_eq_backend(mut eng, eq)
+    }
+}
+
+pub fn AudioEngine.open_login_window(mut eng: AudioEngine) -> bool needs { LinuxProc } {
+    provide { RealProcBackend } {
+        send_cmd_backend(eng, cmd_open_login_window_json())
+    }
+}
+
+pub fn AudioEngine.poll_events(mut eng: AudioEngine, wait_ms: i64) -> Vec<AudioEvent> needs { LinuxProc } {
+    provide { RealProcBackend } {
+        poll_events_backend(mut eng, wait_ms)
+    }
+}
+
+pub fn AudioEngine.shutdown(mut eng: AudioEngine) needs { LinuxProc } {
+    provide { RealProcBackend } {
+        shutdown_backend(mut eng)
+    }
+}

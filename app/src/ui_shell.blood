@@ -1,0 +1,386 @@
+namespace muzak;
+
+// Rune V5 desktop shell:
+//   - Layer 0 (bg_app): 44pt top chrome + 224pt seamless sidebar
+//   - Layer 1 (bg_stage): raised 12pt-rounded stage inset 8pt from window edges
+//   - Layer 2 (floating player): overlaid centered capsule pinned 12pt above stage bottom
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(st_app_bg(s.palette)) }, |mut v| {
+        if !(s.modal is .None) {
+            v.key(.Escape, ui.Mods {}, Msg.CloseModal)
+        }
+        v.key(.Char { ch: 98u32 }, ui.Mods { ctrl: true }, Msg.ToggleSidebar)
+        v.key(.Char { ch: 101u32 }, ui.Mods { ctrl: true }, Msg.OpenModal(ActiveModal.Eq))
+        v.key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.TogglePlayPause)
+        v.key(.Right, ui.Mods { ctrl: true }, Msg.NextTrack)
+        v.key(.Left, ui.Mods { ctrl: true }, Msg.PrevTrack)
+
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            draw_topbar(s, mut v, s.palette)
+
+            let body_pad = if s.sidebar_collapsed {
+                ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 }
+            } else {
+                ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 8.0 }
+            }
+            v.row("body", ui.Box { w: .Fill, h: .Fill, pad: body_pad }, |mut v| {
+                if !s.sidebar_collapsed {
+                    v.memo("sidebar_memo", s.sidebar_rev, |mut v| {
+                        draw_sidebar(s, mut v, s.palette)
+                    })
+                }
+                draw_stage(s, mut v, s.palette)
+            })
+        })
+
+        draw_modals(s, mut v, s.palette)
+        draw_toast(s, mut v, s.palette)
+    })
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let bar_st = v.style(st_topbar(p))
+    let search_box_st = v.style(ui.Style {
+        bg: .Some(p.bg_input),
+        hover_bg: .Some(p.bg_card_hover.with_alpha(0.85)),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 0.0),
+    })
+    let field_st = v.style(st_input_plain(p))
+
+    let can_back = !s.nav_back.is_empty()
+    let can_fwd = !s.nav_forward.is_empty()
+    let eq_active = s.settings.eq.enabled || s.modal is .Eq
+
+    v.row(
+        "topbar",
+        ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, style: bar_st },
+        |mut v| {
+            // Left lane aligned with the 224pt sidebar width when open
+            let left_w: f32 = if s.sidebar_collapsed { 96.0 } else { 206.0 }
+            v.row("nav_left", ui.Box { w: .Fixed { pt: left_w }, h: .Fill, gap: 4.0, align: .Center }, |mut v| {
+                draw_icon_btn(
+                    mut v,
+                    "toggle_sb",
+                    IconKind.Sidebar,
+                    26.0,
+                    15.0,
+                    if s.sidebar_collapsed { p.text_primary } else { p.text_secondary },
+                    false,
+                    false,
+                    Msg.ToggleSidebar,
+                    p,
+                )
+                if !s.sidebar_collapsed {
+                    v.spacer("nav_sp", .Fill, .Fixed { pt: 1.0 })
+                }
+                draw_icon_btn(mut v, "nav_back", IconKind.ChevronLeft, 26.0, 15.0, p.text_secondary, false, !can_back, Msg.NavBack, p)
+                draw_icon_btn(mut v, "nav_fwd", IconKind.ChevronRight, 26.0, 15.0, p.text_secondary, false, !can_fwd, Msg.NavForward, p)
+            })
+
+            v.spacer("sp_l", .Fill, .Fixed { pt: 1.0 })
+
+            // Centered sleek Rune titlebar search field (320x28pt, icon + input + Ctrl K / clear)
+            v.row(
+                "search_wrap",
+                ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: search_box_st },
+                |mut v| {
+                    draw_icon(mut v, "search_ic", IconKind.Search, 13.5, p.text_muted)
+                    v.field(
+                        "search_input",
+                        "Search songs, albums, artists...",
+                        s.search_query,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+                        |move q: str| -> Msg { Msg.SetSearchQuery(move q) },
+                    )
+                    v.on_key(.Enter, ui.Mods {}, Msg.SubmitSearch)
+                    if !s.search_query.is_empty() {
+                        draw_icon_btn(mut v, "search_clear", IconKind.Close, 20.0, 11.0, p.text_muted, false, false, Msg.ClearSearch, p)
+                    } else {
+                        draw_keybind(mut v, "search_kbd", "Ctrl K", p)
+                    }
+                },
+            )
+
+            v.spacer("sp_r", .Fill, .Fixed { pt: 1.0 })
+
+            // Right minimal ghost cluster (EQ, Theme mode/picker, Account avatar)
+            v.row("actions_right", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                draw_icon_btn(
+                    mut v,
+                    "btn_eq",
+                    IconKind.Equalizer,
+                    26.0,
+                    15.0,
+                    if eq_active { p.accent } else { p.text_secondary },
+                    eq_active,
+                    false,
+                    Msg.OpenModal(ActiveModal.Eq),
+                    p,
+                )
+                let mode_icon = if p.is_dark { IconKind.Moon } else { IconKind.Sun }
+                draw_icon_btn(
+                    mut v,
+                    "btn_theme",
+                    mode_icon,
+                    26.0,
+                    14.5,
+                    if s.modal is .ThemePicker { p.accent } else { p.text_secondary },
+                    s.modal is .ThemePicker,
+                    false,
+                    Msg.OpenModal(ActiveModal.ThemePicker),
+                    p,
+                )
+
+                // Account avatar pill
+                let acct_name = s.account_display_name()
+                let avatar_bg = if s.is_signed_in() { p.bg_card_hover } else { p.accent_soft }
+                let avatar_ink = if s.is_signed_in() { p.text_primary } else { p.accent }
+                let av_st = v.style(ui.Style {
+                    bg: .Some(avatar_bg),
+                    hover_bg: .Some(p.bg_card_hover),
+                    corners: .Circle,
+                })
+                let av_txt_st = v.style(ui.Style {
+                    color: .Some(avatar_ink),
+                    font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center),
+                })
+                v.col(
+                    "btn_acct",
+                    ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: av_st },
+                    |mut v| {
+                        v.on_click(Msg.OpenModal(ActiveModal.Accounts))
+                        v.text("init", monogram_letter(acct_name), av_txt_st)
+                    },
+                )
+            })
+        },
+    )
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let sb_st = v.style(st_sidebar(p))
+    let sec_st = v.style(st_text_muted(p, font_caption()))
+    let div_st = v.style(st_divider(p))
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 2.0, style: sb_st }, |mut v| {
+        // Primary navigation
+        draw_nav_row(mut v, "nav_home", "Home", IconKind.Home, "", s.route is .Home, ViewRoute.Home, p)
+        draw_nav_row(mut v, "nav_search", "Search", IconKind.Search, "", s.route is .Search, ViewRoute.Search, p)
+        let q_count = if s.queue.is_empty() { "" } else { "${s.queue.len()}" }
+        draw_nav_row(mut v, "nav_queue", "Queue", IconKind.Queue, q_count, s.route is .Queue, ViewRoute.Queue, p)
+
+        // Subtle horizontal divider
+        v.col("sb_div1_w", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 8.0) }, |mut v| {
+            v.rect("sb_div1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        })
+
+        // Library header (11pt muted title + subtle + icon)
+        v.row(
+            "lib_hdr",
+            ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) },
+            |mut v| {
+                v.text("lib_lbl", "Library", sec_st)
+                v.spacer("lib_sp", .Fill, .Fixed { pt: 1.0 })
+                draw_icon_btn(
+                    mut v,
+                    "new_pl_btn",
+                    IconKind.Plus,
+                    22.0,
+                    13.0,
+                    p.text_muted,
+                    false,
+                    false,
+                    Msg.OpenCreatePlaylist { seed: Option<muzak_core.Track>.None },
+                    p,
+                )
+            },
+        )
+
+        let liked_count = if s.liked_tracks.is_empty() { "" } else { "${s.liked_tracks.len()}" }
+        let pl_count = if s.library.playlists.is_empty() { "" } else { "${s.library.playlists.len()}" }
+        let alb_count = if s.library.albums.is_empty() { "" } else { "${s.library.albums.len()}" }
+        let hist_count = if s.history.is_empty() { "" } else { "${s.history.len()}" }
+
+        draw_nav_row(mut v, "nav_liked", "Liked Songs", IconKind.Heart, liked_count, s.route is .LikedSongs, ViewRoute.LikedSongs, p)
+        draw_nav_row(mut v, "nav_playlists", "Playlists", IconKind.Playlist, pl_count, s.route is .Playlists, ViewRoute.Playlists, p)
+        draw_nav_row(mut v, "nav_albums", "Albums", IconKind.Album, alb_count, s.route is .Albums, ViewRoute.Albums, p)
+        draw_nav_row(mut v, "nav_history", "History", IconKind.History, hist_count, s.route is .History, ViewRoute.History, p)
+
+        // User's playlists quick-jump list
+        if !s.library.playlists.is_empty() {
+            v.col("sb_div2_w", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 8.0) }, |mut v| {
+                v.rect("sb_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            })
+            v.row("pl_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+                v.text("pl_lbl", "Playlists", sec_st)
+            })
+            v.scroll("sb_playlists", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }, |mut v| {
+                let i: u64 = 0u64
+                while i < s.library.playlists.len() {
+                    let pl = s.library.playlists[i].clone()
+                    let is_active = match s.route {
+                        .CollectionDetail { browse_id, .. } => browse_id == pl.browse_id,
+                        _ => false,
+                    }
+                    let row_st = v.style(st_nav_item(p, is_active))
+                    let lbl_st = v.style(if is_active {
+                        st_text_primary(p, font_small_medium())
+                    } else {
+                        st_text_secondary(p, font_small())
+                    })
+                    v.row_at("sb_pl", i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: row_st }, |mut v| {
+                        v.on_click(Msg.OpenCollection {
+                            browse_id: pl.browse_id.clone(),
+                            title: pl.title.clone(),
+                            kind: pl.kind,
+                        })
+                        v.text("lbl", truncate_text(pl.title, 24u64), lbl_st)
+                    })
+                    i += 1u64
+                }
+            })
+        } else {
+            v.spacer("sb_fill", .Fixed { pt: 1.0 }, .Fill)
+        }
+
+        // Bottom footer (matches Rune screenshots: subtle divider, Theme row, Account row)
+        v.col("sb_div3_w", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 6.0) }, |mut v| {
+            v.rect("sb_div3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        })
+
+        // Theme quick row
+        let theme_row_st = v.style(st_nav_item(p, s.modal is .ThemePicker))
+        let theme_lbl_st = v.style(st_text_secondary(p, font_small_medium()))
+        let swatch_bg = v.style(ui.Style { bg: .Some(p.accent), corners: .Circle })
+        let theme_name = current_theme_display_name(s)
+        v.row(
+            "sb_theme",
+            ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 9.0, align: .Center, style: theme_row_st },
+            |mut v| {
+                v.on_click(Msg.OpenModal(ActiveModal.ThemePicker))
+                v.rect("sw", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: swatch_bg })
+                v.text("name", truncate_text(theme_name, 18u64), theme_lbl_st)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                draw_icon(mut v, "pal", IconKind.Palette, 13.0, p.text_muted)
+            },
+        )
+
+        // Account row (clean avatar circle + name + chevron, matching unified-home.png)
+        let acct_row_st = v.style(st_nav_item(p, s.modal is .Accounts))
+        let name_st = v.style(st_text_primary(p, font_small_medium()))
+        let sub_st = v.style(st_text_muted(p, font_caption()))
+        let av_st = v.style(ui.Style {
+            bg: .Some(p.bg_card_hover),
+            corners: .Circle,
+        })
+        let av_txt_st = v.style(ui.Style {
+            color: .Some(p.text_primary),
+            font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center),
+        })
+        let acct_name = s.account_display_name()
+        v.row(
+            "sb_account",
+            ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 9.0, align: .Center, style: acct_row_st },
+            |mut v| {
+                v.on_click(Msg.OpenModal(ActiveModal.Accounts))
+                v.col("av", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: av_st }, |mut v| {
+                    v.text("ch", monogram_letter(acct_name), av_txt_st)
+                })
+                v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                    v.text("name", truncate_text(acct_name, 16u64), name_st)
+                    if s.is_signed_in() {
+                        v.text("sub", "YouTube Music", sub_st)
+                    } else {
+                        v.text("sub", "Not connected", sub_st)
+                    }
+                })
+                draw_icon(mut v, "chev", IconKind.ChevronRight, 13.0, p.text_muted)
+            },
+        )
+    })
+}
+
+priv fn current_theme_display_name(s: AppState) -> str {
+    let i: u64 = 0u64
+    while i < s.themes.len() {
+        if s.themes[i].id == s.settings.theme_id {
+            return s.themes[i].name.clone()
+        }
+        i += 1u64
+    }
+    "OpenCode"
+}
+
+priv fn draw_nav_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon_kind: IconKind,
+    count: str,
+    active: bool,
+    target: ViewRoute,
+    p: UiPalette,
+) {
+    let row_st = v.style(st_nav_item(p, active))
+    let lbl_st = v.style(if active {
+        st_text_primary(p, font_body_medium())
+    } else {
+        st_text_secondary(p, font_body())
+    })
+    let icon_col = if active { p.text_primary } else { p.text_muted }
+    let cnt_st = v.style(st_text_muted(p, font_mono_caption()))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+        v.on_click(Msg.Navigate(target.clone()))
+        draw_icon(mut v, "ic", icon_kind, 15.0, icon_col)
+        v.text("lbl", label, lbl_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if !count.is_empty() {
+            v.text("cnt", count, cnt_st)
+        }
+    })
+}
+
+priv fn draw_stage(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    // Layer 1 stage (borderless + Gaussian shadow) with an inner rounded clip ONLY around the
+    // scroll view, so Layer 2 floating player capsule's shadow is never cut by the stage's clip!
+    let clip_st = v.style(ui.Style {
+        radius: 12.0,
+        clip_children: true,
+    })
+    v.stack("stage_stack", ui.Box { w: .Fill, h: .Fill, style: v.style(st_stage(p)) }, |mut v| {
+        v.col("stage_clip", ui.Box { w: .Fill, h: .Fill, style: clip_st }, |mut v| {
+            // Scrollable primary view; memoized by s.view_rev so playback ticks skip rebuilding it!
+            v.scroll(
+                "stage_scroll",
+                ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 24.0,
+                    pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 108.0 },
+                },
+                |mut v| {
+                    v.memo("stage_view_memo", s.view_rev, |mut v| {
+                        draw_active_view(s, mut v, p)
+                    })
+                },
+            )
+        })
+
+        // Centered floating player capsule pinned 12pt from bottom of stage (sibling of stage_clip!)
+        v.col(
+            "player_dock_overlay",
+            ui.Box {
+                w: .Fill,
+                h: .Fill,
+                justify: .End,
+                align: .Center,
+                pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 12.0 },
+            },
+            |mut v| {
+                draw_player_capsule(s, mut v, p)
+            },
+        )
+    })
+}

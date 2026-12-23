@@ -1,0 +1,404 @@
+namespace muzak;
+
+priv fn exec_effects(
+    mut s: AppState,
+    mut engine: muzak_audio.AudioEngine,
+) needs { muzak_audio.LinuxProc, muzak_server.UnixSock, std.sys.Env, std.sys.Fs } {
+    let effs = std.mem.replace(mut s.pending_effects, [])
+    let i: u64 = 0u64
+    while i < effs.len() {
+        match effs[i] {
+            .EngineLoadAndPlay { video_id, title, artist } => {
+                let _ = engine.load_and_play(video_id, title, artist)
+            },
+            .EnginePlay => {
+                let _ = engine.play()
+            },
+            .EnginePause => {
+                let _ = engine.pause()
+            },
+            .EngineStop => {
+                let _ = engine.stop()
+            },
+            .EngineSeek { secs } => {
+                let _ = engine.seek(secs)
+            },
+            .EngineSetVolume { volume } => {
+                let _ = engine.set_volume(volume)
+            },
+            .EngineSetMuted { muted } => {
+                let _ = engine.set_muted(muted)
+            },
+            .EngineSetEq { eq } => {
+                let _ = engine.set_eq(eq)
+            },
+            .EnginePrebuffer { video_id } => {
+                let _ = engine.prebuffer(video_id)
+            },
+            .EngineOpenLogin => {
+                let _ = engine.open_login_window()
+            },
+            .EngineSeedCookies { cookie } => {
+                let _ = engine.seed_cookies(cookie)
+            },
+            .EngineClearCookies => {
+                let _ = engine.clear_cookies()
+            },
+            .SaveSettings { settings } => {
+                let _ = try { muzak_core.save_settings(settings)? } catch { muzak_core.CoreError { .. } => () }
+            },
+            .SaveAuth { creds } => {
+                let _ = try { muzak_core.save_auth(creds)? } catch { muzak_core.CoreError { .. } => () }
+            },
+            .ClearAuth => {
+                let _ = try { muzak_core.clear_auth()? } catch { muzak_core.CoreError { .. } => () }
+            },
+            .ReplyIpc { client_fd, json } => {
+                muzak_server.reply_ipc(client_fd, json)
+            },
+        }
+        i += 1u64
+    }
+}
+
+priv fn flush_bg_requests(
+    mut s: AppState,
+    fast_ch: std.sync.Channel<BgReq>,
+    lib_ch: std.sync.Channel<BgReq>,
+    art_ch: std.sync.Channel<BgReq>,
+) {
+    let reqs = std.mem.replace(mut s.pending_bg, [])
+    for req in move reqs {
+        if req is .FetchArtwork { .. } {
+            let _ = art_ch.try_send(move req)
+        } else if req is .FetchLibrary { .. } || req is .FetchLikedSongs { .. } {
+            let _ = lib_ch.try_send(move req)
+        } else {
+            let _ = fast_ch.try_send(move req)
+        }
+    }
+}
+
+priv fn worker_loop(
+    req_ch: std.sync.Channel<BgReq>,
+    resp_ch: std.sync.Channel<BgResp>,
+    move env_snap: std.sys.EnvMap,
+) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    provide { std.sys.Env.Fixed(move env_snap) } {
+        loop {
+            let req = try { req_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+            let resp = process_bg_req(req)
+            let _ = resp_ch.try_send(move resp)
+        }
+    }
+}
+
+priv fn run_desktop() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, muzak_audio.LinuxProc, muzak_server.UnixSock } {
+    let auth = muzak_core.load_auth()
+    let settings = muzak_core.load_settings()
+    let themes = muzak_core.load_themes()
+    let state = AppState.init(auth, settings, themes)
+
+    // Start WebKit audio engine and apply persisted volume & EQ
+    let engine = muzak_audio.AudioEngine.new()
+    let cookie_opt: Option<str> = match state.auth {
+        .Some(c) => Option<str>.Some(c.cookie.clone()),
+        .None => Option<str>.None,
+    }
+    let _ = engine.start_default(cookie_opt)
+    let _ = engine.set_volume(state.settings.volume)
+    let _ = engine.set_eq(state.settings.eq)
+    let _ = engine.prewarm()
+    defer engine.shutdown()
+
+    // Start live IPC control socket
+    let sock_path = muzak_core.control_sock_path()
+    let ipc_fd = muzak_server.start_ipc_server(sock_path)
+    defer muzak_server.close_ipc_server(ipc_fd, sock_path)
+
+    // Kick off initial background fetches
+    state.kickoff_initial_fetches()
+
+    // Three dedicated background workers: interactive API (never blocked), library sync, artwork
+    let fast_ch = std.sync.Channel.unbounded<BgReq>()
+    let lib_ch = std.sync.Channel.unbounded<BgReq>()
+    let art_ch = std.sync.Channel.unbounded<BgReq>()
+    let resp_ch = std.sync.Channel.unbounded<BgResp>()
+    let env_shared = std.sync.Shared.new_mutex(std.sys.Env.snapshot())
+
+    let exit_code: u8 = 0u8
+    scope {
+        let w_fast = fork {
+            let snap = std.sync.Shared.with_mutex(env_shared, |mut m: std.sys.EnvMap| -> std.sys.EnvMap { m.clone() })
+            worker_loop(fast_ch, resp_ch, move snap)
+        }
+        let w_lib = fork {
+            let snap = std.sync.Shared.with_mutex(env_shared, |mut m: std.sys.EnvMap| -> std.sys.EnvMap { m.clone() })
+            worker_loop(lib_ch, resp_ch, move snap)
+        }
+        let w_art = fork {
+            let snap = std.sync.Shared.with_mutex(env_shared, |mut m: std.sys.EnvMap| -> std.sys.EnvMap { m.clone() })
+            worker_loop(art_ch, resp_ch, move snap)
+        }
+
+        // Dispatch initial fetches immediately
+        flush_bg_requests(mut state, fast_ch, lib_ch, art_ch)
+        exec_effects(mut state, mut engine)
+
+        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer runner.close()
+
+        let running = true
+        while running {
+            running = runner.next(
+                mut state,
+                |s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
+                    let spec = ui.app.WindowSpec {
+                        kind: ui.app.WindowKind.Standard {
+                            initial_size: ui.app.Size { w: 1240.0, h: 800.0 },
+                            min: .Some(ui.app.Size { w: 760.0, h: 520.0 }),
+                        },
+                        theme: ui_tokens_theme(s.settings.mode),
+                    }
+                    sh.window_with(ui.app.MAIN, "Muzak", spec)
+                    if ipc_fd > 0u64 {
+                        sh.fd((ipc_fd - 1u64).to_i32(), Msg.Tick)
+                    }
+                    let tick_ms = if s.needs_fast_tick() { 200 } else { 1500 }
+                    sh.every("tick", std.time.millis(tick_ms), Msg.Tick)
+                },
+                |_wid: ui.app.Main, s: AppState, mut v: ui.View<Msg>| {
+                    draw_app(s, mut v)
+                },
+                |mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>| {
+                    s.update(move msg)
+                },
+            )
+
+            // Execute side effects queued by UI interactions
+            exec_effects(mut state, mut engine)
+            flush_bg_requests(mut state, fast_ch, lib_ch, art_ch)
+
+            let dirty = false
+
+            // Poll AudioEngine events (only redraw when visible playback state changes)
+            let audio_evs = engine.poll_events(0)
+            let ai: u64 = 0u64
+            while ai < audio_evs.len() {
+                if state.handle_audio_event(audio_evs[ai]) {
+                    dirty = true
+                }
+                ai += 1u64
+            }
+
+            // Poll live IPC commands (non-blocking)
+            if ipc_fd != 0u64 {
+                let ipc_count: u64 = 0u64
+                while ipc_count < 8u64 {
+                    match muzak_server.poll_ipc_request(ipc_fd, 0) {
+                        .Some(req) => {
+                            state.handle_ipc_request(req)
+                            dirty = true
+                            ipc_count += 1u64
+                        },
+                        .None => break,
+                    }
+                }
+            }
+
+            // Drain completed background worker responses
+            let bg_count: u64 = 0u64
+            while bg_count < 16u64 {
+                match resp_ch.try_recv() {
+                    .Ok(resp) => {
+                        state.handle_bg_resp(move resp)
+                        dirty = true
+                        bg_count += 1u64
+                    },
+                    .Err(_) => break,
+                }
+            }
+
+            // Upload newly decoded RGBA artwork textures on the UI thread
+            if !state.pending_artwork_uploads.is_empty() {
+                let uploads = std.mem.replace(mut state.pending_artwork_uploads, [])
+                let uploaded_slots: Vec<ArtworkSlot> = []
+                let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| {
+                    let ui_i: u64 = 0u64
+                    while ui_i < uploads.len() {
+                        let w = uploads[ui_i].image.width.to_u64()
+                        let h = uploads[ui_i].image.height.to_u64()
+                        let img_id = sh.upload_image(uploads[ui_i].image.rgba.view_of(), w, h)
+                        if !img_id.is_none() {
+                            uploaded_slots.push(ArtworkSlot { url: uploads[ui_i].url.clone(), image_id: img_id })
+                        }
+                        ui_i += 1u64
+                    }
+                })
+                let si: u64 = 0u64
+                while si < uploaded_slots.len() {
+                    state.register_uploaded_artwork(uploaded_slots[si].url, uploaded_slots[si].image_id)
+                    dirty = true
+                    si += 1u64
+                }
+            }
+
+            // Flush any effects/requests generated by audio events, IPC, or bg responses
+            exec_effects(mut state, mut engine)
+            flush_bg_requests(mut state, fast_ch, lib_ch, art_ch)
+
+            if dirty {
+                runner.invalidate_all()
+            }
+        }
+
+        // Cleanly shut down background workers before exiting scope
+        std.sync.Channel.close(fast_ch)
+        std.sync.Channel.close(lib_ch)
+        std.sync.Channel.close(art_ch)
+        std.tasks.Task.join_ok(move w_fast)
+        std.tasks.Task.join_ok(move w_lib)
+        std.tasks.Task.join_ok(move w_art)
+    }
+
+    std.sync.Shared.release_mutex(move env_shared)
+    std.sync.Channel.release(move fast_ch)
+    std.sync.Channel.release(move lib_ch)
+    std.sync.Channel.release(move art_ch)
+    std.sync.Channel.release(move resp_ch)
+
+    exit_code
+}
+
+priv fn step_demo_frames(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    mut st: AppState,
+) needs { ui.WindowHost } {
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let _ = r.next(
+            mut st,
+            |s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
+                let spec = ui.app.WindowSpec {
+                    kind: ui.app.WindowKind.Standard {
+                        initial_size: ui.app.Size { w: 1240.0, h: 800.0 },
+                        min: .Some(ui.app.Size { w: 760.0, h: 520.0 }),
+                    },
+                    theme: ui_tokens_theme(s.settings.mode),
+                }
+                sh.window_with(ui.app.MAIN, "Muzak", spec)
+            },
+            |_wid: ui.app.Main, s: AppState, mut v: ui.View<Msg>| { draw_app(s, mut v) },
+            |mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>| { s.update(move msg) },
+        )
+        r.invalidate_all()
+        k += 1u64
+    }
+}
+
+priv fn render_demo_screenshots(out_dir: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
+    let themes = muzak_core.load_themes()
+    let settings = muzak_core.AppSettings {}
+    let auth = Option<muzak_core.AuthCredentials>.Some(muzak_core.AuthCredentials {
+        cookie: "SAPISID=demo",
+        account_name: .Some("Alex Rivera"),
+        account_email: .Some("alex@example.com"),
+    })
+    let state = AppState.init(auth, settings, themes)
+    let tracks: Vec<muzak_core.Track> = [
+        muzak_core.Track { video_id: "d1", title: "Instant Crush (feat. Julian Casablancas)", artist: "Daft Punk", album: .Some("Random Access Memories"), duration_text: .Some("5:37"), duration_secs: .Some(337.0), is_liked: true },
+        muzak_core.Track { video_id: "d2", title: "Midnight City", artist: "M83", album: .Some("Hurry Up, We're Dreaming"), duration_text: .Some("4:03"), duration_secs: .Some(243.0) },
+        muzak_core.Track { video_id: "d3", title: "Let It Happen", artist: "Tame Impala", album: .Some("Currents"), duration_text: .Some("7:46"), duration_secs: .Some(466.0) },
+        muzak_core.Track { video_id: "d4", title: "Redbone", artist: "Childish Gambino", album: .Some("Awaken, My Love!"), duration_text: .Some("5:26"), duration_secs: .Some(326.0) },
+        muzak_core.Track { video_id: "d5", title: "Feather (feat. Cise Starr & Akin)", artist: "Nujabes", album: .Some("Modal Soul"), duration_text: .Some("2:55"), duration_secs: .Some(175.0) },
+        muzak_core.Track { video_id: "d6", title: "Pink + White", artist: "Frank Ocean", album: .Some("Blonde"), duration_text: .Some("3:04"), duration_secs: .Some(184.0) },
+        muzak_core.Track { video_id: "d7", title: "Time (You and I)", artist: "Khruangbin", album: .Some("Mordechai"), duration_text: .Some("5:42"), duration_secs: .Some(342.0) },
+        muzak_core.Track { video_id: "d8", title: "Breathe Deeper", artist: "Tame Impala", album: .Some("The Slow Rush"), duration_text: .Some("6:12"), duration_secs: .Some(372.0) },
+    ]
+    let albums: Vec<muzak_core.BrowseSummary> = [
+        muzak_core.BrowseSummary { browse_id: "a1", title: "Random Access Memories", subtitle: "Album · Daft Punk", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a2", title: "Currents", subtitle: "Album · Tame Impala", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a3", title: "Modal Soul", subtitle: "Album · Nujabes", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a4", title: "Mordechai", subtitle: "Album · Khruangbin", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a5", title: "In Rainbows", subtitle: "Album · Radiohead", kind: muzak_core.BrowseKind.Album },
+    ]
+    let qp_items: Vec<muzak_core.ShelfItem> = []
+    let ti: u64 = 0u64
+    while ti < tracks.len() {
+        qp_items.push(muzak_core.ShelfItem.TrackItem { track: tracks[ti].clone() })
+        ti += 1u64
+    }
+    let alb_items: Vec<muzak_core.ShelfItem> = []
+    let ai: u64 = 0u64
+    while ai < albums.len() {
+        alb_items.push(muzak_core.ShelfItem.BrowseItem { summary: albums[ai].clone() })
+        ai += 1u64
+    }
+    state.home_shelves = [
+        muzak_core.HomeShelf { title: "Quick picks", items: qp_items },
+        muzak_core.HomeShelf { title: "Listen again", items: alb_items, is_grid: true },
+    ]
+    state.queue = tracks.clone()
+    state.queue_index = .Some(0u64)
+    state.liked_tracks = [tracks[0u64].clone()]
+    state.library = muzak_core.LibraryData { liked_tracks: tracks.clone(), playlists: albums.clone(), albums: albums.clone() }
+    state.playback = muzak_core.PlaybackSnapshot {
+        status: muzak_core.PlaybackStatus.Playing,
+        video_id: .Some("d1"),
+        position_secs: 142.0,
+        duration_secs: 337.0,
+        volume: 0.78,
+    }
+    state.active_artist = .Some(muzak_core.ArtistPage {
+        browse_id: "UCdaft",
+        name: "Daft Punk",
+        subscribers: "28.4M monthly audience",
+        top_songs: tracks.clone(),
+        albums: albums.clone(),
+    })
+
+    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Retina2x)
+    defer runner.close()
+
+    // 1. Home
+    step_demo_frames(mut runner, mut state)
+    let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| { let _ = sh.screenshot("${out_dir}/home.png") })
+
+    // 2. Artist
+    state.route = ViewRoute.ArtistPage { browse_id: "UCdaft", name: "Daft Punk" }
+    state.bump_all_views()
+    step_demo_frames(mut runner, mut state)
+    let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| { let _ = sh.screenshot("${out_dir}/artist.png") })
+
+    // 3. Equalizer modal over Home
+    state.route = ViewRoute.Home
+    state.bump_all_views()
+    state.settings.eq = muzak_core.eq_preset_values(muzak_core.EqPreset.Electronic)
+    state.modal = ActiveModal.Eq
+    step_demo_frames(mut runner, mut state)
+    let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| { let _ = sh.screenshot("${out_dir}/eq.png") })
+
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, muzak_server.UnixSock } {
+        let args = std.os.args()
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--mcp" {
+                return muzak_server.run_mcp()
+            }
+            if args[i] == "--render-demo" && i + 1u64 < args.len() {
+                let out_dir = args[i + 1u64].clone()
+                return provide { ui.WindowHost } {
+                    render_demo_screenshots(out_dir)
+                }
+            }
+            i += 1u64
+        }
+        provide { ui.WindowHost, muzak_audio.LinuxProc } {
+            run_desktop()
+        }
+    }
+}

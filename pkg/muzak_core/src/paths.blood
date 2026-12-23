@@ -1,0 +1,51 @@
+namespace muzak_core;
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        home
+    } else {
+        "."
+    }
+}
+
+priv fn ensure_dir(path: str) -> str needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(path)
+    path.clone()
+}
+
+/// Returns `~/.config/youtube-rune` (or `./.config/youtube-rune` without HOME),
+/// creating the directory tree if it does not yet exist.
+pub fn config_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.path.join(home_dir(), ".config")
+    let dir = std.path.join(base, "youtube-rune")
+    ensure_dir(dir)
+}
+
+/// Returns `~/.cache/youtube-rune` (or `./.cache/youtube-rune` without HOME),
+/// creating the directory tree if it does not yet exist.
+pub fn cache_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.path.join(home_dir(), ".cache")
+    let dir = std.path.join(base, "youtube-rune")
+    ensure_dir(dir)
+}
+
+pub fn auth_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(config_dir(), "auth.json")
+}
+
+pub fn settings_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(config_dir(), "settings.json")
+}
+
+pub fn history_db_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(config_dir(), "history.db")
+}
+
+pub fn control_sock_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(config_dir(), "control.sock")
+}
+
+pub fn webkit_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.path.join(config_dir(), "webkit-linux")
+    ensure_dir(dir)
+}

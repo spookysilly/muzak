@@ -1,0 +1,5 @@
+namespace muzak_server;
+
+pub fn version() -> str {
+    "0.2.0-blood"
+}

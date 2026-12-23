@@ -1,0 +1,561 @@
+namespace muzak_server;
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+priv const MCP_INSTRUCTIONS: str = "Controls the live Muzak YouTube Music desktop app (playback, seek, volume, mute, search, queue, 10-band equalizer, and likes)."
+
+priv const RPC_PARSE_ERROR: i64 = -32700
+priv const RPC_INVALID_REQUEST: i64 = -32600
+priv const RPC_METHOD_NOT_FOUND: i64 = -32601
+priv const RPC_INVALID_PARAMS: i64 = -32602
+
+priv fn write_raw_id(mut w: std.json.Writer, id_json: str) {
+    try {
+        w.field_raw("id", id_json)?
+    } catch {
+        std.json.Bad { .. } => w.field_null("id"),
+    }
+}
+
+priv fn make_rpc_error(id_json: str, code: i64, message: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_raw_id(mut w, id_json)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn make_rpc_result_raw(id_json: str, result_json: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_raw_id(mut w, id_json)
+    try {
+        w.field_raw("result", result_json)?
+    } catch {
+        std.json.Bad { .. } => w.field_null("result"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn make_tool_result(text: str, is_error: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", is_error)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_initialize_result() -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", MCP_PROTOCOL_VERSION)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.field_bool("listChanged", false)
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "muzak")
+    w.field_str("version", version())
+    w.end_object()
+    w.field_str("instructions", MCP_INSTRUCTIONS)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_tool_schema_empty(mut w: std.json.Writer, name: str, description: str) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", description)
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_prop(mut w: std.json.Writer, key: str, typ: str, desc: str) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("type", typ)
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+priv fn build_tools_list_result() -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+
+    // 1. get_status
+    write_tool_schema_empty(mut w, "get_status", "Get current playback status, now-playing track, position, volume, shuffle/repeat, and queue length.")
+
+    // 2. play_pause
+    w.begin_object()
+    w.field_str("name", "play_pause")
+    w.field_str("description", "Toggle playback or explicitly play/pause.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "mode", "string", "Optional action: 'toggle' (default), 'play', or 'pause'.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    // 3. next_track
+    write_tool_schema_empty(mut w, "next_track", "Skip to the next track in the playback queue.")
+
+    // 4. previous_track
+    write_tool_schema_empty(mut w, "previous_track", "Go back to the previous track in the playback queue.")
+
+    // 5. seek
+    w.begin_object()
+    w.field_str("name", "seek")
+    w.field_str("description", "Seek to a position in seconds in the current track.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "position_secs", "number", "Target playback position in seconds.")
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("position_secs")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+
+    // 6. set_volume
+    w.begin_object()
+    w.field_str("name", "set_volume")
+    w.field_str("description", "Set playback volume between 0.0 and 1.0.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "volume", "number", "Volume level from 0.0 (silent) to 1.0 (full).")
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("volume")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+
+    // 7. toggle_mute
+    w.begin_object()
+    w.field_str("name", "toggle_mute")
+    w.field_str("description", "Toggle audio mute or set an explicit muted state.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "muted", "boolean", "Optional explicit mute state; omit to toggle.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    // 8. search_tracks
+    w.begin_object()
+    w.field_str("name", "search_tracks")
+    w.field_str("description", "Search YouTube Music tracks in the live Muzak app.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "query", "string", "Search query text.")
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("query")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+
+    // 9. play_track
+    w.begin_object()
+    w.field_str("name", "play_track")
+    w.field_str("description", "Play a YouTube Music track by video_id.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "video_id", "string", "YouTube Music video ID to play.")
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("video_id")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+
+    // 10. get_queue
+    write_tool_schema_empty(mut w, "get_queue", "Get the current playback queue and active track index.")
+
+    // 11. set_eq
+    w.begin_object()
+    w.field_str("name", "set_eq")
+    w.field_str("description", "Configure the 10-band equalizer enabled state, preset, and preamp.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "enabled", "boolean", "Enable or disable the equalizer.")
+    write_prop(mut w, "preset", "string", "Preset name: flat, bass_boost, electronic, vocal, acoustic, late_night, treble_boost, custom.")
+    write_prop(mut w, "preamp_db", "number", "Preamp gain in dB (-12.0 to +12.0).")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    // 12. like_track
+    w.begin_object()
+    w.field_str("name", "like_track")
+    w.field_str("description", "Like or unlike a track (defaults to the currently playing track).")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop(mut w, "video_id", "string", "Optional YouTube Music video ID; omit for current track.")
+    write_prop(mut w, "liked", "boolean", "True to like (default), false to remove like.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn arg_opt_str(args: std.json.Value, key: str) -> Option<str> {
+    if args.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    Option<str>.None
+}
+
+priv fn arg_opt_f64(args: std.json.Value, key: str) -> Option<f64> {
+    if args.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            return Option<f64>.Some(n)
+        }
+        if v.as_i64() is .Some(i) {
+            return Option<f64>.Some(i.to_f64())
+        }
+        if v.as_u64() is .Some(u) {
+            return Option<f64>.Some(u.to_f64())
+        }
+    }
+    Option<f64>.None
+}
+
+priv fn arg_opt_bool(args: std.json.Value, key: str) -> Option<bool> {
+    if args.get_view(key) is .Some(v) {
+        return v.as_bool()
+    }
+    Option<bool>.None
+}
+
+priv fn dispatch_ipc_tool(sock_path: str, cmd: IpcCommand) -> str needs { UnixSock } {
+    let req_json: str = std.json.encode<IpcCommand>(cmd)
+    let res: Result<str, muzak_core.CoreError> = try send_ipc_command(sock_path, req_json)
+    match move res {
+        .Ok(reply) => make_tool_result(reply, false),
+        .Err(err) => make_tool_result("Muzak desktop app is not running or IPC unavailable: ${err.message}", true),
+    }
+}
+
+priv fn handle_tools_call(id_json: str, move params_opt: Option<std.json.Value>, sock_path: str) -> str needs { UnixSock } {
+    let params: std.json.Value = match move params_opt {
+        .Some(p) => p,
+        .None => return make_rpc_error(id_json, RPC_INVALID_PARAMS, "Invalid params: expected object"),
+    }
+    if !params.is_object() {
+        return make_rpc_error(id_json, RPC_INVALID_PARAMS, "Invalid params: expected object")
+    }
+    let tool_name: str = match arg_opt_str(params, "name") {
+        .Some(n) => n,
+        .None => return make_rpc_error(id_json, RPC_INVALID_PARAMS, "Invalid params: missing 'name'"),
+    }
+    let args: std.json.Value = try {
+        params.get("arguments")?
+    } catch {
+        std.NotFound => try {
+            std.json.Value.parse("{}")?
+        } catch {
+            std.json.Bad { .. } => return make_rpc_error(id_json, RPC_INVALID_PARAMS, "Invalid arguments"),
+        },
+    }
+
+    let result_json: str = if tool_name == "get_status" {
+        dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "get_status" })
+    } else if tool_name == "play_pause" {
+        let mode: str = arg_opt_str(args, "mode") ?? "toggle"
+        let action: str = if mode == "play" {
+            "play"
+        } else if mode == "pause" {
+            "pause"
+        } else {
+            "play_pause"
+        }
+        dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action })
+    } else if tool_name == "next_track" {
+        dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "next" })
+    } else if tool_name == "previous_track" {
+        dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "previous" })
+    } else if tool_name == "seek" {
+        let pos_opt: Option<f64> = match arg_opt_f64(args, "position_secs") {
+            .Some(v) => Option<f64>.Some(v),
+            .None => arg_opt_f64(args, "position"),
+        }
+        match pos_opt {
+            .Some(pos) => {
+                let clamped: f64 = if pos < 0.0 { 0.0 } else { pos }
+                dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "seek", num: clamped })
+            },
+            .None => make_tool_result("Missing required argument 'position_secs' (number)", true),
+        }
+    } else if tool_name == "set_volume" {
+        match arg_opt_f64(args, "volume") {
+            .Some(vol) => {
+                let clamped: f64 = if vol < 0.0 { 0.0 } else if vol > 1.0 { 1.0 } else { vol }
+                dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "volume", num: clamped })
+            },
+            .None => make_tool_result("Missing required argument 'volume' (number 0.0..1.0)", true),
+        }
+    } else if tool_name == "toggle_mute" {
+        match arg_opt_bool(args, "muted") {
+            .Some(m) => dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "mute", arg: "set", flag: m }),
+            .None => dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "mute", arg: "toggle", flag: false }),
+        }
+    } else if tool_name == "search_tracks" {
+        match arg_opt_str(args, "query") {
+            .Some(q) => {
+                if q.trim().is_empty() {
+                    make_tool_result("Argument 'query' must not be empty", true)
+                } else {
+                    dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "search", arg: q })
+                }
+            },
+            .None => make_tool_result("Missing required argument 'query' (string)", true),
+        }
+    } else if tool_name == "play_track" {
+        let vid_opt: Option<str> = match arg_opt_str(args, "video_id") {
+            .Some(v) => Option<str>.Some(v),
+            .None => arg_opt_str(args, "query"),
+        }
+        match vid_opt {
+            .Some(vid) => {
+                if vid.trim().is_empty() {
+                    make_tool_result("Argument 'video_id' must not be empty", true)
+                } else {
+                    dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "play_track", arg: vid })
+                }
+            },
+            .None => make_tool_result("Missing required argument 'video_id' (string)", true),
+        }
+    } else if tool_name == "get_queue" {
+        dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "queue" })
+    } else if tool_name == "set_eq" {
+        let enabled: bool = arg_opt_bool(args, "enabled") ?? true
+        let preset: str = arg_opt_str(args, "preset") ?? ""
+        let preamp: f64 = arg_opt_f64(args, "preamp_db") ?? 0.0
+        dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "eq", arg: preset, num: preamp, flag: enabled })
+    } else if tool_name == "like_track" {
+        let vid: str = arg_opt_str(args, "video_id") ?? ""
+        let liked: bool = arg_opt_bool(args, "liked") ?? true
+        dispatch_ipc_tool(sock_path, IpcCommand { id: "mcp", action: "like", arg: vid, flag: liked })
+    } else {
+        make_tool_result("Unknown tool: $tool_name", true)
+    }
+
+    make_rpc_result_raw(id_json, result_json)
+}
+
+pub fn handle_mcp_request(line: str, sock_path: str) -> Option<str> needs { UnixSock } {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        return Option<str>.None
+    }
+
+    let root: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return Option<str>.Some(make_rpc_error("null", RPC_PARSE_ERROR, "Parse error: invalid JSON")),
+    }
+
+    if !root.is_object() {
+        return Option<str>.Some(make_rpc_error("null", RPC_INVALID_REQUEST, "Invalid Request: expected JSON object"))
+    }
+
+    let id_json_opt: Option<str> = if root.get_view("id") is .Some(id_v) {
+        Option<str>.Some(id_v.encode())
+    } else {
+        Option<str>.None
+    }
+
+    let jsonrpc_ok: bool = match arg_opt_str(root, "jsonrpc") {
+        .Some(ver) => ver == "2.0",
+        .None => false,
+    }
+    if !jsonrpc_ok {
+        let id_j: str = id_json_opt ?? "null"
+        return Option<str>.Some(make_rpc_error(id_j, RPC_INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\""))
+    }
+
+    let method: str = match arg_opt_str(root, "method") {
+        .Some(m) => m,
+        .None => {
+            let id_j: str = id_json_opt ?? "null"
+            return Option<str>.Some(make_rpc_error(id_j, RPC_INVALID_REQUEST, "Invalid Request: missing or invalid 'method'"))
+        },
+    }
+
+    // Notifications omit "id" and must never receive a response.
+    let id_json: str = match id_json_opt {
+        .Some(id_s) => id_s,
+        .None => return Option<str>.None,
+    }
+
+    if method == "initialize" {
+        return Option<str>.Some(make_rpc_result_raw(id_json, build_initialize_result()))
+    }
+    if method == "ping" {
+        return Option<str>.Some(make_rpc_result_raw(id_json, "{}"))
+    }
+    if method == "resources/list" {
+        return Option<str>.Some(make_rpc_result_raw(id_json, "{\"resources\":[]}"))
+    }
+    if method == "prompts/list" {
+        return Option<str>.Some(make_rpc_result_raw(id_json, "{\"prompts\":[]}"))
+    }
+    if method == "tools/list" {
+        return Option<str>.Some(make_rpc_result_raw(id_json, build_tools_list_result()))
+    }
+    if method == "tools/call" {
+        let params_opt: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(root.get("params")?)
+        } catch {
+            std.NotFound => Option<std.json.Value>.None,
+        }
+        return Option<str>.Some(handle_tools_call(id_json, move params_opt, sock_path))
+    }
+
+    Option<str>.Some(make_rpc_error(id_json, RPC_METHOD_NOT_FOUND, "Method not found: $method"))
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 10u8 {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn write_mcp_line(resp: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+    out.push_str(resp)
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
+}
+
+pub fn run_mcp() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, http.Client, std.sys.Clock, UnixSock } {
+    let sock_path: str = muzak_core.control_sock_path()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+
+    loop {
+        while find_newline(rx.view_of()) is .Some(nl_idx) {
+            let line_len: u64 = if nl_idx > 0u64 && rx.view_of()[nl_idx - 1u64] == 13u8 {
+                nl_idx - 1u64
+            } else {
+                nl_idx
+            }
+            let line_str: str = try {
+                std.text.from_utf8_slice(rx.view_of()[0u64..line_len])?
+            } catch {
+                std.Malformed { .. } => "",
+            }
+            let rem_start: u64 = nl_idx + 1u64
+            let rem_len: u64 = rx.len() - rem_start
+            let next_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if rem_len > 4096u64 { rem_len } else { 4096u64 })
+            if rem_len > 0u64 {
+                next_rx.push_bytes(rx.view_of()[rem_start..rx.len()])
+            }
+            rx = move next_rx
+
+            if handle_mcp_request(line_str, sock_path) is .Some(resp) {
+                let write_res: Result<bool, std.sys.IoError> = try write_mcp_line(resp)
+                match write_res {
+                    .Ok(true) => (),
+                    .Ok(false) => return 0u8,
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("muzak mcp: stdout write error")
+                        return 1u8
+                    },
+                }
+            }
+        }
+
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut chunk)
+        match read_res {
+            .Ok(0u64) => {
+                if !rx.is_empty() {
+                    let tail_str: str = try {
+                        rx.to_str()?
+                    } catch {
+                        std.Malformed { .. } => "",
+                    }
+                    if handle_mcp_request(tail_str, sock_path) is .Some(resp) {
+                        let _ = try {
+                            let _ = write_mcp_line(resp)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    }
+                }
+                return 0u8
+            },
+            .Ok(_) => {
+                rx.push_bytes(chunk.view_of())
+            },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("muzak mcp: stdin read error")
+                return 1u8
+            },
+        }
+    }
+}

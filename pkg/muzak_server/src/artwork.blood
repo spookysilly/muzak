@@ -1,0 +1,133 @@
+namespace muzak_server;
+
+priv const MAX_ARTWORK_BYTES: u64 = 16_777_216u64
+priv const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV1A_PRIME: u64 = 0x00000100000001b3u64
+
+pub struct DecodedImage {
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub rgba: Vec<u8> = [],
+}
+
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let hash: u64 = FNV1A_OFFSET_BASIS
+    for i in 0u64..bytes.len() {
+        hash = hash ^ bytes[i].to_u64()
+        hash = hash * FNV1A_PRIME
+    }
+    hash
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+pub fn u64_to_hex16(v: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u8 = ((v >> shift) & 0xfu64).to_u8()
+        out.push_byte(hex_nibble(nib))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "0000000000000000",
+    }
+}
+
+pub fn artwork_cache_key(url: str) -> str {
+    u64_to_hex16(fnv1a_64(url))
+}
+
+pub fn artwork_cache_path(url: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let dir: str = std.path.join(muzak_core.cache_dir(), "artwork")
+    let key: str = artwork_cache_key(url)
+    std.path.join(dir, "${key}.img")
+}
+
+pub fn decode_artwork_bytes(bytes: [u8]) -> DecodedImage fails { muzak_core.CoreError } {
+    if bytes.len() == 0u64 {
+        fail muzak_core.CoreError { message: "artwork payload is empty" }
+    }
+    let img: image.Image = try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        image.Error.Malformed => fail muzak_core.CoreError { message: "artwork decode failed: malformed image" },
+        image.Error.Unsupported => fail muzak_core.CoreError { message: "artwork decode failed: unsupported image format" },
+        image.Error.PixelLimit { w, h } => fail muzak_core.CoreError { message: "artwork exceeds pixel limit (${w}x${h})" },
+    }
+    let image.Image { w, h, pixels } = move img
+    DecodedImage { width: w, height: h, rgba: pixels }
+}
+
+priv fn try_load_cached_artwork(cache_path: str) -> Option<DecodedImage> needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(cache_path) ?? false
+    if !exists {
+        return Option<DecodedImage>.None
+    }
+    let raw_opt: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(std.sys.Fs.read(cache_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<Vec<u8>>.None,
+    }
+    match move raw_opt {
+        .None => Option<DecodedImage>.None,
+        .Some(raw) => try {
+            Option<DecodedImage>.Some(decode_artwork_bytes(raw.view_of())?)
+        } catch {
+            muzak_core.CoreError { .. } => Option<DecodedImage>.None,
+        },
+    }
+}
+
+priv fn save_cached_artwork(cache_dir: str, cache_path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(cache_path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn fetch_artwork(url: str) -> DecodedImage needs { http.Client, std.sys.Fs, std.sys.Env } fails { muzak_core.CoreError } {
+    if url.is_empty() {
+        fail muzak_core.CoreError { message: "artwork URL is empty" }
+    }
+    let artwork_dir: str = std.path.join(muzak_core.cache_dir(), "artwork")
+    let key: str = artwork_cache_key(url)
+    let cache_path: str = std.path.join(artwork_dir, "${key}.img")
+
+    if try_load_cached_artwork(cache_path) is .Some(cached) {
+        return cached
+    }
+
+    let req: http.ClientRequest = try {
+        http.ClientRequest.get(url)
+            .with_header("User-Agent", muzak_core.client_user_agent())?
+            .with_max_response_bytes(MAX_ARTWORK_BYTES)
+    } catch {
+        _ => fail muzak_core.CoreError { message: "failed to construct artwork HTTP request" },
+    }
+
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail muzak_core.CoreError { message: "artwork HTTP request failed: ${err.describe()}" },
+    }
+
+    if !resp.is_ok() {
+        fail muzak_core.CoreError { message: "artwork HTTP status ${resp.status} for $url" }
+    }
+
+    let decoded: DecodedImage = decode_artwork_bytes(resp.body.view_of())?
+    let _saved: bool = save_cached_artwork(artwork_dir, cache_path, resp.body.view_of())
+    decoded
+}

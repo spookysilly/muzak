@@ -1,0 +1,1070 @@
+namespace muzak;
+
+// Rune/OpenCode V5 views matching screenshots/unified-home.png & screenshots/artist.png:
+//   - "Listen Now" Home with 2-col Quick Picks track grid + 5-col borderless artwork shelves + Show all toggle
+//   - Borderless Artist & Collection hero headers with Back pill, circular/rounded elevated art & Play/Shuffle pills
+//   - Crisp icon-only row actions (Heart, MoreHorizontal, Trash) with zero ASCII clutter
+
+pub fn draw_active_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    match s.route {
+        .Home => draw_home_view(s, mut v, p),
+        .Search => draw_search_view(s, mut v, p),
+        .LikedSongs => draw_liked_songs_view(s, mut v, p),
+        .Playlists => draw_playlists_view(s, mut v, p),
+        .Albums => draw_albums_view(s, mut v, p),
+        .History => draw_history_view(s, mut v, p),
+        .Queue => draw_queue_view(s, mut v, p),
+        .CollectionDetail { browse_id, title, kind } => draw_collection_view(s, mut v, p, browse_id, title, kind),
+        .ArtistPage { browse_id, name } => draw_artist_view(s, mut v, p, browse_id, name),
+    }
+}
+
+priv fn is_shelf_expanded(s: AppState, idx: u64) -> bool {
+    let i: u64 = 0u64
+    while i < s.expanded_shelves.len() {
+        if s.expanded_shelves[i] == idx { return true }
+        i += 1u64
+    }
+    false
+}
+
+// --- Shared Components ---
+
+priv fn draw_back_pill(mut v: ui.View<Msg>, p: UiPalette) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(p.bg_card),
+        hover_bg: .Some(p.bg_card_hover),
+        pressed_bg: .Some(p.bg_card_hover),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let lbl_st = v.style(st_text_secondary(p, font_small_medium()))
+    v.row("back_pill", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }, |mut v| {
+        v.on_click(Msg.NavBack)
+        draw_icon(mut v, "ic", IconKind.ChevronLeft, 13.0, p.text_secondary)
+        v.text("lbl", "Back", lbl_st)
+    })
+}
+
+priv fn draw_play_pill_btn(mut v: ui.View<Msg>, key: str, label: str, msg: Msg, p: UiPalette) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.contrast_bg),
+        hover_bg: .Some(p.contrast_hover),
+        pressed_bg: .Some(p.contrast_bg),
+        radius: 8.0,
+        pad: ui.Insets.xy(16.0, 7.0),
+        shadow_blur: 8.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.3 } else { 0.12 },
+    })
+    let lbl_st = v.style(st_text(p.contrast_ink, font_small_semibold()))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: st }, |mut v| {
+        v.on_click(msg.clone())
+        draw_icon(mut v, "ic", IconKind.Play, 12.5, p.contrast_ink)
+        v.text("lbl", label, lbl_st)
+    })
+}
+
+priv fn draw_shuffle_pill_btn(mut v: ui.View<Msg>, key: str, msg: Msg, p: UiPalette) {
+    let st = v.style(st_btn_secondary(p))
+    let lbl_st = v.style(st_text_primary(p, font_small_medium()))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: st }, |mut v| {
+        v.on_click(msg.clone())
+        draw_icon(mut v, "ic", IconKind.Shuffle, 12.5, p.text_secondary)
+        v.text("lbl", "Shuffle", lbl_st)
+    })
+}
+
+priv fn draw_signin_banner(mut v: ui.View<Msg>, p: UiPalette) {
+    let banner_st = v.style(ui.Style {
+        bg: .Some(p.bg_card),
+        radius: 10.0,
+        pad: ui.Insets.xy(16.0, 12.0),
+        shadow_blur: 10.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.25 } else { 0.06 },
+    })
+    let title_st = v.style(st_text_primary(p, font_body_semibold()))
+    let sub_st = v.style(st_text_secondary(p, font_small()))
+    let btn_st = v.style(st_btn_accent(p))
+
+    v.row("signin_banner", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: banner_st }, |mut v| {
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("t", "Connect YouTube Music", title_st)
+            v.text("s", "Sign in via WebKit or paste cookies to sync your personalized Home feed, Liked Songs, and Playlists.", sub_st)
+        })
+        v.button_styled("btn", "Sign In", btn_st, Msg.OpenModal(ActiveModal.Accounts))
+    })
+}
+
+priv fn draw_loading_block(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
+    let st = v.style(st_card_static(p))
+    let txt_st = v.style(st_text_muted(p, font_small_medium()))
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, style: st }, |mut v| {
+        v.text("lbl", label, txt_st)
+    })
+}
+
+priv fn draw_empty_block(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    detail: str,
+    action_label: str,
+    action_msg: Msg,
+    p: UiPalette,
+) {
+    let st = v.style(st_card_static(p))
+    let t_st = v.style(st_text_primary(p, font_section()))
+    let d_st = v.style(st_text_muted(p, font_small()))
+    let b_st = v.style(st_btn_secondary(p))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: st }, |mut v| {
+        v.text("title", title, t_st)
+        v.text("detail", detail, d_st)
+        if !action_label.is_empty() {
+            v.button_styled("act", action_label, b_st, action_msg.clone())
+        }
+    })
+}
+
+priv fn format_track_subtitle(tr: muzak_core.Track) -> str {
+    let out = tr.artist.clone()
+    if tr.album is .Some(alb) {
+        if !alb.is_empty() {
+            if !out.is_empty() {
+                out.push(" · ")
+            }
+            out.push(alb)
+        }
+    }
+    out
+}
+
+/// Compact Quick-Picks track tile (matches unified-home.png 2-column grid)
+priv fn draw_quick_pick_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    tr: muzak_core.Track,
+    play_msg: Msg,
+    s: AppState,
+    p: UiPalette,
+) {
+    let is_current = match s.current_track() {
+        .Some(cur) => cur.video_id == tr.video_id,
+        .None => false,
+    }
+    let row_st = v.style(st_row(p, is_current))
+    let title_st = v.style(if is_current {
+        st_text_accent(p, font_body_semibold())
+    } else {
+        st_text_primary(p, font_body_medium())
+    })
+    let sub_st = v.style(st_text_muted(p, font_caption()))
+    let dur_st = v.style(if is_current {
+        st_text_accent(p, font_mono_small())
+    } else {
+        st_text_muted(p, font_mono_small())
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+        v.on_click(play_msg.clone())
+        draw_cover_art(mut v, "art", 42.0, 6.0, tr.thumbnail_url, tr.title, s, p)
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("title", truncate_text(tr.title, 34u64), title_st)
+            let sub = format_track_subtitle(tr)
+            if !sub.is_empty() {
+                v.text("sub", truncate_text(sub, 38u64), sub_st)
+            }
+        })
+        v.text("dur", muzak_core.Track.display_duration(tr), dur_st)
+        draw_icon_btn(mut v, "more", IconKind.MoreHorizontal, 24.0, 14.0, p.text_muted, false, false, Msg.OpenContextMenu(tr.clone()), p)
+    })
+}
+
+/// Full-width numbered track row (matches artist.png Top Songs / Liked / Collection)
+priv fn draw_track_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    index_text: str,
+    tr: muzak_core.Track,
+    play_msg: Msg,
+    removable_playlist_id: Option<str>,
+    removable_browse_id: str,
+    s: AppState,
+    p: UiPalette,
+) {
+    let is_current = match s.current_track() {
+        .Some(cur) => cur.video_id == tr.video_id,
+        .None => false,
+    }
+    let is_liked = tr.is_liked || s.is_track_liked(tr.video_id)
+    let row_st = v.style(st_row(p, is_current))
+    let idx_st = v.style(st_text_muted(p, font_mono_small()))
+    let title_st = v.style(if is_current {
+        st_text_accent(p, font_body_semibold())
+    } else {
+        st_text_primary(p, font_body_medium())
+    })
+    let sub_st = v.style(st_text_muted(p, font_caption()))
+    let artist_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_color: .Some(p.text_primary),
+        color: .Some(p.text_muted),
+        font: font_caption(),
+        pad: ui.Insets.zero(),
+    })
+    let dur_st = v.style(if is_current {
+        st_text_accent(p, font_mono_small())
+    } else {
+        st_text_muted(p, font_mono_small())
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+        v.on_click(play_msg.clone())
+
+        // Index number or crisp accent play triangle when active
+        v.col("idx_col", ui.Box { w: .Fixed { pt: 22.0 }, h: .Hug, align: .Center, justify: .Center }, |mut v| {
+            if is_current {
+                draw_icon(mut v, "playing_ic", IconKind.Play, 11.0, p.accent)
+            } else {
+                v.text("idx", index_text, idx_st)
+            }
+        })
+
+        // 40x40 rounded-6pt cover art
+        draw_cover_art(mut v, "art", 40.0, 6.0, tr.thumbnail_url, tr.title, s, p)
+
+        // Title + Artist · Album
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("title", truncate_text(tr.title, 58u64), title_st)
+            v.row("sub_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                if !tr.artist.is_empty() {
+                    if tr.artist_browse_id is .Some(abid) {
+                        if !abid.is_empty() {
+                            v.button_styled(
+                                "artist_link",
+                                truncate_text(tr.artist, 34u64),
+                                artist_btn_st,
+                                Msg.OpenArtist { browse_id: abid.clone(), name: tr.artist.clone() },
+                            )
+                        } else {
+                            v.text("artist", truncate_text(tr.artist, 34u64), sub_st)
+                        }
+                    } else {
+                        v.text("artist", truncate_text(tr.artist, 34u64), sub_st)
+                    }
+                }
+                if tr.album is .Some(alb) {
+                    if !alb.is_empty() {
+                        if !tr.artist.is_empty() {
+                            v.text("dot", "·", sub_st)
+                        }
+                        v.text("alb", truncate_text(alb, 30u64), sub_st)
+                    }
+                }
+            })
+        })
+
+        // Right-aligned tabular duration + subtle icon actions
+        v.col("dur_col", ui.Box { w: .Fixed { pt: 44.0 }, h: .Hug, align: .End }, |mut v| {
+            v.text("dur", muzak_core.Track.display_duration(tr), dur_st)
+        })
+
+        let heart_kind = if is_liked { IconKind.HeartFilled } else { IconKind.Heart }
+        let heart_col = if is_liked { p.accent } else { p.text_muted }
+        draw_icon_btn(mut v, "like", heart_kind, 26.0, 14.0, heart_col, false, false, Msg.ToggleLikeTrack(tr.clone()), p)
+
+        if removable_playlist_id is .Some(pid) {
+            if tr.set_video_id is .Some(svid) {
+                draw_icon_btn(
+                    mut v,
+                    "rm",
+                    IconKind.Trash,
+                    26.0,
+                    13.5,
+                    p.danger,
+                    false,
+                    false,
+                    Msg.RemoveTrackFromCollection {
+                        playlist_id: pid.clone(),
+                        video_id: tr.video_id.clone(),
+                        set_video_id: svid.clone(),
+                        browse_id: removable_browse_id.clone(),
+                    },
+                    p,
+                )
+            }
+        }
+        draw_icon_btn(mut v, "more", IconKind.MoreHorizontal, 26.0, 14.0, p.text_muted, false, false, Msg.OpenContextMenu(tr.clone()), p)
+    })
+}
+
+/// Borderless Rune album / playlist / artist card (matches unified-home.png "Listen again")
+priv fn draw_browse_card(mut v: ui.View<Msg>, key: str, item: muzak_core.BrowseSummary, s: AppState, p: UiPalette) {
+    let card_st = v.style(st_shelf_card(p))
+    let title_st = v.style(st_text_primary(p, font_body_medium()))
+    let sub_st = v.style(st_text_muted(p, font_caption()))
+    let art_sz: f32 = 152.0
+    let art_rad = if item.kind is .Artist { art_sz * 0.5 } else { 8.0 }
+    let click_msg = match item.kind {
+        .Artist => Msg.OpenArtist { browse_id: item.browse_id.clone(), name: item.title.clone() },
+        _ => Msg.OpenCollection { browse_id: item.browse_id.clone(), title: item.title.clone(), kind: item.kind },
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, style: card_st }, |mut v| {
+        v.on_click(move click_msg)
+        draw_cover_art_elevated(mut v, "art", art_sz, art_rad, item.thumbnail_url, true, s, p)
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(2.0, 0.0) }, |mut v| {
+            v.text("title", truncate_text(item.title, 20u64), title_st)
+            if !item.subtitle.is_empty() {
+                v.text("sub", truncate_text(item.subtitle, 22u64), sub_st)
+            }
+        })
+    })
+}
+
+priv fn draw_browse_grid(mut v: ui.View<Msg>, key: str, items: Vec<muzak_core.BrowseSummary>, limit: u64, s: AppState, p: UiPalette) {
+    let tracks: [ui.GridTrack; 5] = [
+        ui.GridTrack.fr(1.0),
+        ui.GridTrack.fr(1.0),
+        ui.GridTrack.fr(1.0),
+        ui.GridTrack.fr(1.0),
+        ui.GridTrack.fr(1.0),
+    ]
+    let count = if limit > 0u64 && limit < items.len() { limit } else { items.len() }
+    v.grid(key, ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, tracks, |mut v| {
+        let i: u64 = 0u64
+        while i < count {
+            v.col_at("card_slot", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                draw_browse_card(mut v, "card", items[i], s, p)
+            })
+            i += 1u64
+        }
+    })
+}
+
+// --- 1. Home View ("Listen Now") ---
+
+priv fn draw_home_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let h1_st = v.style(st_text_primary(p, font_display()))
+    let sec_st = v.style(st_text_primary(p, font_section()))
+    let ghost_st = v.style(st_btn_ghost(p))
+
+    v.row("home_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+        v.text("h1", "Listen Now", h1_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        draw_icon_btn(mut v, "refresh", IconKind.Refresh, 28.0, 14.0, p.text_muted, false, false, Msg.RefreshCurrent, p)
+    })
+
+    if !s.is_signed_in() {
+        draw_signin_banner(mut v, p)
+    }
+
+    if s.home_loading && s.home_shelves.is_empty() {
+        draw_loading_block(mut v, "home_loading", "Loading recommendations...", p)
+        return
+    }
+
+    if s.home_error is .Some(err) {
+        if s.home_shelves.is_empty() {
+            draw_empty_block(mut v, "home_err", "Could not load Home", err, "Retry", Msg.RefreshCurrent, p)
+            return
+        }
+    }
+
+    if s.home_shelves.is_empty() {
+        draw_empty_block(
+            mut v,
+            "home_empty",
+            "No recommendations available",
+            "Sign in or search YouTube Music to start listening.",
+            "Open Search",
+            Msg.Navigate(ViewRoute.Search),
+            p,
+        )
+        return
+    }
+
+    let si: u64 = 0u64
+    while si < s.home_shelves.len() {
+        let shelf = s.home_shelves[si]
+        let shelf_idx = si
+        let expanded = is_shelf_expanded(s, shelf_idx)
+
+        let shelf_tracks: Vec<muzak_core.Track> = []
+        let shelf_browses: Vec<muzak_core.BrowseSummary> = []
+        let ii: u64 = 0u64
+        while ii < shelf.items.len() {
+            match shelf.items[ii] {
+                .TrackItem { track } => shelf_tracks.push(track.clone()),
+                .BrowseItem { summary } => shelf_browses.push(summary.clone()),
+            }
+            ii += 1u64
+        }
+
+        let track_limit: u64 = if expanded { shelf_tracks.len() } else { 8u64 }
+        let browse_limit: u64 = if expanded { shelf_browses.len() } else { 5u64 }
+        let can_toggle = shelf_tracks.len() > 8u64 || shelf_browses.len() > 5u64
+
+        v.col_at("shelf", si, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+            v.row("shelf_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                v.text("title", shelf.title, sec_st)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                if can_toggle {
+                    let toggle_lbl = if expanded { "Show less" } else { "Show all" }
+                    v.button_styled("toggle", toggle_lbl, ghost_st, Msg.ToggleHomeShelf(shelf_idx))
+                }
+            })
+
+            // 2-column Quick Picks grid (matches unified-home.png)
+            if !shelf_tracks.is_empty() {
+                let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+                let n_show = if track_limit < shelf_tracks.len() { track_limit } else { shelf_tracks.len() }
+                v.grid("tracks_grid", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, cols, |mut v| {
+                    let ti: u64 = 0u64
+                    while ti < n_show {
+                        v.col_at("tr_wrap", ti, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            draw_quick_pick_row(
+                                mut v,
+                                "tr",
+                                shelf_tracks[ti],
+                                Msg.PlayFromHomeShelf { shelf_idx, track_idx: ti },
+                                s,
+                                p,
+                            )
+                        })
+                        ti += 1u64
+                    }
+                })
+            }
+
+            if !shelf_browses.is_empty() {
+                draw_browse_grid(mut v, "grid", shelf_browses, browse_limit, s, p)
+            }
+        })
+        si += 1u64
+    }
+}
+
+// --- 2. Search View ---
+
+priv fn draw_search_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let h1_st = v.style(st_text_primary(p, font_display()))
+    let sec_st = v.style(st_text_primary(p, font_section()))
+
+    v.text("h1", "Search", h1_st)
+
+    let filters: [muzak_core.SearchFilter; 6] = [
+        muzak_core.SearchFilter.All,
+        muzak_core.SearchFilter.Songs,
+        muzak_core.SearchFilter.Videos,
+        muzak_core.SearchFilter.Albums,
+        muzak_core.SearchFilter.Artists,
+        muzak_core.SearchFilter.Playlists,
+    ]
+    v.row("filter_chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let f = filters[i]
+            let chip_st = v.style(st_chip(p, s.search_filter == f))
+            v.col_at("chip_wrap", i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                v.button_styled("chip", muzak_core.SearchFilter.label(f), chip_st, Msg.SetSearchFilter(f))
+            })
+            i += 1u64
+        }
+    })
+
+    if s.search_loading {
+        draw_loading_block(mut v, "search_loading", "Searching YouTube Music...", p)
+        return
+    }
+
+    if s.search_error is .Some(err) {
+        draw_empty_block(mut v, "search_err", "Search failed", err, "Retry", Msg.SubmitSearch, p)
+        return
+    }
+
+    let .Some(res) = s.search_results else {
+        // Quick suggestion chips matching Rune's Search empty state
+        let suggestions: [str; 5] = ["Daft Punk", "Tame Impala", "Nujabes", "Khruangbin", "Radiohead"]
+        let sub_st = v.style(st_text_muted(p, font_small()))
+        v.col("search_prompt", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { top: 8.0 } }, |mut v| {
+            v.text("hint", "Type in the search bar above and press Enter, or try a suggestion:", sub_st)
+            v.row("sugg_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                let chip_st = v.style(st_chip(p, false))
+                let si: u64 = 0u64
+                while si < 5u64 {
+                    let q = suggestions[si]
+                    v.col_at("sg", si, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                        v.button_styled("b", q, chip_st, Msg.SetSearchQuery(q.clone()))
+                    })
+                    si += 1u64
+                }
+            })
+        })
+        return
+    }
+
+    if res.tracks.is_empty() && res.albums.is_empty() && res.artists.is_empty() && res.playlists.is_empty() {
+        draw_empty_block(
+            mut v,
+            "search_none",
+            "No results for \"${res.query}\"",
+            "Try a different keyword or switch the filter chip above.",
+            "Clear Search",
+            Msg.ClearSearch,
+            p,
+        )
+        return
+    }
+
+    if !res.tracks.is_empty() {
+        v.col("sr_tracks", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            v.text("hdr", "Songs", sec_st)
+            let i: u64 = 0u64
+            while i < res.tracks.len() && i < s.list_limit {
+                v.col_at("sr_tr", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    draw_track_row(
+                        mut v,
+                        "tr",
+                        "${i + 1u64}",
+                        res.tracks[i],
+                        Msg.PlayFromSearch(i),
+                        Option<str>.None,
+                        "",
+                        s,
+                        p,
+                    )
+                })
+                i += 1u64
+            }
+        })
+    }
+
+    if !res.albums.is_empty() {
+        v.col("sr_albums", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+            v.text("hdr", "Albums", sec_st)
+            draw_browse_grid(mut v, "grid", res.albums, 0u64, s, p)
+        })
+    }
+
+    if !res.artists.is_empty() {
+        v.col("sr_artists", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+            v.text("hdr", "Artists", sec_st)
+            draw_browse_grid(mut v, "grid", res.artists, 0u64, s, p)
+        })
+    }
+
+    if !res.playlists.is_empty() {
+        v.col("sr_playlists", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+            v.text("hdr", "Playlists", sec_st)
+            draw_browse_grid(mut v, "grid", res.playlists, 0u64, s, p)
+        })
+    }
+}
+
+// --- 3. Liked Songs View ---
+
+priv fn draw_liked_songs_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let h1_st = v.style(st_text_primary(p, font_display()))
+    let sub_st = v.style(st_text_muted(p, font_small()))
+
+    v.row("liked_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("h1", "Liked Songs", h1_st)
+            v.text("sub", "${s.liked_tracks.len()} songs", sub_st)
+        })
+        if !s.liked_tracks.is_empty() {
+            draw_play_pill_btn(mut v, "play_all", "Play", Msg.PlayFromLiked(0u64), p)
+            draw_shuffle_pill_btn(mut v, "shuf_all", Msg.ShuffleLiked, p)
+        }
+        draw_icon_btn(mut v, "refresh", IconKind.Refresh, 28.0, 14.0, p.text_muted, false, false, Msg.RefreshCurrent, p)
+    })
+
+    if !s.is_signed_in() {
+        draw_signin_banner(mut v, p)
+    }
+
+    if s.liked_loading && s.liked_tracks.is_empty() {
+        draw_loading_block(mut v, "liked_loading", "Loading Liked Songs...", p)
+        return
+    }
+
+    if s.liked_tracks.is_empty() {
+        draw_empty_block(
+            mut v,
+            "liked_empty",
+            "No liked songs yet",
+            "Like songs while listening or sign in to load your YouTube Music Liked Songs.",
+            "Connect Account",
+            Msg.OpenModal(ActiveModal.Accounts),
+            p,
+        )
+        return
+    }
+
+    let visible = if s.list_limit < s.liked_tracks.len() { s.list_limit } else { s.liked_tracks.len() }
+    v.col("liked_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        let i: u64 = 0u64
+        while i < visible {
+            v.col_at("lk_row", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                draw_track_row(
+                    mut v,
+                    "tr",
+                    "${i + 1u64}",
+                    s.liked_tracks[i],
+                    Msg.PlayFromLiked(i),
+                    Option<str>.None,
+                    "",
+                    s,
+                    p,
+                )
+            })
+            i += 1u64
+        }
+        if visible < s.liked_tracks.len() {
+            let rem = s.liked_tracks.len() - visible
+            let more_st = v.style(st_btn_secondary(p))
+            v.row("liked_more_w", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 12.0 } }, |mut v| {
+                v.button_styled("more", "Show more (${rem} remaining)", more_st, Msg.ShowMoreList)
+            })
+        }
+    })
+}
+
+// --- 4. Playlists View ---
+
+priv fn draw_playlists_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let h1_st = v.style(st_text_primary(p, font_display()))
+    let btn_st = v.style(st_btn_secondary(p))
+    let lbl_st = v.style(st_text_primary(p, font_small_medium()))
+
+    v.row("pl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.text("h1", "Playlists", h1_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        v.row("new_pl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: btn_st }, |mut v| {
+            v.on_click(Msg.OpenCreatePlaylist { seed: Option<muzak_core.Track>.None })
+            draw_icon(mut v, "ic", IconKind.Plus, 13.0, p.text_primary)
+            v.text("lbl", "New Playlist", lbl_st)
+        })
+        draw_icon_btn(mut v, "refresh", IconKind.Refresh, 28.0, 14.0, p.text_muted, false, false, Msg.RefreshCurrent, p)
+    })
+
+    if !s.is_signed_in() {
+        draw_signin_banner(mut v, p)
+    }
+
+    if s.library_loading && s.library.playlists.is_empty() {
+        draw_loading_block(mut v, "pl_loading", "Loading your playlists...", p)
+        return
+    }
+
+    if s.library.playlists.is_empty() {
+        draw_empty_block(
+            mut v,
+            "pl_empty",
+            "No playlists found",
+            "Create a new playlist or sign in to view your YouTube Music playlists.",
+            "New Playlist",
+            Msg.OpenCreatePlaylist { seed: Option<muzak_core.Track>.None },
+            p,
+        )
+        return
+    }
+
+    draw_browse_grid(mut v, "pl_grid", s.library.playlists, 0u64, s, p)
+}
+
+// --- 5. Albums View ---
+
+priv fn draw_albums_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let h1_st = v.style(st_text_primary(p, font_display()))
+
+    v.row("alb_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.text("h1", "Albums", h1_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        draw_icon_btn(mut v, "refresh", IconKind.Refresh, 28.0, 14.0, p.text_muted, false, false, Msg.RefreshCurrent, p)
+    })
+
+    if !s.is_signed_in() {
+        draw_signin_banner(mut v, p)
+    }
+
+    if s.library_loading && s.library.albums.is_empty() {
+        draw_loading_block(mut v, "alb_loading", "Loading your albums...", p)
+        return
+    }
+
+    if s.library.albums.is_empty() {
+        draw_empty_block(
+            mut v,
+            "alb_empty",
+            "No saved albums",
+            "Albums saved in your YouTube Music library will appear here.",
+            "Search Albums",
+            Msg.Navigate(ViewRoute.Search),
+            p,
+        )
+        return
+    }
+
+    draw_browse_grid(mut v, "alb_grid", s.library.albums, 0u64, s, p)
+}
+
+// --- 6. History View ---
+
+priv fn draw_history_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let h1_st = v.style(st_text_primary(p, font_display()))
+    let danger_st = v.style(st_btn_danger(p))
+    let title_st = v.style(st_text_primary(p, font_body_medium()))
+    let sub_st = v.style(st_text_muted(p, font_caption()))
+
+    v.row("hist_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.text("h1", "History", h1_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if !s.history.is_empty() {
+            v.button_styled("clear_hist", "Clear History", danger_st, Msg.ClearHistory)
+        }
+        draw_icon_btn(mut v, "refresh", IconKind.Refresh, 28.0, 14.0, p.text_muted, false, false, Msg.RefreshCurrent, p)
+    })
+
+    if s.history_loading && s.history.is_empty() {
+        draw_loading_block(mut v, "hist_loading", "Loading history...", p)
+        return
+    }
+
+    if s.history.is_empty() {
+        draw_empty_block(
+            mut v,
+            "hist_empty",
+            "No listening history yet",
+            "Tracks you play are automatically saved locally.",
+            "Listen Now",
+            Msg.Navigate(ViewRoute.Home),
+            p,
+        )
+        return
+    }
+
+    let h_visible = if s.list_limit < s.history.len() { s.list_limit } else { s.history.len() }
+    v.col("hist_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        let i: u64 = 0u64
+        while i < h_visible {
+            let entry = s.history[i]
+            let tr = muzak_core.Track {
+                video_id: entry.video_id.clone(),
+                title: entry.title.clone(),
+                artist: entry.artist.clone(),
+                album: entry.album.clone(),
+                duration_secs: entry.duration_secs,
+                thumbnail_url: entry.thumbnail_url.clone(),
+            }
+            v.row_at("hist_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: v.style(st_row(p, false)) }, |mut v| {
+                v.on_click(Msg.PlayTrack(tr.clone()))
+                draw_cover_art(mut v, "art", 40.0, 6.0, entry.thumbnail_url, entry.title, s, p)
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    v.text("t", truncate_text(entry.title, 56u64), title_st)
+                    v.text("a", truncate_text(entry.artist, 46u64), sub_st)
+                })
+                draw_badge(mut v, "plays", "${entry.play_count}x", p)
+                draw_icon_btn(mut v, "more", IconKind.MoreHorizontal, 26.0, 14.0, p.text_muted, false, false, Msg.OpenContextMenu(tr), p)
+            })
+            i += 1u64
+        }
+    })
+}
+
+// --- 7. Queue View ---
+
+priv fn draw_queue_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let h1_st = v.style(st_text_primary(p, font_display()))
+    let sub_st = v.style(st_text_muted(p, font_small()))
+    let danger_st = v.style(st_btn_danger(p))
+    let badge_st = v.style(st_badge_accent(p))
+
+    v.row("q_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("h1", "Queue", h1_st)
+            v.text("sub", "${s.queue.len()} tracks", sub_st)
+        })
+        if s.up_next_loading {
+            v.text("upnext_tag", "Loading Up Next...", badge_st)
+        }
+        draw_icon_btn(mut v, "q_shuf", IconKind.Shuffle, 28.0, 14.5, if s.shuffle { p.accent } else { p.text_muted }, s.shuffle, false, Msg.ToggleShuffle, p)
+        let rep_kind = if s.repeat is .One { IconKind.RepeatOne } else { IconKind.Repeat }
+        let rep_active = !(s.repeat is .Off)
+        draw_icon_btn(mut v, "q_rep", rep_kind, 28.0, 14.5, if rep_active { p.accent } else { p.text_muted }, rep_active, false, Msg.CycleRepeat, p)
+        if !s.queue.is_empty() {
+            v.button_styled("q_clear", "Clear", danger_st, Msg.ClearQueue)
+        }
+    })
+
+    if s.queue.is_empty() {
+        draw_empty_block(
+            mut v,
+            "q_empty",
+            "Queue is empty",
+            "Play any song, album, or playlist to populate the queue.",
+            "Listen Now",
+            Msg.Navigate(ViewRoute.Home),
+            p,
+        )
+        return
+    }
+
+    let q_visible = if s.list_limit < s.queue.len() { s.list_limit } else { s.queue.len() }
+    v.col("q_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        let i: u64 = 0u64
+        while i < q_visible {
+            let tr = s.queue[i]
+            let is_cur = match s.queue_index {
+                .Some(ci) => ci == i,
+                .None => false,
+            }
+            let row_st = v.style(st_row(p, is_cur))
+            let idx_st = v.style(st_text_muted(p, font_mono_small()))
+            let title_st = v.style(if is_cur { st_text_accent(p, font_body_semibold()) } else { st_text_primary(p, font_body_medium()) })
+            let artist_st = v.style(st_text_muted(p, font_caption()))
+            let dur_st = v.style(if is_cur { st_text_accent(p, font_mono_small()) } else { st_text_muted(p, font_mono_small()) })
+
+            v.row_at("q_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+                v.on_click(Msg.JumpToQueueIndex(i))
+                v.col("idx_c", ui.Box { w: .Fixed { pt: 22.0 }, h: .Hug, align: .Center, justify: .Center }, |mut v| {
+                    if is_cur {
+                        draw_icon(mut v, "playing_ic", IconKind.Play, 11.0, p.accent)
+                    } else {
+                        v.text("idx", "${i + 1u64}", idx_st)
+                    }
+                })
+                draw_cover_art(mut v, "art", 40.0, 6.0, tr.thumbnail_url, tr.title, s, p)
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    v.text("title", truncate_text(tr.title, 56u64), title_st)
+                    v.text("artist", truncate_text(tr.artist, 46u64), artist_st)
+                })
+                v.text("dur", muzak_core.Track.display_duration(tr), dur_st)
+                draw_icon_btn(mut v, "rm", IconKind.Close, 24.0, 12.0, p.text_muted, false, false, Msg.RemoveFromQueue(i), p)
+            })
+            i += 1u64
+        }
+        if q_visible < s.queue.len() {
+            let rem = s.queue.len() - q_visible
+            let more_st = v.style(st_btn_secondary(p))
+            v.row("q_more_w", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 12.0 } }, |mut v| {
+                v.button_styled("more", "Show more (${rem} remaining)", more_st, Msg.ShowMoreList)
+            })
+        }
+    })
+}
+
+// --- 8. Collection Detail View (Album / Playlist) ---
+
+priv fn draw_collection_view(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    p: UiPalette,
+    browse_id: str,
+    fallback_title: str,
+    fallback_kind: muzak_core.BrowseKind,
+) {
+    let h1_st = v.style(st_text_primary(p, ui.Font.sized(28.0, ui.FACE_BOLD)))
+    let sub_st = v.style(st_text_secondary(p, font_body()))
+    let desc_st = v.style(st_text_muted(p, font_small()))
+    let danger_st = v.style(st_btn_danger(p))
+    let div_st = v.style(st_divider(p))
+
+    draw_back_pill(mut v, p)
+
+    if s.collection_loading && s.active_collection is .None {
+        draw_loading_block(mut v, "col_loading", "Loading ${fallback_title}...", p)
+        return
+    }
+
+    if s.collection_error is .Some(err) {
+        if s.active_collection is .None {
+            draw_empty_block(mut v, "col_err", "Failed to load collection", err, "Retry", Msg.RefreshCurrent, p)
+            return
+        }
+    }
+
+    let .Some(col) = s.active_collection else {
+        draw_empty_block(mut v, "col_missing", fallback_title, "No collection data loaded.", "Retry", Msg.RefreshCurrent, p)
+        return
+    }
+
+    let kind_label = match col.kind {
+        .Album => "Album",
+        .Playlist => "Playlist",
+        .Artist => "Artist",
+    }
+
+    // Borderless Rune hero section
+    v.row("col_hero", ui.Box { w: .Fill, h: .Hug, gap: 22.0, align: .Center }, |mut v| {
+        draw_cover_art_elevated(mut v, "hero_art", 148.0, 10.0, col.thumbnail_url, true, s, p)
+        v.col("hero_meta", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }, |mut v| {
+            v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_badge_accent(mut v, "kind", kind_label, p)
+                if !col.tracks.is_empty() {
+                    draw_badge(mut v, "cnt", "${col.tracks.len()} songs", p)
+                }
+            })
+            v.text("title", if col.title.is_empty() { fallback_title } else { col.title }, h1_st)
+            if !col.subtitle.is_empty() {
+                v.text("sub", col.subtitle, sub_st)
+            }
+            if !col.description.is_empty() {
+                v.text("desc", truncate_text(col.description, 160u64), desc_st)
+            }
+            v.row("hero_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }, |mut v| {
+                if !col.tracks.is_empty() {
+                    draw_play_pill_btn(mut v, "play_all", "Play", Msg.PlayFromCollection(0u64), p)
+                    draw_shuffle_pill_btn(mut v, "shuffle", Msg.ShuffleCollection, p)
+                }
+                if col.is_editable {
+                    if col.playlist_id is .Some(pid) {
+                        v.button_styled("del_pl", "Delete", danger_st, Msg.DeletePlaylist(pid.clone()))
+                    }
+                }
+            })
+        })
+    })
+
+    v.rect("col_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+    if col.tracks.is_empty() {
+        draw_empty_block(mut v, "col_empty", "No tracks in this collection", "Tracks added to this collection will appear here.", "", Msg.Noop, p)
+        return
+    }
+
+    let rm_pid = if col.is_editable { col.playlist_id.clone() } else { Option<str>.None }
+    let c_visible = if s.list_limit < col.tracks.len() { s.list_limit } else { col.tracks.len() }
+    v.col("col_tracks", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        let i: u64 = 0u64
+        while i < c_visible {
+            v.col_at("c_tr", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                draw_track_row(
+                    mut v,
+                    "tr",
+                    "${i + 1u64}",
+                    col.tracks[i],
+                    Msg.PlayFromCollection(i),
+                    rm_pid.clone(),
+                    browse_id.clone(),
+                    s,
+                    p,
+                )
+            })
+            i += 1u64
+        }
+        if c_visible < col.tracks.len() {
+            let rem = col.tracks.len() - c_visible
+            let more_st = v.style(st_btn_secondary(p))
+            v.row("c_more_w", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 12.0 } }, |mut v| {
+                v.button_styled("more", "Show more (${rem} remaining)", more_st, Msg.ShowMoreList)
+            })
+        }
+    })
+    let _ = fallback_kind
+}
+
+// --- 9. Artist Page View (matches screenshots/artist.png) ---
+
+priv fn draw_artist_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette, browse_id: str, fallback_name: str) {
+    let h1_st = v.style(st_text_primary(p, ui.Font.sized(28.0, ui.FACE_BOLD)))
+    let sec_st = v.style(st_text_primary(p, font_section()))
+    let sub_st = v.style(st_text_muted(p, font_small()))
+    let div_st = v.style(st_divider(p))
+
+    draw_back_pill(mut v, p)
+
+    if s.artist_loading && s.active_artist is .None {
+        draw_loading_block(mut v, "art_loading", "Loading ${fallback_name}...", p)
+        return
+    }
+
+    if s.artist_error is .Some(err) {
+        if s.active_artist is .None {
+            draw_empty_block(mut v, "art_err", "Could not load artist", err, "Retry", Msg.RefreshCurrent, p)
+            return
+        }
+    }
+
+    let .Some(ap) = s.active_artist else {
+        draw_empty_block(mut v, "art_missing", fallback_name, "No artist data loaded.", "Retry", Msg.RefreshCurrent, p)
+        return
+    }
+
+    // Borderless Rune Artist hero (exact artist.png structure)
+    v.row("art_hero", ui.Box { w: .Fill, h: .Hug, gap: 22.0, align: .Center }, |mut v| {
+        draw_cover_art_elevated(mut v, "avatar", 136.0, 68.0, ap.thumbnail_url, true, s, p)
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }, |mut v| {
+            v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_badge_accent(mut v, "kind", "Artist", p)
+                if !ap.top_songs.is_empty() {
+                    draw_badge(mut v, "songs_cnt", "${ap.top_songs.len()} songs", p)
+                }
+                let rel_cnt = ap.albums.len() + ap.singles.len()
+                if rel_cnt > 0u64 {
+                    draw_badge(mut v, "rel_cnt", "${rel_cnt} releases", p)
+                }
+            })
+            v.text("name", if ap.name.is_empty() { fallback_name } else { ap.name }, h1_st)
+            if !ap.subscribers.is_empty() {
+                v.text("subs", ap.subscribers, sub_st)
+            } else if !ap.description.is_empty() {
+                v.text("desc", truncate_text(ap.description, 140u64), sub_st)
+            }
+            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }, |mut v| {
+                if !ap.top_songs.is_empty() {
+                    draw_play_pill_btn(mut v, "play_top", "Play", Msg.PlayFromArtistTop(0u64), p)
+                    draw_shuffle_pill_btn(mut v, "shuf_top", Msg.ShuffleArtistTop, p)
+                }
+            })
+        })
+    })
+
+    v.rect("art_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+    if !ap.top_songs.is_empty() {
+        v.col("art_top", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            v.text("hdr", "Top Songs", sec_st)
+            let i: u64 = 0u64
+            while i < ap.top_songs.len() {
+                v.col_at("top_tr", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    draw_track_row(
+                        mut v,
+                        "tr",
+                        "${i + 1u64}",
+                        ap.top_songs[i],
+                        Msg.PlayFromArtistTop(i),
+                        Option<str>.None,
+                        "",
+                        s,
+                        p,
+                    )
+                })
+                i += 1u64
+            }
+        })
+    }
+
+    if !ap.albums.is_empty() {
+        v.col("art_albums", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+            v.text("hdr", "Albums", sec_st)
+            draw_browse_grid(mut v, "grid", ap.albums, 0u64, s, p)
+        })
+    }
+
+    if !ap.singles.is_empty() {
+        v.col("art_singles", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+            v.text("hdr", "Singles & EPs", sec_st)
+            draw_browse_grid(mut v, "grid", ap.singles, 0u64, s, p)
+        })
+    }
+
+    if !ap.related_artists.is_empty() {
+        v.col("art_related", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+            v.text("hdr", "Fans Also Like", sec_st)
+            draw_browse_grid(mut v, "grid", ap.related_artists, 0u64, s, p)
+        })
+    }
+    let _ = browse_id
+}
