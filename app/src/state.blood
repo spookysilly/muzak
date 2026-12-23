@@ -373,7 +373,7 @@ pub fn AppState.show_toast(mut s: AppState, message: str, tone: ToastTone) {
     s.toast = ToastState {
         message: message.clone(),
         tone,
-        ttl_ticks: 55u64,
+        ttl_ticks: 20u64,
     }
 }
 
@@ -1209,6 +1209,26 @@ priv fn AppState.set_track_liked_local(mut s: AppState, video_id: str, liked: bo
         }
         s.liked_tracks = kept
     }
+}
+
+pub fn AppState.needs_fast_tick(s: AppState) -> bool {
+    if s.playback.status == muzak_core.PlaybackStatus.Playing
+        || s.playback.status == muzak_core.PlaybackStatus.Buffering
+    {
+        return true
+    }
+    if s.toast.ttl_ticks > 0u64 {
+        return true
+    }
+    if s.home_loading || s.search_loading || s.library_loading || s.liked_loading
+        || s.history_loading || s.collection_loading || s.artist_loading || s.up_next_loading
+    {
+        return true
+    }
+    if !s.pending_bg.is_empty() || !s.pending_artwork_uploads.is_empty() {
+        return true
+    }
+    false
 }
 
 // --- Message Update Reducer ---
