@@ -44,8 +44,6 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let search_box_st = v.style(ui.Style {
         bg: .Some(p.bg_input),
         hover_bg: .Some(p.bg_card_hover.with_alpha(0.85)),
-        border_w: 1.0,
-        border: .Some(p.border_subtle),
         radius: 8.0,
         pad: ui.Insets.xy(8.0, 0.0),
     })
@@ -142,8 +140,6 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
                 let av_st = v.style(ui.Style {
                     bg: .Some(avatar_bg),
                     hover_bg: .Some(p.bg_card_hover),
-                    border_w: 1.0,
-                    border: .Some(if s.is_signed_in() { p.border } else { p.accent.with_alpha(0.45) }),
                     corners: .Circle,
                 })
                 let av_txt_st = v.style(ui.Style {
@@ -277,8 +273,6 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
         let sub_st = v.style(st_text_muted(p, font_caption()))
         let av_st = v.style(ui.Style {
             bg: .Some(p.bg_card_hover),
-            border_w: 1.0,
-            border: .Some(p.border),
             corners: .Circle,
         })
         let av_txt_st = v.style(ui.Style {
@@ -349,25 +343,32 @@ priv fn draw_nav_row(
 }
 
 priv fn draw_stage(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
-    // Layer 1 stage + Layer 2 floating player capsule overlaid on top via v.stack!
+    // Layer 1 stage (borderless + Gaussian shadow) with an inner rounded clip ONLY around the
+    // scroll view, so Layer 2 floating player capsule's shadow is never cut by the stage's clip!
+    let clip_st = v.style(ui.Style {
+        radius: 12.0,
+        clip_children: true,
+    })
     v.stack("stage_stack", ui.Box { w: .Fill, h: .Fill, style: v.style(st_stage(p)) }, |mut v| {
-        // Scrollable primary view; memoized by s.view_rev so playback ticks skip rebuilding it!
-        v.scroll(
-            "stage_scroll",
-            ui.Box {
-                w: .Fill,
-                h: .Fill,
-                gap: 24.0,
-                pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 108.0 },
-            },
-            |mut v| {
-                v.memo("stage_view_memo", s.view_rev, |mut v| {
-                    draw_active_view(s, mut v, p)
-                })
-            },
-        )
+        v.col("stage_clip", ui.Box { w: .Fill, h: .Fill, style: clip_st }, |mut v| {
+            // Scrollable primary view; memoized by s.view_rev so playback ticks skip rebuilding it!
+            v.scroll(
+                "stage_scroll",
+                ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 24.0,
+                    pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 108.0 },
+                },
+                |mut v| {
+                    v.memo("stage_view_memo", s.view_rev, |mut v| {
+                        draw_active_view(s, mut v, p)
+                    })
+                },
+            )
+        })
 
-        // Centered floating player capsule pinned 12pt from bottom of stage
+        // Centered floating player capsule pinned 12pt from bottom of stage (sibling of stage_clip!)
         v.col(
             "player_dock_overlay",
             ui.Box {

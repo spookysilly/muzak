@@ -229,11 +229,9 @@ priv fn draw_eq_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
             }
         })
 
-        // Recessed Dark Frequency Response Curve Graph (smooth Bezier + area fill + dots)
+        // Recessed Dark Frequency Response Curve Graph (borderless soft shadow look)
         let chart_box_st = v.style(ui.Style {
             bg: .Some(p.bg_app),
-            border_w: 1.0,
-            border: .Some(p.border_subtle),
             radius: 10.0,
             pad: ui.Insets.xy(8.0, 6.0),
         })
@@ -455,8 +453,6 @@ priv fn draw_theme_picker_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) 
     let card_st = v.style(st_modal_card(p))
     let seg_wrap_st = v.style(ui.Style {
         bg: .Some(p.bg_app),
-        border_w: 1.0,
-        border: .Some(p.border_subtle),
         radius: 8.0,
         pad: ui.Insets.all(3.0),
     })
@@ -700,13 +696,13 @@ pub fn draw_toast(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
     let toast_st = v.style(ui.Style {
         bg: .Some(p.bg_player),
-        border_w: 1.0,
-        border: .Some(p.border),
+        border_w: 0.5,
+        border: .Some(p.rim_whisper),
         radius: 10.0,
         pad: ui.Insets.xy(12.0, 9.0),
-        shadow_blur: 18.0,
-        shadow_dy: 6.0,
-        shadow_alpha: 0.42,
+        shadow_blur: 22.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if p.is_dark { 0.55 } else { 0.16 },
     })
     let dot_st = v.style(ui.Style { bg: .Some(stripe_col), corners: .Circle })
     let msg_st = v.style(st_text_primary(p, font_small_medium()))

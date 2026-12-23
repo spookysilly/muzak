@@ -366,11 +366,13 @@ priv fn render_demo_screenshots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Windo
 
     // 2. Artist
     state.route = ViewRoute.ArtistPage { browse_id: "UCdaft", name: "Daft Punk" }
+    state.bump_all_views()
     step_demo_frames(mut runner, mut state)
     let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| { let _ = sh.screenshot("${out_dir}/artist.png") })
 
     // 3. Equalizer modal over Home
     state.route = ViewRoute.Home
+    state.bump_all_views()
     state.settings.eq = muzak_core.eq_preset_values(muzak_core.EqPreset.Electronic)
     state.modal = ActiveModal.Eq
     step_demo_frames(mut runner, mut state)

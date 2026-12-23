@@ -35,8 +35,6 @@ priv fn draw_back_pill(mut v: ui.View<Msg>, p: UiPalette) {
         bg: .Some(p.bg_card),
         hover_bg: .Some(p.bg_card_hover),
         pressed_bg: .Some(p.bg_card_hover),
-        border_w: 1.0,
-        border: .Some(p.border_subtle),
         radius: 7.0,
         pad: ui.Insets.xy(10.0, 5.0),
     })
@@ -80,10 +78,11 @@ priv fn draw_shuffle_pill_btn(mut v: ui.View<Msg>, key: str, msg: Msg, p: UiPale
 priv fn draw_signin_banner(mut v: ui.View<Msg>, p: UiPalette) {
     let banner_st = v.style(ui.Style {
         bg: .Some(p.bg_card),
-        border_w: 1.0,
-        border: .Some(p.border),
         radius: 10.0,
         pad: ui.Insets.xy(16.0, 12.0),
+        shadow_blur: 10.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.25 } else { 0.06 },
     })
     let title_st = v.style(st_text_primary(p, font_body_semibold()))
     let sub_st = v.style(st_text_secondary(p, font_small()))

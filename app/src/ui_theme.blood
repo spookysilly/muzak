@@ -1,10 +1,10 @@
 namespace muzak;
 
-// Rune/OpenCode V5 design tokens & elevation hierarchy:
-//   Layer 0 (bg_app):    Seamless deep window chrome + sidebar
-//   Layer 1 (bg_stage):  Raised rounded stage card inset 8pt from window edges
-//   Layer 2 (bg_player): Floating player capsule with crisp rim & raised drop shadow
-//   Layer 3 (modals):    Deep scrim + elevated dialog cards
+// OpenCode / Rune V5 surface hierarchy & analytical Gaussian elevation:
+//   Layer 0 (bg_app):    Seamless deep window chrome + sidebar (no dividers or borders)
+//   Layer 1 (bg_stage):  Borderless raised rounded stage lifted cleanly above bg_app + soft drop shadow
+//   Layer 2 (bg_player): Borderless floating player capsule lifted one tonal step above bg_stage + deep Gaussian shadow
+//   Layer 3 (modals):    Deep scrim + elevated borderless dialog card with soft Gaussian drop shadow
 
 @derive(Eq)
 pub struct UiPalette {
@@ -32,7 +32,8 @@ pub struct UiPalette {
     pub success: ui.Color,
     pub success_soft: ui.Color,
     pub backdrop: ui.Color,
-    pub rim_light: ui.Color,
+    pub rim_whisper: ui.Color,
+    pub divider: ui.Color,
     pub is_dark: bool,
 }
 
@@ -40,21 +41,78 @@ pub fn rgb_to_color(rgb: u32, alpha: f32) -> ui.Color {
     ui.Color.from_rgb(rgb, alpha)
 }
 
+priv fn srgb_channel_delta(a: u32, b: u32) -> u32 {
+    let ar = (a >> 16u32) & 0xffu32
+    let ag = (a >> 8u32) & 0xffu32
+    let ab = a & 0xffu32
+    let br = (b >> 16u32) & 0xffu32
+    let bg = (b >> 8u32) & 0xffu32
+    let bb = b & 0xffu32
+    let dr = if ar >= br { ar - br } else { br - ar }
+    let dg = if ag >= bg { ag - bg } else { bg - ag }
+    let db = if ab >= bb { ab - bb } else { bb - ab }
+    let m = if dr >= dg { dr } else { dg }
+    if m >= db { m } else { db }
+}
+
+priv fn lift_rgb(rgb: u32, add: u32) -> u32 {
+    let r = ((rgb >> 16u32) & 0xffu32) + add
+    let g = ((rgb >> 8u32) & 0xffu32) + add
+    let b = (rgb & 0xffu32) + add
+    let cr = if r > 255u32 { 255u32 } else { r }
+    let cg = if g > 255u32 { 255u32 } else { g }
+    let cb = if b > 255u32 { 255u32 } else { b }
+    (cr << 16u32) | (cg << 8u32) | cb
+}
+
 pub fn palette_from(tc: muzak_core.ThemeColors, mode: muzak_core.ThemeMode) -> UiPalette {
     let is_dark = mode is .Dark
     let accent = rgb_to_color(tc.accent, 1.0)
     let danger = rgb_to_color(tc.danger, 1.0)
     let success = rgb_to_color(tc.success, 1.0)
-    let bg_app = rgb_to_color(tc.bg_app, 1.0)
+
+    // Guarantee clean Rune tonal separation between Layer 0 (bg_app), Layer 1 (stage),
+    // Layer 2 (floating capsule), and cards so surfaces read cleanly via light & shadow without wireframe strokes.
+    let app_rgb = tc.bg_app
+    let stage_rgb = if is_dark && srgb_channel_delta(app_rgb, tc.bg_stage) < 9u32 {
+        lift_rgb(app_rgb, 10u32)
+    } else {
+        tc.bg_stage
+    }
+    let card_rgb = if is_dark && srgb_channel_delta(stage_rgb, tc.bg_card) < 8u32 {
+        lift_rgb(stage_rgb, 10u32)
+    } else {
+        tc.bg_card
+    }
+    let card_hover_rgb = if is_dark && srgb_channel_delta(card_rgb, tc.bg_card_hover) < 8u32 {
+        lift_rgb(card_rgb, 10u32)
+    } else {
+        tc.bg_card_hover
+    }
+    let player_rgb = if is_dark {
+        if srgb_channel_delta(stage_rgb, tc.bg_player) < 12u32 {
+            lift_rgb(stage_rgb, 14u32)
+        } else {
+            tc.bg_player
+        }
+    } else {
+        0xffffffu32
+    }
+    let input_rgb = if is_dark {
+        lift_rgb(app_rgb, 14u32)
+    } else {
+        tc.bg_input
+    }
+
+    let bg_app = rgb_to_color(app_rgb, 1.0)
     UiPalette {
         bg_app,
-        bg_stage: rgb_to_color(tc.bg_stage, 1.0),
-        // Layer 0: sidebar shares the exact deep surface as top chrome (no seam!)
+        bg_stage: rgb_to_color(stage_rgb, 1.0),
         bg_sidebar: bg_app,
-        bg_card: rgb_to_color(tc.bg_card, 1.0),
-        bg_card_hover: rgb_to_color(tc.bg_card_hover, 1.0),
-        bg_player: rgb_to_color(if tc.bg_player == tc.bg_stage { tc.bg_card } else { tc.bg_player }, 1.0),
-        bg_input: rgb_to_color(tc.bg_input, 1.0),
+        bg_card: rgb_to_color(card_rgb, 1.0),
+        bg_card_hover: rgb_to_color(card_hover_rgb, 1.0),
+        bg_player: rgb_to_color(player_rgb, 1.0),
+        bg_input: rgb_to_color(input_rgb, 1.0),
         border: rgb_to_color(tc.border, 1.0),
         border_subtle: rgb_to_color(tc.border_subtle, 1.0),
         text_primary: rgb_to_color(tc.text_primary, 1.0),
@@ -62,21 +120,25 @@ pub fn palette_from(tc: muzak_core.ThemeColors, mode: muzak_core.ThemeMode) -> U
         text_muted: rgb_to_color(tc.text_muted, 1.0),
         accent,
         accent_hover: rgb_to_color(tc.accent_hover, 1.0),
-        accent_soft: accent.with_alpha(if is_dark { 0.16 } else { 0.12 }),
+        accent_soft: accent.with_alpha(if is_dark { 0.14 } else { 0.11 }),
         accent_text: rgb_to_color(tc.accent_text, 1.0),
-        // High-contrast circular Play/Pause & primary pill button (like Rune's `bg_icon_button_contrast`)
         contrast_bg: if is_dark { ui.Color.from_rgb(0xededf0u32, 1.0) } else { ui.Color.from_rgb(0x171719u32, 1.0) },
         contrast_hover: if is_dark { ui.Color.from_rgb(0xffffffu32, 1.0) } else { ui.Color.from_rgb(0x2a2a2eu32, 1.0) },
         contrast_ink: if is_dark { ui.Color.from_rgb(0x141416u32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) },
         danger,
-        danger_soft: danger.with_alpha(0.16),
+        danger_soft: danger.with_alpha(0.15),
         success,
-        success_soft: success.with_alpha(0.16),
-        backdrop: ui.Color.from_rgb(0x000000u32, if is_dark { 0.64 } else { 0.38 }),
-        rim_light: if is_dark {
-            ui.Color.from_rgb(0xffffffu32, 0.065)
+        success_soft: success.with_alpha(0.15),
+        backdrop: ui.Color.from_rgb(0x000000u32, if is_dark { 0.62 } else { 0.34 }),
+        rim_whisper: if is_dark {
+            ui.Color.from_rgb(0xffffffu32, 0.045)
         } else {
-            ui.Color.from_rgb(0x000000u32, 0.08)
+            ui.Color.from_rgb(0x000000u32, 0.055)
+        },
+        divider: if is_dark {
+            ui.Color.from_rgb(0xffffffu32, 0.055)
+        } else {
+            ui.Color.from_rgb(0x000000u32, 0.065)
         },
         is_dark,
     }
@@ -89,7 +151,7 @@ pub fn ui_tokens_theme(mode: muzak_core.ThemeMode) -> ui.tokens.Theme {
     }
 }
 
-// --- Typography (matching Rune's `ty::DISPLAY`, `ty::HEADING`, `k.ty.ui_medium`, `ty::mono_time`) ---
+// --- Typography ---
 
 pub fn font_display() -> ui.Font { ui.Font.sized(26.0, ui.FACE_BOLD) }
 pub fn font_title() -> ui.Font { ui.Font.sized(18.0, ui.FACE_BOLD) }
@@ -104,7 +166,7 @@ pub fn font_caption() -> ui.Font { ui.Font.sized(11.0, ui.FACE_MEDIUM) }
 pub fn font_mono_small() -> ui.Font { ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) }
 pub fn font_mono_caption() -> ui.Font { ui.Font.sized(10.5, ui.FACE_TABULAR_MONO) }
 
-// --- Container & Surface Styles ---
+// --- Borderless Elevated Surfaces ---
 
 pub fn st_app_bg(p: UiPalette) -> ui.Style {
     ui.Style { bg: .Some(p.bg_app) }
@@ -117,16 +179,14 @@ pub fn st_sidebar(p: UiPalette) -> ui.Style {
     }
 }
 
+/// Borderless Layer 1 workspace stage (pure tonal lift + soft analytical Gaussian drop shadow)
 pub fn st_stage(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_stage),
-        border_w: 1.0,
-        border: .Some(p.rim_light),
         radius: 12.0,
-        clip_children: true,
         shadow_blur: 14.0,
-        shadow_dy: 3.0,
-        shadow_alpha: if p.is_dark { 0.34 } else { 0.08 },
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.42 } else { 0.08 },
     }
 }
 
@@ -142,20 +202,19 @@ pub fn st_card(p: UiPalette) -> ui.Style {
         bg: .Some(p.bg_card),
         hover_bg: .Some(p.bg_card_hover),
         pressed_bg: .Some(p.bg_card_hover),
-        border_w: 1.0,
-        border: .Some(p.border_subtle),
-        hover_border: .Some(p.border),
         radius: 10.0,
         pad: ui.Insets.all(10.0),
+        shadow_blur: 8.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.22 } else { 0.05 },
         clip_children: true,
     }
 }
 
-/// Borderless Rune shelf card (subtle hover wash only, artwork carries the visual weight)
 pub fn st_shelf_card(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(p.bg_card.with_alpha(0.75)),
+        hover_bg: .Some(p.bg_card.with_alpha(0.65)),
         pressed_bg: .Some(p.bg_card_hover),
         radius: 10.0,
         pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 8.0 },
@@ -165,8 +224,6 @@ pub fn st_shelf_card(p: UiPalette) -> ui.Style {
 pub fn st_card_static(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_card),
-        border_w: 1.0,
-        border: .Some(p.border_subtle),
         radius: 10.0,
         pad: ui.Insets.all(14.0),
     }
@@ -175,18 +232,21 @@ pub fn st_card_static(p: UiPalette) -> ui.Style {
 pub fn st_row(p: UiPalette, active: bool) -> ui.Style {
     if active {
         ui.Style {
-            bg: .Some(p.bg_card.with_alpha(0.9)),
+            bg: .Some(p.bg_card),
             hover_bg: .Some(p.bg_card_hover),
             pressed_bg: .Some(p.bg_card_hover),
-            border_w: 1.0,
-            border: .Some(p.accent.with_alpha(0.35)),
+            border_w: 0.5,
+            border: .Some(p.accent.with_alpha(0.28)),
             radius: 8.0,
             pad: ui.Insets.xy(10.0, 6.0),
+            shadow_blur: 8.0,
+            shadow_dy: 2.0,
+            shadow_alpha: if p.is_dark { 0.22 } else { 0.05 },
         }
     } else {
         ui.Style {
             bg: .Some(ui.Color.clear()),
-            hover_bg: .Some(p.bg_card.with_alpha(0.8)),
+            hover_bg: .Some(p.bg_card.with_alpha(0.75)),
             pressed_bg: .Some(p.bg_card_hover),
             radius: 8.0,
             pad: ui.Insets.xy(10.0, 6.0),
@@ -197,7 +257,7 @@ pub fn st_row(p: UiPalette, active: bool) -> ui.Style {
 pub fn st_nav_item(p: UiPalette, active: bool) -> ui.Style {
     if active {
         ui.Style {
-            bg: .Some(p.bg_card_hover.with_alpha(0.85)),
+            bg: .Some(p.bg_card),
             hover_bg: .Some(p.bg_card_hover),
             pressed_bg: .Some(p.bg_card_hover),
             color: .Some(p.text_primary),
@@ -208,8 +268,8 @@ pub fn st_nav_item(p: UiPalette, active: bool) -> ui.Style {
     } else {
         ui.Style {
             bg: .Some(ui.Color.clear()),
-            hover_bg: .Some(p.bg_card.with_alpha(0.75)),
-            pressed_bg: .Some(p.bg_card_hover),
+            hover_bg: .Some(p.bg_card.with_alpha(0.6)),
+            pressed_bg: .Some(p.bg_card),
             color: .Some(p.text_secondary),
             hover_color: .Some(p.text_primary),
             font: font_body(),
@@ -252,6 +312,9 @@ pub fn st_btn_primary(p: UiPalette) -> ui.Style {
         font: font_small_semibold(),
         radius: 8.0,
         pad: ui.Insets.xy(14.0, 6.0),
+        shadow_blur: 6.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.3 } else { 0.1 },
     }
 }
 
@@ -264,6 +327,9 @@ pub fn st_btn_accent(p: UiPalette) -> ui.Style {
         font: font_small_semibold(),
         radius: 8.0,
         pad: ui.Insets.xy(14.0, 6.0),
+        shadow_blur: 8.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.32 } else { 0.14 },
     }
 }
 
@@ -274,9 +340,9 @@ pub fn st_btn_play_circle(p: UiPalette) -> ui.Style {
         pressed_bg: .Some(p.contrast_bg),
         color: .Some(p.contrast_ink),
         corners: .Circle,
-        shadow_blur: 8.0,
+        shadow_blur: 10.0,
         shadow_dy: 2.0,
-        shadow_alpha: if p.is_dark { 0.35 } else { 0.14 },
+        shadow_alpha: if p.is_dark { 0.38 } else { 0.14 },
         pad: ui.Insets.zero(),
     }
 }
@@ -286,19 +352,20 @@ pub fn st_btn_secondary(p: UiPalette) -> ui.Style {
         bg: .Some(p.bg_card),
         hover_bg: .Some(p.bg_card_hover),
         pressed_bg: .Some(p.bg_card_hover),
-        border_w: 1.0,
-        border: .Some(p.border),
         color: .Some(p.text_primary),
         font: font_small_medium(),
         radius: 7.0,
         pad: ui.Insets.xy(12.0, 5.0),
+        shadow_blur: 5.0,
+        shadow_dy: 1.0,
+        shadow_alpha: if p.is_dark { 0.2 } else { 0.05 },
     }
 }
 
 pub fn st_btn_ghost(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(p.bg_card_hover.with_alpha(0.7)),
+        hover_bg: .Some(p.bg_card_hover.with_alpha(0.65)),
         pressed_bg: .Some(p.bg_card_hover),
         color: .Some(p.text_secondary),
         hover_color: .Some(p.text_primary),
@@ -314,8 +381,6 @@ pub fn st_btn_icon(p: UiPalette, active: bool) -> ui.Style {
             bg: .Some(p.accent_soft),
             hover_bg: .Some(p.accent_soft),
             pressed_bg: .Some(p.accent_soft),
-            border_w: 1.0,
-            border: .Some(p.accent.with_alpha(0.35)),
             color: .Some(p.accent),
             font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center),
             radius: 6.0,
@@ -324,7 +389,7 @@ pub fn st_btn_icon(p: UiPalette, active: bool) -> ui.Style {
     } else {
         ui.Style {
             bg: .Some(ui.Color.clear()),
-            hover_bg: .Some(p.bg_card_hover.with_alpha(0.7)),
+            hover_bg: .Some(p.bg_card_hover.with_alpha(0.65)),
             pressed_bg: .Some(p.bg_card_hover),
             color: .Some(p.text_secondary),
             hover_color: .Some(p.text_primary),
@@ -340,8 +405,6 @@ pub fn st_btn_danger(p: UiPalette) -> ui.Style {
         bg: .Some(p.danger_soft),
         hover_bg: .Some(p.danger),
         pressed_bg: .Some(p.danger),
-        border_w: 1.0,
-        border: .Some(p.danger.with_alpha(0.45)),
         color: .Some(p.danger),
         hover_color: .Some(p.accent_text),
         font: font_small_semibold(),
@@ -357,7 +420,7 @@ pub fn st_chip(p: UiPalette, active: bool) -> ui.Style {
             hover_bg: .Some(p.accent_soft),
             pressed_bg: .Some(p.accent_soft),
             border_w: 1.0,
-            border: .Some(p.accent),
+            border: .Some(p.accent.with_alpha(0.75)),
             color: .Some(p.accent),
             font: font_small_medium(),
             corners: .Capsule,
@@ -365,11 +428,9 @@ pub fn st_chip(p: UiPalette, active: bool) -> ui.Style {
         }
     } else {
         ui.Style {
-            bg: .Some(p.bg_stage),
+            bg: .Some(p.bg_card),
             hover_bg: .Some(p.bg_card_hover),
             pressed_bg: .Some(p.bg_card_hover),
-            border_w: 1.0,
-            border: .Some(p.border),
             color: .Some(p.text_secondary),
             hover_color: .Some(p.text_primary),
             font: font_small(),
@@ -381,21 +442,17 @@ pub fn st_chip(p: UiPalette, active: bool) -> ui.Style {
 
 pub fn st_badge(p: UiPalette) -> ui.Style {
     ui.Style {
-        bg: .Some(p.bg_card_hover),
-        border_w: 1.0,
-        border: .Some(p.border_subtle),
+        bg: .Some(p.bg_card),
         color: .Some(p.text_secondary),
         font: font_mono_caption(),
         radius: 5.0,
-        pad: ui.Insets.xy(6.0, 2.0),
+        pad: ui.Insets.xy(7.0, 2.0),
     }
 }
 
 pub fn st_badge_accent(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.accent_soft),
-        border_w: 1.0,
-        border: .Some(p.accent.with_alpha(0.35)),
         color: .Some(p.accent),
         font: font_caption(),
         radius: 5.0,
@@ -405,9 +462,7 @@ pub fn st_badge_accent(p: UiPalette) -> ui.Style {
 
 pub fn st_keybind(p: UiPalette) -> ui.Style {
     ui.Style {
-        bg: .Some(p.bg_card_hover.with_alpha(0.8)),
-        border_w: 1.0,
-        border: .Some(p.border_subtle),
+        bg: .Some(p.bg_card),
         color: .Some(p.text_muted),
         font: font_mono_caption(),
         radius: 4.0,
@@ -415,7 +470,6 @@ pub fn st_keybind(p: UiPalette) -> ui.Style {
     }
 }
 
-/// Real pill-boxed badge (Blood `v.text` paints glyphs only; wrapping in `v.row` renders fill/border/radius).
 pub fn draw_badge(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
     let box_st = v.style(st_badge(p))
     let txt_st = v.style(st_text_secondary(p, font_mono_caption()))
@@ -444,9 +498,6 @@ pub fn st_input(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_input),
         hover_bg: .Some(p.bg_card_hover),
-        border_w: 1.0,
-        border: .Some(p.border),
-        hover_border: .Some(p.border),
         color: .Some(p.text_primary),
         caret_ink: .Some(p.accent),
         font: font_body(),
@@ -465,18 +516,18 @@ pub fn st_input_plain(p: UiPalette) -> ui.Style {
     }
 }
 
-// --- Player Capsule & Overlays (Rune V5 concentric 4pt art + 8pt pad = 12pt radius) ---
+// --- Layer 2 Floating Player Capsule & Layer 3 Overlays (borderless + silky Wallace Gaussian shadows) ---
 
 pub fn st_player_capsule(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_player),
-        border_w: 1.0,
-        border: .Some(p.rim_light),
+        border_w: 0.5,
+        border: .Some(p.rim_whisper),
         radius: 12.0,
         pad: ui.Insets.xy(10.0, 8.0),
-        shadow_blur: 22.0,
-        shadow_dy: 6.0,
-        shadow_alpha: if p.is_dark { 0.48 } else { 0.16 },
+        shadow_blur: 24.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if p.is_dark { 0.62 } else { 0.16 },
     }
 }
 
@@ -491,22 +542,22 @@ pub fn st_modal_backdrop(p: UiPalette) -> ui.Style {
 pub fn st_modal_card(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_stage),
-        border_w: 1.0,
-        border: .Some(p.border),
+        border_w: 0.5,
+        border: .Some(p.rim_whisper),
         radius: 14.0,
         pad: ui.Insets.all(18.0),
-        shadow_blur: 32.0,
-        shadow_dy: 12.0,
-        shadow_alpha: if p.is_dark { 0.6 } else { 0.22 },
+        shadow_blur: 36.0,
+        shadow_dy: 14.0,
+        shadow_alpha: if p.is_dark { 0.68 } else { 0.22 },
         clip_children: true,
     }
 }
 
 pub fn st_divider(p: UiPalette) -> ui.Style {
-    ui.Style { bg: .Some(p.border_subtle) }
+    ui.Style { bg: .Some(p.divider) }
 }
 
-// --- Helpers & Artwork (Rune-style dark recessed placeholder with subtle Music Note icon) ---
+// --- Helpers & Borderless Elevated Artwork ---
 
 pub fn monogram_letter(title: str) -> str {
     let n = title.len()
@@ -565,30 +616,25 @@ pub fn draw_cover_art_elevated(
         .Some(u) => s.lookup_artwork(u),
         .None => ui.ImageId.none(),
     }
-    let sh_blur = if elevated { 14.0 } else { 0.0 }
-    let sh_dy = if elevated { 4.0 } else { 0.0 }
+    let sh_blur = if elevated { 16.0 } else { 4.0 }
+    let sh_dy = if elevated { 6.0 } else { 1.0 }
     let sh_alpha = if elevated {
-        if p.is_dark { 0.36 } else { 0.14 }
+        if p.is_dark { 0.44 } else { 0.14 }
     } else {
-        0.0
+        if p.is_dark { 0.24 } else { 0.06 }
     }
     if !img_id.is_none() {
-        let st = v.style(ui.Style {
+        v.image_styled(key, ui.Size { w: size, h: size }, img_id, v.style(ui.Style {
             radius,
             clip_children: true,
-            border_w: 1.0,
-            border: .Some(p.rim_light),
             shadow_blur: sh_blur,
             shadow_dy: sh_dy,
             shadow_alpha: sh_alpha,
-        })
-        v.image_styled(key, ui.Size { w: size, h: size }, img_id, st)
+        }))
     } else {
         let tile_st = v.style(ui.Style {
             bg: .Some(p.bg_card),
             radius,
-            border_w: 1.0,
-            border: .Some(p.border_subtle),
             shadow_blur: sh_blur,
             shadow_dy: sh_dy,
             shadow_alpha: sh_alpha,
@@ -604,7 +650,7 @@ pub fn draw_cover_art_elevated(
                 style: tile_st,
             },
             |mut v| {
-                draw_icon(mut v, "note", IconKind.Music, icon_sz, p.text_muted.with_alpha(0.55))
+                draw_icon(mut v, "note", IconKind.Music, icon_sz, p.text_muted.with_alpha(0.45))
             },
         )
     }
