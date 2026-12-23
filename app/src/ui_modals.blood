@@ -1,0 +1,603 @@
+namespace muzak;
+
+pub fn draw_modals(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    if s.modal is .None { return }
+
+    let backdrop_st = v.style(st_modal_backdrop(p))
+    v.stack("modal_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st }, |mut v| {
+        // Click outside dialog card to dismiss
+        let dismiss_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.col("backdrop_hit", ui.Box { w: .Fill, h: .Fill, style: dismiss_st }, |mut v| {
+            v.on_click(Msg.CloseModal)
+        })
+
+        // Centered modal container
+        v.col("modal_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }, |mut v| {
+            match s.modal {
+                .Accounts => draw_accounts_modal(s, mut v, p),
+                .Eq => draw_eq_modal(s, mut v, p),
+                .ThemePicker => draw_theme_picker_modal(s, mut v, p),
+                .CreatePlaylist => draw_create_playlist_modal(s, mut v, p),
+                .AddToPlaylist => draw_add_to_playlist_modal(s, mut v, p),
+                .ContextMenu => draw_context_menu_modal(s, mut v, p),
+                .None => {},
+            }
+        })
+    })
+}
+
+priv fn draw_modal_header(mut v: ui.View<Msg>, title: str, p: UiPalette) {
+    let title_st = v.style(st_text_primary(p, font_title()))
+    let close_st = v.style(st_btn_ghost(p))
+    v.row("modal_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+        v.text("title", title, title_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        v.button_styled("close", "Close", close_st, Msg.CloseModal)
+    })
+}
+
+// --- 1. Accounts & Quality Modal ---
+
+priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let card_st = v.style(st_modal_card(p))
+    let sec_st = v.style(st_text_primary(p, font_section()))
+    let body_st = v.style(st_text_primary(p, font_body_medium()))
+    let sub_st = v.style(st_text_secondary(p, font_small()))
+    let pri_st = v.style(st_btn_primary(p))
+    let sec_btn_st = v.style(st_btn_secondary(p))
+    let danger_st = v.style(st_btn_danger(p))
+    let div_st = v.style(st_divider(p))
+    let input_st = v.style(st_input(p))
+
+    let status_st = v.style(if s.is_signed_in() {
+        ui.Style {
+            bg: .Some(p.success_soft),
+            color: .Some(p.success),
+            font: font_caption(),
+            corners: .Capsule,
+            pad: ui.Insets.xy(10.0, 3.0),
+        }
+    } else {
+        st_badge(p)
+    })
+
+    v.col("accounts_modal", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 14.0, style: card_st }, |mut v| {
+        draw_modal_header(mut v, "YouTube Music Account", p)
+
+        // Status box
+        let info_st = v.style(st_card_static(p))
+        v.col("acct_status", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: info_st }, |mut v| {
+            v.row("st_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                v.text("badge", if s.is_signed_in() { "Signed In" } else { "Not Signed In" }, status_st)
+                if s.is_signed_in() {
+                    v.text("name", s.account_display_name(), body_st)
+                }
+            })
+            if s.auth is .Some(creds) {
+                if creds.account_email is .Some(email) {
+                    if !email.is_empty() {
+                        v.text("email", email, sub_st)
+                    }
+                }
+                if creds.account_handle is .Some(handle) {
+                    if !handle.is_empty() {
+                        v.text("handle", handle, sub_st)
+                    }
+                }
+            }
+            v.row("login_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }, |mut v| {
+                v.button_styled("webkit_login", "Sign in via WebKit", pri_st, Msg.StartWebKitLogin)
+                if s.is_signed_in() {
+                    v.button_styled("sign_out", "Sign Out", danger_st, Msg.SignOut)
+                }
+            })
+        })
+
+        // Manual cookie entry
+        v.col("manual_cookie", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            v.text("hdr", "Manual Cookie Header", sec_st)
+            v.text("hint", "Alternatively, paste a Cookie header from music.youtube.com:", sub_st)
+            v.row("cookie_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.field(
+                    "cookie_input",
+                    "SAPISID=...; __Secure-3PAPISID=...",
+                    s.cookie_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: input_st },
+                    |move c: str| -> Msg { Msg.SetCookieInput(move c) },
+                )
+                v.on_key(.Enter, ui.Mods {}, Msg.SaveManualCookie)
+                v.button_styled("save_cookie", "Save", sec_btn_st, Msg.SaveManualCookie)
+            })
+        })
+
+        v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Audio quality selector
+        v.col("quality_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            v.text("hdr", "Audio Quality", sec_st)
+            let qualities: [muzak_core.AudioQuality; 3] = [
+                muzak_core.AudioQuality.Best,
+                muzak_core.AudioQuality.High,
+                muzak_core.AudioQuality.Standard,
+            ]
+            v.row("q_opts", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                let i: u64 = 0u64
+                while i < 3u64 {
+                    let q = qualities[i]
+                    let active = s.settings.audio_quality == q
+                    let opt_st = v.style(if active {
+                        ui.Style {
+                            bg: .Some(p.accent_soft),
+                            border_w: 1.0,
+                            border: .Some(p.accent),
+                            radius: 8.0,
+                            pad: ui.Insets.all(10.0),
+                        }
+                    } else {
+                        st_card(p)
+                    })
+                    let lbl_st = v.style(if active { st_text_accent(p, font_body_semibold()) } else { st_text_primary(p, font_body_medium()) })
+                    v.col_at("q_opt", i, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: opt_st }, |mut v| {
+                        v.on_click(Msg.SetAudioQuality(q))
+                        v.text("lbl", muzak_core.AudioQuality.label(q), lbl_st)
+                        v.text("det", muzak_core.AudioQuality.detail_label(q), sub_st)
+                    })
+                    i += 1u64
+                }
+            })
+        })
+    })
+}
+
+// --- 2. 10-Band EQ Panel ---
+
+priv fn draw_eq_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let card_st = v.style(st_modal_card(p))
+    let toggle_st = v.style(if s.settings.eq.enabled { st_btn_primary(p) } else { st_btn_secondary(p) })
+    let sec_btn_st = v.style(st_btn_secondary(p))
+    let lbl_st = v.style(st_text_secondary(p, font_caption()))
+    let val_st = v.style(st_text_primary(p, font_mono_caption()))
+    let small_btn_st = v.style(ui.Style {
+        bg: .Some(p.bg_card),
+        hover_bg: .Some(p.bg_card_hover),
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center),
+        radius: 5.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+
+    let eq = s.settings.eq
+    let bands = if eq.bands.len() == 10u64 { eq.bands } else { muzak_core.EqSettings.default().bands }
+    let band_labels = muzak_core.eq_band_labels()
+    let presets = muzak_core.all_eq_presets()
+
+    v.col("eq_modal", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
+        // Header + Enable/Reset controls
+        v.row("eq_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let t_st = v.style(st_text_primary(p, font_title()))
+            let close_st = v.style(st_btn_ghost(p))
+            v.text("t", "10-Band Equalizer", t_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("eq_en", if eq.enabled { "Enabled" } else { "Bypassed" }, toggle_st, Msg.ToggleEqEnabled)
+            v.button_styled("eq_reset", "Reset", sec_btn_st, Msg.ResetEq)
+            v.button_styled("close", "Close", close_st, Msg.CloseModal)
+        })
+
+        // 7 Preset chips
+        v.row("eq_presets", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            let i: u64 = 0u64
+            while i < presets.len() {
+                let pr = presets[i]
+                let active = eq.preset == pr
+                let chip_st = v.style(st_chip(p, active))
+                v.col_at("pr_slot", i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                    v.button_styled("btn", muzak_core.eq_preset_label(pr), chip_st, Msg.SelectEqPreset(pr))
+                })
+                i += 1u64
+            }
+        })
+
+        // Frequency response curve canvas
+        let chart_card_st = v.style(ui.Style {
+            bg: .Some(p.bg_card),
+            border_w: 1.0,
+            border: .Some(p.border_subtle),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+        v.col("eq_chart_box", ui.Box { w: .Fill, h: .Hug, style: chart_card_st }, |mut v| {
+            let line_col = if eq.enabled { p.accent } else { p.text_muted }
+            let grid_col = p.border
+            let preamp = eq.preamp_db
+            v.canvas_static("eq_curve", ui.Size { w: 560.0, h: 78.0 }, |mut c| {
+                let w: f32 = 560.0
+                let h: f32 = 78.0
+                let mid_y: f32 = h * 0.5
+                let grid_st = ui.canvas.StrokeStyle.plain(grid_col)
+                c.line(ui.canvas.Pt.new(0.0, mid_y), ui.canvas.Pt.new(w, mid_y), grid_st)
+                let curve_st = ui.canvas.StrokeStyle.plain(line_col)
+                let bi: u64 = 0u64
+                while bi + 1u64 < bands.len() {
+                    let x0 = (bi.to_f32() / 9.0) * (w - 20.0) + 10.0
+                    let x1 = ((bi + 1u64).to_f32() / 9.0) * (w - 20.0) + 10.0
+                    let g0 = clamp_f64(bands[bi] + preamp, -12.0, 12.0).to_f32()
+                    let g1 = clamp_f64(bands[bi + 1u64] + preamp, -12.0, 12.0).to_f32()
+                    let y0 = mid_y - (g0 / 12.0) * (h * 0.42)
+                    let y1 = mid_y - (g1 / 12.0) * (h * 0.42)
+                    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), curve_st)
+                    bi += 1u64
+                }
+            })
+        })
+
+        // Preamp slider row
+        v.row("preamp_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            v.text("lbl", "Preamp", lbl_st)
+            v.button_styled("pre_m", "-", small_btn_st, Msg.SetEqPreamp(eq.preamp_db - 1.0))
+            let pre_ratio = ui.clamp01(((eq.preamp_db + 12.0) / 24.0).to_f32())
+            draw_eq_horiz_bar(mut v, "pre_bar", pre_ratio, p, |r: f32| -> Msg {
+                Msg.SetEqPreamp(round_half_db(r.to_f64() * 24.0 - 12.0))
+            })
+            v.button_styled("pre_p", "+", small_btn_st, Msg.SetEqPreamp(eq.preamp_db + 1.0))
+            v.col("pre_v", ui.Box { w: .Fixed { pt: 52.0 }, h: .Hug, align: .End }, |mut v| {
+                v.text("v", format_db(eq.preamp_db), val_st)
+            })
+        })
+
+        // 10 Band fader columns
+        v.row("eq_bands", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            let bi: u64 = 0u64
+            while bi < 10u64 {
+                let db = bands[bi]
+                let freq_lbl = if bi < band_labels.len() { band_labels[bi] } else { "" }
+                let idx_copy = bi
+                v.col_at("band", bi, ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+                    v.text("db", format_db(db), val_st)
+                    v.button_styled("up", "+", small_btn_st, Msg.SetEqBand { index: idx_copy, gain_db: db + 1.0 })
+                    draw_eq_vert_fader(mut v, "fader", db, eq.enabled, p, |next_db: f64| -> Msg {
+                        Msg.SetEqBand { index: idx_copy, gain_db: next_db }
+                    })
+                    v.button_styled("dn", "-", small_btn_st, Msg.SetEqBand { index: idx_copy, gain_db: db - 1.0 })
+                    v.text("hz", freq_lbl, lbl_st)
+                })
+                bi += 1u64
+            }
+        })
+    })
+}
+
+priv fn draw_eq_horiz_bar(mut v: ui.View<Msg>, key: str, ratio: f32, p: UiPalette, on_ratio: |f32| -> Msg) {
+    let track_st = v.style(ui.Style { bg: .Some(p.border), corners: .Capsule, clip_children: true })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let f1 = if ratio > 0.002 { ratio } else { 0.0001 }
+    let f2 = if (1.0 - ratio) > 0.002 { 1.0 - ratio } else { 0.0001 }
+    let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(f1), ui.GridTrack.fr(f2)]
+
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 18.0 } }, |mut v| {
+        v.row("tr_c", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            v.grid("tr", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: track_st }, cols, |mut v| {
+                v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+                v.spacer("rest", .Fill, .Fill)
+            })
+        })
+        v.col("hit", ui.Box { w: .Fill, h: .Fill, style: hit_st }, |mut v| {
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel { return .None }
+                .Some(on_ratio(ev.ratio_x()))
+            })
+        })
+    })
+}
+
+priv fn draw_eq_vert_fader(mut v: ui.View<Msg>, key: str, db: f64, enabled: bool, p: UiPalette, on_db: |f64| -> Msg) {
+    let fader_h: f32 = 104.0
+    let norm = ui.clamp01(((db + 12.0) / 24.0).to_f32())
+    let fill_h = fader_h * norm
+    let empty_h = fader_h - fill_h
+    let track_st = v.style(ui.Style {
+        bg: .Some(p.border),
+        corners: .Capsule,
+        clip_children: true,
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(if enabled { p.accent } else { p.text_muted }),
+        corners: .Capsule,
+    })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+
+    v.stack(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: fader_h } }, |mut v| {
+        v.col("rail_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            v.col("rail", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fill, style: track_st }, |mut v| {
+                if empty_h > 0.5 {
+                    v.spacer("top", .Fill, .Fixed { pt: empty_h })
+                }
+                if fill_h > 0.5 {
+                    v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: fill_h }, style: fill_st })
+                }
+            })
+        })
+        v.col("hit", ui.Box { w: .Fill, h: .Fill, style: hit_st }, |mut v| {
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel { return .None }
+                let val = round_half_db((1.0 - ev.ratio_y().to_f64()) * 24.0 - 12.0)
+                .Some(on_db(val))
+            })
+        })
+    })
+}
+
+priv fn round_half_db(v: f64) -> f64 {
+    let c = clamp_f64(v, -12.0, 12.0)
+    std.f64.round(c * 2.0) / 2.0
+}
+
+priv fn format_db(db: f64) -> str {
+    let tenths = std.f64.round(db * 10.0).to_i64()
+    let sign = if tenths > 0 { "+" } else if tenths < 0 { "-" } else { "" }
+    let abs_t = if tenths < 0 { -tenths } else { tenths }
+    let whole = abs_t / 10
+    let frac = abs_t % 10
+    "${sign}${whole}.${frac}"
+}
+
+// --- 3. Theme Picker Modal ---
+
+priv fn draw_theme_picker_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let card_st = v.style(st_modal_card(p))
+    let dark_st = v.style(st_chip(p, s.settings.mode is .Dark))
+    let light_st = v.style(st_chip(p, s.settings.mode is .Light))
+    let sub_st = v.style(st_text_secondary(p, font_small()))
+
+    v.col("theme_modal", ui.Box { w: .Fixed { pt: 440.0 }, max_h: 540.0, gap: 12.0, style: card_st }, |mut v| {
+        draw_modal_header(mut v, "Appearance & Themes", p)
+
+        // Dark / Light toggle
+        v.row("mode_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text("lbl", "Mode:", sub_st)
+            v.button_styled("dark", "Dark", dark_st, Msg.SetThemeMode(muzak_core.ThemeMode.Dark))
+            v.button_styled("light", "Light", light_st, Msg.SetThemeMode(muzak_core.ThemeMode.Light))
+        })
+
+        // Scrollable theme list
+        v.scroll("theme_list", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 6.0 }, |mut v| {
+            let i: u64 = 0u64
+            while i < s.themes.len() {
+                let th = s.themes[i]
+                let active = s.settings.theme_id == th.id
+                let tc = match s.settings.mode {
+                    .Dark => th.dark,
+                    .Light => th.light,
+                }
+                let row_st = v.style(st_row(p, active))
+                let name_st = v.style(if active { st_text_accent(p, font_body_semibold()) } else { st_text_primary(p, font_body_medium()) })
+                let sw_bg = v.style(ui.Style { bg: .Some(rgb_to_color(tc.bg_stage, 1.0)), border_w: 1.0, border: .Some(p.border), corners: .Circle })
+                let sw_acc = v.style(ui.Style { bg: .Some(rgb_to_color(tc.accent, 1.0)), corners: .Circle })
+                let sw_txt = v.style(ui.Style { bg: .Some(rgb_to_color(tc.text_primary, 1.0)), corners: .Circle })
+
+                v.row_at("th_row", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+                    v.on_click(Msg.SelectTheme(th.id.clone()))
+                    v.row("swatches", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                        v.rect("s1", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: sw_bg })
+                        v.rect("s2", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: sw_acc })
+                        v.rect("s3", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: sw_txt })
+                    })
+                    v.text("name", th.name, name_st)
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    if active {
+                        let chk_st = v.style(st_badge_accent(p))
+                        v.text("chk", "Active", chk_st)
+                    }
+                })
+                i += 1u64
+            }
+        })
+    })
+}
+
+// --- 4. Create Playlist Modal ---
+
+priv fn draw_create_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let card_st = v.style(st_modal_card(p))
+    let lbl_st = v.style(st_text_secondary(p, font_small_medium()))
+    let input_st = v.style(st_input(p))
+    let pri_st = v.style(st_btn_primary(p))
+    let sec_st = v.style(st_btn_secondary(p))
+    let badge_st = v.style(st_badge_accent(p))
+
+    v.col("create_pl_modal", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
+        draw_modal_header(mut v, "New Playlist", p)
+
+        if s.create_pl_seed_track is .Some(seed) {
+            v.text("seed_tag", "Including: ${truncate_text(seed.title, 38u64)}", badge_st)
+        }
+
+        v.col("title_grp", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            v.text("lbl", "Title", lbl_st)
+            v.field(
+                "pl_title",
+                "My awesome playlist",
+                s.create_pl_title,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: input_st },
+                |move t: str| -> Msg { Msg.SetCreatePlaylistTitle(move t) },
+            )
+        })
+
+        v.col("desc_grp", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            v.text("lbl", "Description (optional)", lbl_st)
+            v.field(
+                "pl_desc",
+                "Add a description...",
+                s.create_pl_desc,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: input_st },
+                |move d: str| -> Msg { Msg.SetCreatePlaylistDesc(move d) },
+            )
+        })
+
+        v.col("priv_grp", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            v.text("lbl", "Privacy", lbl_st)
+            let privs: [muzak_core.PlaylistPrivacy; 3] = [
+                muzak_core.PlaylistPrivacy.Private,
+                muzak_core.PlaylistPrivacy.Unlisted,
+                muzak_core.PlaylistPrivacy.Public,
+            ]
+            v.row("priv_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                let i: u64 = 0u64
+                while i < 3u64 {
+                    let pr = privs[i]
+                    let chip_st = v.style(st_chip(p, s.create_pl_privacy == pr))
+                    v.col_at("pr_btn", i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                        v.button_styled("b", muzak_core.PlaylistPrivacy.label(pr), chip_st, Msg.SetCreatePlaylistPrivacy(pr))
+                    })
+                    i += 1u64
+                }
+            })
+        })
+
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 6.0 } }, |mut v| {
+            v.button_styled("cancel", "Cancel", sec_st, Msg.CloseModal)
+            v.button_styled("submit", if s.create_pl_submitting { "Creating..." } else { "Create Playlist" }, pri_st, Msg.SubmitCreatePlaylist)
+        })
+    })
+}
+
+// --- 5. Add to Playlist Modal ---
+
+priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let card_st = v.style(st_modal_card(p))
+    let sub_st = v.style(st_text_secondary(p, font_small()))
+    let title_st = v.style(st_text_primary(p, font_body_semibold()))
+    let pri_st = v.style(st_btn_primary(p))
+
+    v.col("add_pl_modal", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
+        draw_modal_header(mut v, "Add to Playlist", p)
+
+        if s.add_to_pl_track is .Some(tr) {
+            let info_st = v.style(st_card_static(p))
+            v.row("tr_info", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: info_st }, |mut v| {
+                draw_cover_art(mut v, "art", 36.0, 6.0, tr.thumbnail_url, tr.title, s, p)
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                    v.text("t", truncate_text(tr.title, 34u64), title_st)
+                    v.text("a", truncate_text(tr.artist, 34u64), sub_st)
+                })
+            })
+        }
+
+        if s.library.playlists.is_empty() {
+            v.text("empty", "No playlists found in your library.", sub_st)
+        } else {
+            v.scroll("pl_pick_list", ui.Box { w: .Fill, h: .Fixed { pt: 240.0 }, gap: 4.0 }, |mut v| {
+                let i: u64 = 0u64
+                while i < s.library.playlists.len() {
+                    let pl = s.library.playlists[i]
+                    let pid = match pl.playlist_id {
+                        .Some(id) => id.clone(),
+                        .None => pl.browse_id.clone(),
+                    }
+                    let row_st = v.style(st_row(p, false))
+                    v.row_at("pl_opt", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+                        v.on_click(Msg.ConfirmAddToPlaylist { playlist_id: pid, playlist_title: pl.title.clone() })
+                        draw_cover_art(mut v, "art", 30.0, 5.0, pl.thumbnail_url, pl.title, s, p)
+                        v.text("name", truncate_text(pl.title, 32u64), title_st)
+                    })
+                    i += 1u64
+                }
+            })
+        }
+
+        v.button_styled("new_with", "+ Create New Playlist", pri_st, Msg.OpenCreatePlaylist { seed: s.add_to_pl_track.clone() })
+    })
+}
+
+// --- 6. Context Menu Modal ---
+
+priv fn draw_context_menu_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let card_st = v.style(st_modal_card(p))
+    let title_st = v.style(st_text_primary(p, font_body_semibold()))
+    let sub_st = v.style(st_text_secondary(p, font_small()))
+    let item_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.bg_card_hover),
+        pressed_bg: .Some(p.bg_card_hover),
+        color: .Some(p.text_primary),
+        font: font_body_medium(),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+
+    v.col("ctx_modal", ui.Box { w: .Fixed { pt: 320.0 }, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
+        if s.context_track is .Some(tr) {
+            let is_liked = tr.is_liked || s.is_track_liked(tr.video_id)
+            v.row("ctx_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { bottom: 8.0 } }, |mut v| {
+                draw_cover_art(mut v, "art", 38.0, 6.0, tr.thumbnail_url, tr.title, s, p)
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    v.text("t", truncate_text(tr.title, 26u64), title_st)
+                    v.text("a", truncate_text(tr.artist, 26u64), sub_st)
+                })
+            })
+            v.button_box("play_now", "Play Now", .Fill, .Hug, item_st, Msg.PlayTrack(tr.clone()))
+            v.button_box("play_next", "Play Next", .Fill, .Hug, item_st, Msg.PlayNext(tr.clone()))
+            v.button_box("add_q", "Add to Queue", .Fill, .Hug, item_st, Msg.AddToQueue(tr.clone()))
+            v.button_box("like", if is_liked { "Remove from Liked Songs" } else { "Add to Liked Songs" }, .Fill, .Hug, item_st, Msg.ToggleLikeTrack(tr.clone()))
+            v.button_box("add_pl", "Add to Playlist...", .Fill, .Hug, item_st, Msg.OpenAddToPlaylist(tr.clone()))
+            if tr.artist_browse_id is .Some(abid) {
+                if !abid.is_empty() {
+                    v.button_box("go_art", "Go to Artist", .Fill, .Hug, item_st, Msg.OpenArtist { browse_id: abid.clone(), name: tr.artist.clone() })
+                }
+            }
+            if tr.album_browse_id is .Some(albid) {
+                if !albid.is_empty() {
+                    let alb_name = match tr.album { .Some(n) => n.clone(), .None => "Album" }
+                    v.button_box("go_alb", "Go to Album", .Fill, .Hug, item_st, Msg.OpenCollection { browse_id: albid.clone(), title: alb_name, kind: muzak_core.BrowseKind.Album })
+                }
+            }
+        }
+    })
+}
+
+// --- 7. Floating Toast Banner ---
+
+pub fn draw_toast(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    if s.toast.message.is_empty() || s.toast.ttl_ticks == 0u64 { return }
+
+    let stripe_col = match s.toast.tone {
+        .Info => p.accent,
+        .Success => p.success,
+        .Error => p.danger,
+    }
+    let wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let toast_st = v.style(ui.Style {
+        bg: .Some(p.bg_player),
+        border_w: 1.0,
+        border: .Some(stripe_col.with_alpha(0.6)),
+        radius: 10.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+        shadow_blur: 16.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.35,
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(stripe_col), corners: .Circle })
+    let msg_st = v.style(st_text_primary(p, font_small_medium()))
+    let dismiss_st = v.style(st_btn_ghost(p))
+
+    v.col(
+        "toast_layer",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .End,
+            justify: .Start,
+            pad: ui.Insets { left: 16.0, top: 58.0, right: 20.0, bottom: 16.0 },
+            style: wrap_st,
+        },
+        |mut v| {
+            v.row("toast_card", ui.Box { w: .Hug, max_w: 380.0, h: .Hug, gap: 10.0, align: .Center, style: toast_st }, |mut v| {
+                v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                v.text("msg", s.toast.message, msg_st)
+                v.button_styled("x", "x", dismiss_st, Msg.DismissToast)
+            })
+        },
+    )
+}

@@ -1,0 +1,366 @@
+namespace muzak;
+
+priv fn sample_track(id: str, title: str, artist: str) -> muzak_core.Track {
+    muzak_core.Track {
+        video_id: id.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        duration_secs: .Some(200.0),
+    }
+}
+
+priv fn make_test_state() -> AppState {
+    let themes: Vec<muzak_core.ThemeEntry> = [
+        muzak_core.ThemeEntry {
+            id: "opencode",
+            name: "OpenCode",
+            dark: muzak_core.ThemeColors { accent: 0xe11d48u32 },
+            light: muzak_core.ThemeColors { bg_app: 0xf4f4f6u32, accent: 0x0284c7u32 },
+        },
+        muzak_core.ThemeEntry {
+            id: "midnight",
+            name: "Midnight",
+            dark: muzak_core.ThemeColors { accent: 0x7c3aedu32 },
+            light: muzak_core.ThemeColors { bg_app: 0xffffffu32, accent: 0x059669u32 },
+        },
+    ]
+    AppState.init(Option<muzak_core.AuthCredentials>.None, muzak_core.AppSettings {}, themes)
+}
+
+test "queue next prev shuffle and repeat" {
+    let s = make_test_state()
+    let tracks: Vec<muzak_core.Track> = [
+        sample_track("v1", "Track One", "Artist A"),
+        sample_track("v2", "Track Two", "Artist B"),
+        sample_track("v3", "Track Three", "Artist C"),
+    ]
+    s.play_track_list(tracks, 0u64)
+    assert s.queue.len() == 3u64
+    assert s.queue_index == Option<u64>.Some(0u64)
+    assert s.playback.status == muzak_core.PlaybackStatus.Buffering
+
+    // Next track advances 0 -> 1 -> 2
+    s.next_track()
+    assert s.queue_index == Option<u64>.Some(1u64)
+    s.next_track()
+    assert s.queue_index == Option<u64>.Some(2u64)
+
+    // Repeat Off at end stops playback
+    s.next_track()
+    assert s.playback.status == muzak_core.PlaybackStatus.Stopped
+
+    // Cycle repeat: Off -> All -> One -> Off
+    s.cycle_repeat()
+    assert s.repeat == muzak_core.RepeatMode.All
+    s.next_track()
+    assert s.queue_index == Option<u64>.Some(0u64)
+
+    // Prev at pos > 3.0 restarts current track instead of moving index
+    s.playback.position_secs = 15.0
+    s.prev_track()
+    assert s.queue_index == Option<u64>.Some(0u64)
+    assert s.playback.position_secs == 0.0
+
+    // Prev at pos == 0.0 with Repeat.All wraps to last track (index 2)
+    s.prev_track()
+    assert s.queue_index == Option<u64>.Some(2u64)
+
+    // Repeat.One replays same track on TrackEnded
+    s.cycle_repeat()
+    assert s.repeat == muzak_core.RepeatMode.One
+    s.handle_audio_event(muzak_audio.AudioEvent.TrackEnded { video_id: "v3" })
+    assert s.queue_index == Option<u64>.Some(2u64)
+
+    // Back to Off
+    s.cycle_repeat()
+    assert s.repeat == muzak_core.RepeatMode.Off
+
+    // Toggle shuffle creates a full permutation anchored at current track
+    s.toggle_shuffle()
+    assert s.shuffle
+    assert s.shuffle_order.len() == 3u64
+    assert s.shuffle_order[0u64] == 2u64
+}
+
+test "navigation back and forward history stack" {
+    let s = make_test_state()
+    assert s.route == ViewRoute.Home
+    assert s.nav_back.is_empty()
+    assert s.nav_forward.is_empty()
+
+    s.navigate_to(ViewRoute.Search)
+    s.navigate_to(ViewRoute.LikedSongs)
+    s.navigate_to(ViewRoute.CollectionDetail {
+        browse_id: "VLPL123",
+        title: "Chill",
+        kind: muzak_core.BrowseKind.Playlist,
+    })
+    assert s.nav_back.len() == 3u64
+
+    s.go_back()
+    assert s.route == ViewRoute.LikedSongs
+    assert s.nav_forward.len() == 1u64
+
+    s.go_back()
+    assert s.route == ViewRoute.Search
+    assert s.nav_forward.len() == 2u64
+
+    s.go_forward()
+    assert s.route == ViewRoute.LikedSongs
+    assert s.nav_forward.len() == 1u64
+
+    // Navigating to a fresh route clears forward stack
+    s.navigate_to(ViewRoute.Queue)
+    assert s.route == ViewRoute.Queue
+    assert s.nav_forward.is_empty()
+}
+
+test "ipc status json and command handling" {
+    let s = make_test_state()
+    let tr = sample_track("abc123", "Neon Lights", "Synthwave")
+    s.play_track(tr)
+    s.playback.status = muzak_core.PlaybackStatus.Playing
+    s.playback.position_secs = 42.5
+    s.pending_effects.clear()
+
+    // get_status returns valid IpcStatus JSON
+    s.handle_ipc_request(muzak_server.IpcRequest {
+        client_fd: 7u64,
+        cmd: muzak_server.IpcCommand { action: "get_status" },
+    })
+    assert s.pending_effects.len() == 1u64
+    let reply_json = match s.pending_effects[0u64] {
+        .ReplyIpc { client_fd, json } => {
+            assert client_fd == 7u64
+            json.clone()
+        },
+        _ => "",
+    }
+    let decoded = try { std.json.decode<muzak_server.IpcStatus>(reply_json)? } catch { std.json.Bad { .. } => muzak_server.IpcStatus {} }
+    assert decoded.status == "playing"
+    assert decoded.video_id == "abc123"
+    assert decoded.title == "Neon Lights"
+    assert decoded.artist == "Synthwave"
+    assert decoded.queue_len == 1u64
+
+    // volume, mute, seek, pause, eq commands
+    s.handle_ipc_request(muzak_server.IpcRequest {
+        client_fd: 8u64,
+        cmd: muzak_server.IpcCommand { action: "volume", num: 0.4 },
+    })
+    assert s.playback.volume == 0.4
+
+    s.handle_ipc_request(muzak_server.IpcRequest {
+        client_fd: 9u64,
+        cmd: muzak_server.IpcCommand { action: "mute", arg: "toggle" },
+    })
+    assert s.playback.muted
+
+    s.handle_ipc_request(muzak_server.IpcRequest {
+        client_fd: 10u64,
+        cmd: muzak_server.IpcCommand { action: "seek", num: 90.0 },
+    })
+    assert s.playback.position_secs == 90.0
+
+    s.handle_ipc_request(muzak_server.IpcRequest {
+        client_fd: 11u64,
+        cmd: muzak_server.IpcCommand { action: "pause" },
+    })
+    assert s.playback.status == muzak_core.PlaybackStatus.Paused
+
+    s.handle_ipc_request(muzak_server.IpcRequest {
+        client_fd: 12u64,
+        cmd: muzak_server.IpcCommand { action: "eq", arg: "on" },
+    })
+    assert s.settings.eq.enabled
+}
+
+test "eq updates clamping and presets" {
+    let s = make_test_state()
+    assert !s.settings.eq.enabled
+
+    s.update(Msg.ToggleEqEnabled)
+    assert s.settings.eq.enabled
+
+    s.update(Msg.SetEqPreamp(25.0))
+    assert s.settings.eq.preamp_db == 12.0
+    assert s.settings.eq.preset == muzak_core.EqPreset.Custom
+
+    s.update(Msg.SetEqBand { index: 0u64, gain_db: -20.0 })
+    assert s.settings.eq.bands[0u64] == -12.0
+
+    s.update(Msg.SelectEqPreset(muzak_core.EqPreset.BassBoost))
+    assert s.settings.eq.preset == muzak_core.EqPreset.BassBoost
+    assert s.settings.eq.enabled
+
+    s.update(Msg.ResetEq)
+    assert s.settings.eq.preset == muzak_core.EqPreset.Flat
+    assert s.settings.eq.preamp_db == 0.0
+}
+
+test "theme switching and search filter" {
+    let s = make_test_state()
+    assert s.palette.is_dark
+
+    s.update(Msg.SetThemeMode(muzak_core.ThemeMode.Light))
+    assert !s.palette.is_dark
+    assert s.settings.mode == muzak_core.ThemeMode.Light
+
+    s.update(Msg.SelectTheme("midnight"))
+    assert s.settings.theme_id == "midnight"
+
+    // Search query + filter triggers background Search request
+    s.pending_bg.clear()
+    s.update(Msg.SetSearchQuery("daft punk"))
+    s.update(Msg.SetSearchFilter(muzak_core.SearchFilter.Albums))
+    assert s.search_filter == muzak_core.SearchFilter.Albums
+    assert s.search_loading
+    assert s.pending_bg.len() == 1u64
+}
+
+test "cookies synced event and toast auto dismiss" {
+    let s = make_test_state()
+    assert !s.is_signed_in()
+    s.pending_bg.clear()
+    s.pending_effects.clear()
+
+    s.handle_audio_event(muzak_audio.AudioEvent.CookiesUpdated { cookie: "SAPISID=xyz; SID=123" })
+    assert s.is_signed_in()
+    assert !s.toast.message.is_empty()
+    assert s.toast.tone == ToastTone.Success
+    assert s.pending_bg.len() >= 3u64
+
+    // Tick until toast expires
+    let ticks: u64 = 0u64
+    while ticks < 60u64 {
+        s.update(Msg.Tick)
+        ticks += 1u64
+    }
+    assert s.toast.message.is_empty()
+}
+
+test "headless view draw across routes and modals" {
+    let s = make_test_state()
+    s.play_track(sample_track("t1", "Midnight City", "M83"))
+
+    let v = ui.View.empty<Msg>(1240.0, 800.0)
+    // Home view
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+    assert v.node_count() > 10u64
+
+    // Search view
+    s.route = ViewRoute.Search
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+
+    // Queue view + EQ modal
+    s.route = ViewRoute.Queue
+    s.modal = ActiveModal.Eq
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+
+    // Accounts modal + Toast
+    s.modal = ActiveModal.Accounts
+    s.show_toast("Ready", ToastTone.Info)
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+
+    // Theme picker modal
+    s.modal = ActiveModal.ThemePicker
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+
+    // Populate data and verify all remaining routes & modals build cleanly
+    s.modal = ActiveModal.None
+    let tr = sample_track("t1", "Midnight City", "M83")
+    let summary = muzak_core.BrowseSummary {
+        browse_id: "VLPL1",
+        title: "Synthwave Mix",
+        subtitle: "25 songs",
+        kind: muzak_core.BrowseKind.Playlist,
+        playlist_id: .Some("PL1"),
+    }
+    s.home_shelves = [
+        muzak_core.HomeShelf {
+            title: "Quick Picks",
+            items: [
+                muzak_core.ShelfItem.TrackItem { track: tr.clone() },
+                muzak_core.ShelfItem.BrowseItem { summary: summary.clone() },
+            ],
+        },
+    ]
+    s.liked_tracks = [tr.clone()]
+    s.library = muzak_core.LibraryData {
+        liked_tracks: [tr.clone()],
+        playlists: [summary.clone()],
+        albums: [summary.clone()],
+    }
+    s.history = [
+        muzak_core.HistoryEntry {
+            video_id: "t1",
+            title: "Midnight City",
+            artist: "M83",
+            play_count: 3,
+        },
+    ]
+    s.active_collection = .Some(muzak_core.CollectionDetail {
+        browse_id: "VLPL1",
+        playlist_id: .Some("PL1"),
+        title: "Synthwave Mix",
+        subtitle: "Curated",
+        tracks: [tr.clone()],
+        is_editable: true,
+    })
+    s.active_artist = .Some(muzak_core.ArtistPage {
+        browse_id: "UC1",
+        name: "M83",
+        subscribers: "1.2M subscribers",
+        top_songs: [tr.clone()],
+        albums: [summary.clone()],
+        singles: [summary.clone()],
+        related_artists: [summary.clone()],
+    })
+
+    let routes: [ViewRoute; 7] = [
+        ViewRoute.Home,
+        ViewRoute.LikedSongs,
+        ViewRoute.Playlists,
+        ViewRoute.Albums,
+        ViewRoute.History,
+        ViewRoute.CollectionDetail { browse_id: "VLPL1", title: "Synthwave Mix", kind: muzak_core.BrowseKind.Playlist },
+        ViewRoute.ArtistPage { browse_id: "UC1", name: "M83" },
+    ]
+    let ri: u64 = 0u64
+    while ri < 7u64 {
+        s.route = routes[ri].clone()
+        v.begin()
+        draw_app(s, mut v)
+        v.finish_build()
+        assert v.node_count() > 10u64
+        ri += 1u64
+    }
+
+    s.modal = ActiveModal.CreatePlaylist
+    s.create_pl_seed_track = .Some(tr.clone())
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+
+    s.modal = ActiveModal.AddToPlaylist
+    s.add_to_pl_track = .Some(tr.clone())
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+
+    s.modal = ActiveModal.ContextMenu
+    s.context_track = .Some(tr)
+    v.begin()
+    draw_app(s, mut v)
+    v.finish_build()
+}

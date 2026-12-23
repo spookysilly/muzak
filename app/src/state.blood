@@ -1,0 +1,2020 @@
+namespace muzak;
+
+// --- Routing & Modal Types ---
+
+@derive(Eq)
+pub enum ViewRoute {
+    Home,
+    Search,
+    LikedSongs,
+    Playlists,
+    Albums,
+    History,
+    Queue,
+    CollectionDetail { browse_id: str, title: str, kind: muzak_core.BrowseKind },
+    ArtistPage { browse_id: str, name: str },
+}
+
+@derive(Copy, Eq)
+pub enum ActiveModal {
+    None,
+    Accounts,
+    Eq,
+    ThemePicker,
+    CreatePlaylist,
+    AddToPlaylist,
+    ContextMenu,
+}
+
+@derive(Copy, Eq)
+pub enum ToastTone {
+    Info,
+    Success,
+    Error,
+}
+
+pub struct ToastState {
+    pub message: str = "",
+    pub tone: ToastTone = ToastTone.Info,
+    pub ttl_ticks: u64 = 0u64,
+}
+
+pub struct ArtworkSlot {
+    pub url: str,
+    pub image_id: ui.ImageId,
+}
+
+pub struct PendingArtworkUpload {
+    pub url: str,
+    pub image: muzak_server.DecodedImage,
+}
+
+// --- Side Effects (executed by main loop against AudioEngine, Fs, IPC) ---
+
+pub enum AppEffect {
+    EngineLoadAndPlay { video_id: str, title: str, artist: str },
+    EnginePlay,
+    EnginePause,
+    EngineStop,
+    EngineSeek { secs: f64 },
+    EngineSetVolume { volume: f64 },
+    EngineSetMuted { muted: bool },
+    EngineSetEq { eq: muzak_core.EqSettings },
+    EnginePrebuffer { video_id: str },
+    EngineOpenLogin,
+    EngineSeedCookies { cookie: str },
+    EngineClearCookies,
+    SaveSettings { settings: muzak_core.AppSettings },
+    SaveAuth { creds: muzak_core.AuthCredentials },
+    ClearAuth,
+    ReplyIpc { client_fd: u64, json: str },
+}
+
+// --- Background Worker Protocol ---
+
+pub enum BgReq {
+    FetchHome { auth: Option<muzak_core.AuthCredentials>, seq: u64 },
+    Search { auth: Option<muzak_core.AuthCredentials>, query: str, filter: muzak_core.SearchFilter, seq: u64, ipc_fd: Option<u64> },
+    FetchLibrary { auth: Option<muzak_core.AuthCredentials>, seq: u64 },
+    FetchLikedSongs { auth: Option<muzak_core.AuthCredentials>, seq: u64 },
+    FetchCollection { auth: Option<muzak_core.AuthCredentials>, browse_id: str, seq: u64 },
+    FetchArtist { auth: Option<muzak_core.AuthCredentials>, browse_id: str, seq: u64 },
+    FetchUpNext { auth: Option<muzak_core.AuthCredentials>, video_id: str, playlist_id: Option<str>, queue_seq: u64 },
+    RateTrack { auth: Option<muzak_core.AuthCredentials>, video_id: str, liked: bool },
+    CreatePlaylist { auth: Option<muzak_core.AuthCredentials>, title: str, description: str, privacy: muzak_core.PlaylistPrivacy, video_ids: Vec<str> },
+    AddToPlaylist { auth: Option<muzak_core.AuthCredentials>, playlist_id: str, video_id: str, playlist_title: str, track_title: str },
+    RemoveFromPlaylist { auth: Option<muzak_core.AuthCredentials>, playlist_id: str, video_id: str, set_video_id: str, browse_id: str },
+    DeletePlaylist { auth: Option<muzak_core.AuthCredentials>, playlist_id: str },
+    FetchAccountInfo { auth: Option<muzak_core.AuthCredentials> },
+    FetchArtwork { url: str },
+    FetchHistory { limit: u64 },
+    RecordPlay { track: muzak_core.Track },
+    ClearHistory,
+}
+
+pub enum BgResp {
+    HomeLoaded { seq: u64, shelves: Vec<muzak_core.HomeShelf>, err: Option<str> },
+    SearchLoaded { seq: u64, results: muzak_core.SearchResults, err: Option<str>, ipc_fd: Option<u64> },
+    LibraryLoaded { seq: u64, data: muzak_core.LibraryData, err: Option<str> },
+    LikedSongsLoaded { seq: u64, tracks: Vec<muzak_core.Track>, err: Option<str> },
+    CollectionLoaded { seq: u64, detail: Option<muzak_core.CollectionDetail>, err: Option<str> },
+    ArtistLoaded { seq: u64, page: Option<muzak_core.ArtistPage>, err: Option<str> },
+    UpNextLoaded { queue_seq: u64, tracks: Vec<muzak_core.Track>, err: Option<str> },
+    TrackRated { video_id: str, liked: bool, err: Option<str> },
+    PlaylistCreated { playlist_id: str, title: str, err: Option<str> },
+    AddedToPlaylist { playlist_title: str, track_title: str, err: Option<str> },
+    RemovedFromPlaylist { browse_id: str, video_id: str, err: Option<str> },
+    PlaylistDeleted { playlist_id: str, err: Option<str> },
+    AccountInfoLoaded { creds: Option<muzak_core.AuthCredentials>, err: Option<str> },
+    ArtworkLoaded { url: str, image: Option<muzak_server.DecodedImage> },
+    HistoryLoaded { entries: Vec<muzak_core.HistoryEntry>, err: Option<str> },
+    HistoryCleared { err: Option<str> },
+}
+
+// --- UI Messages ---
+
+pub enum Msg {
+    Noop,
+    Tick,
+    ToggleSidebar,
+    Navigate(ViewRoute),
+    NavBack,
+    NavForward,
+    RefreshCurrent,
+
+    // Search
+    SetSearchQuery(str),
+    SubmitSearch,
+    ClearSearch,
+    SetSearchFilter(muzak_core.SearchFilter),
+
+    // Playback & Queue
+    PlayTrack(muzak_core.Track),
+    PlayTrackAt { tracks: Vec<muzak_core.Track>, index: u64 },
+    PlayCollectionShuffled { tracks: Vec<muzak_core.Track> },
+    PlayNext(muzak_core.Track),
+    AddToQueue(muzak_core.Track),
+    JumpToQueueIndex(u64),
+    RemoveFromQueue(u64),
+    ClearQueue,
+    TogglePlayPause,
+    NextTrack,
+    PrevTrack,
+    ScrubPreview(f64),
+    SeekTo(f64),
+    SetVolume(f64),
+    ToggleMute,
+    ToggleShuffle,
+    CycleRepeat,
+
+    // Likes & Library & Playlists
+    ToggleLikeCurrent,
+    ToggleLikeTrack(muzak_core.Track),
+    ClearHistory,
+    OpenCollection { browse_id: str, title: str, kind: muzak_core.BrowseKind },
+    OpenArtist { browse_id: str, name: str },
+    RemoveTrackFromCollection { playlist_id: str, video_id: str, set_video_id: str, browse_id: str },
+    DeletePlaylist(str),
+
+    // Modals & Settings
+    OpenModal(ActiveModal),
+    CloseModal,
+    OpenCreatePlaylist { seed: Option<muzak_core.Track> },
+    SetCreatePlaylistTitle(str),
+    SetCreatePlaylistDesc(str),
+    SetCreatePlaylistPrivacy(muzak_core.PlaylistPrivacy),
+    SubmitCreatePlaylist,
+    OpenAddToPlaylist(muzak_core.Track),
+    ConfirmAddToPlaylist { playlist_id: str, playlist_title: str },
+    OpenContextMenu(muzak_core.Track),
+
+    // Accounts & Auth
+    StartWebKitLogin,
+    SetCookieInput(str),
+    SaveManualCookie,
+    SignOut,
+    SetAudioQuality(muzak_core.AudioQuality),
+
+    // EQ
+    ToggleEqEnabled,
+    SelectEqPreset(muzak_core.EqPreset),
+    SetEqPreamp(f64),
+    SetEqBand { index: u64, gain_db: f64 },
+    ResetEq,
+
+    // Themes
+    SelectTheme(str),
+    SetThemeMode(muzak_core.ThemeMode),
+
+    // Toast
+    DismissToast,
+}
+
+// --- Application State ---
+
+pub struct AppState {
+    // Theme & Settings
+    pub settings: muzak_core.AppSettings = muzak_core.AppSettings {},
+    pub themes: Vec<muzak_core.ThemeEntry> = [],
+    pub palette: UiPalette = palette_from(muzak_core.ThemeColors {}, muzak_core.ThemeMode.Dark),
+
+    // Auth
+    pub auth: Option<muzak_core.AuthCredentials> = Option<muzak_core.AuthCredentials>.None,
+    pub cookie_input: str = "",
+
+    // Navigation
+    pub route: ViewRoute = ViewRoute.Home,
+    pub nav_back: Vec<ViewRoute> = [],
+    pub nav_forward: Vec<ViewRoute> = [],
+    pub sidebar_collapsed: bool = false,
+
+    // Content & Loading flags
+    pub home_shelves: Vec<muzak_core.HomeShelf> = [],
+    pub home_loading: bool = false,
+    pub home_error: Option<str> = Option<str>.None,
+    pub home_seq: u64 = 0u64,
+
+    pub search_query: str = "",
+    pub search_filter: muzak_core.SearchFilter = muzak_core.SearchFilter.All,
+    pub search_results: Option<muzak_core.SearchResults> = Option<muzak_core.SearchResults>.None,
+    pub search_loading: bool = false,
+    pub search_error: Option<str> = Option<str>.None,
+    pub search_seq: u64 = 0u64,
+
+    pub library: muzak_core.LibraryData = muzak_core.LibraryData {},
+    pub library_loading: bool = false,
+    pub library_seq: u64 = 0u64,
+
+    pub liked_tracks: Vec<muzak_core.Track> = [],
+    pub liked_loading: bool = false,
+    pub liked_seq: u64 = 0u64,
+
+    pub history: Vec<muzak_core.HistoryEntry> = [],
+    pub history_loading: bool = false,
+
+    pub active_collection: Option<muzak_core.CollectionDetail> = Option<muzak_core.CollectionDetail>.None,
+    pub collection_loading: bool = false,
+    pub collection_error: Option<str> = Option<str>.None,
+    pub collection_seq: u64 = 0u64,
+
+    pub active_artist: Option<muzak_core.ArtistPage> = Option<muzak_core.ArtistPage>.None,
+    pub artist_loading: bool = false,
+    pub artist_error: Option<str> = Option<str>.None,
+    pub artist_seq: u64 = 0u64,
+
+    // Playback & Queue
+    pub playback: muzak_core.PlaybackSnapshot = muzak_core.PlaybackSnapshot {},
+    pub queue: Vec<muzak_core.Track> = [],
+    pub queue_index: Option<u64> = Option<u64>.None,
+    pub shuffle: bool = false,
+    pub shuffle_order: Vec<u64> = [],
+    pub repeat: muzak_core.RepeatMode = muzak_core.RepeatMode.Off,
+    pub queue_seq: u64 = 0u64,
+    pub up_next_loading: bool = false,
+    pub prebuffered_id: str = "",
+    pub scrub_preview_secs: Option<f64> = Option<f64>.None,
+    pub rng_state: u64 = 0x9e3779b97f4a7c15u64,
+
+    // Modals & Forms
+    pub modal: ActiveModal = ActiveModal.None,
+    pub create_pl_title: str = "",
+    pub create_pl_desc: str = "",
+    pub create_pl_privacy: muzak_core.PlaylistPrivacy = muzak_core.PlaylistPrivacy.Private,
+    pub create_pl_seed_track: Option<muzak_core.Track> = Option<muzak_core.Track>.None,
+    pub create_pl_submitting: bool = false,
+    pub add_to_pl_track: Option<muzak_core.Track> = Option<muzak_core.Track>.None,
+    pub context_track: Option<muzak_core.Track> = Option<muzak_core.Track>.None,
+
+    // Toast
+    pub toast: ToastState = ToastState {},
+
+    // Artwork texture cache (GPU ImageIds uploaded on UI thread)
+    pub artwork: Vec<ArtworkSlot> = [],
+    pub artwork_requested: Vec<str> = [],
+    pub pending_artwork_uploads: Vec<PendingArtworkUpload> = [],
+
+    // Queued side effects & background work
+    pub pending_bg: Vec<BgReq> = [],
+    pub pending_effects: Vec<AppEffect> = [],
+}
+
+// --- Initialization & Helpers ---
+
+pub fn AppState.init(
+    auth: Option<muzak_core.AuthCredentials>,
+    settings: muzak_core.AppSettings,
+    themes: Vec<muzak_core.ThemeEntry>,
+) -> AppState {
+    let s = AppState {
+        settings: settings.clone(),
+        themes: themes.clone(),
+        auth: auth.clone(),
+    }
+    if s.settings.eq.bands.len() != 10u64 {
+        let def = muzak_core.EqSettings.default()
+        s.settings.eq.bands = def.bands
+    }
+    s.playback.volume = clamp_f64(s.settings.volume, 0.0, 1.0)
+    s.refresh_palette()
+    s
+}
+
+pub fn AppState.refresh_palette(mut s: AppState) {
+    let tc = muzak_core.resolve_theme(s.themes, s.settings.theme_id, s.settings.mode)
+    s.palette = palette_from(tc, s.settings.mode)
+}
+
+pub fn AppState.is_signed_in(s: AppState) -> bool {
+    if s.auth is .Some(creds) {
+        !creds.cookie.is_empty()
+    } else {
+        false
+    }
+}
+
+pub fn AppState.account_display_name(s: AppState) -> str {
+    if s.auth is .Some(creds) {
+        if creds.account_name is .Some(name) {
+            if !name.is_empty() { return name.clone() }
+        }
+        if creds.account_handle is .Some(handle) {
+            if !handle.is_empty() { return handle.clone() }
+        }
+        if creds.account_email is .Some(email) {
+            if !email.is_empty() { return email.clone() }
+        }
+        if !creds.cookie.is_empty() {
+            return "YouTube Music"
+        }
+    }
+    "Sign In"
+}
+
+pub fn AppState.current_track(s: AppState) -> Option<muzak_core.Track> {
+    if s.queue_index is .Some(idx) {
+        if idx < s.queue.len() {
+            return .Some(s.queue[idx].clone())
+        }
+    }
+    .None
+}
+
+pub fn AppState.effective_duration(s: AppState) -> f64 {
+    if s.playback.duration_secs > 0.0 {
+        return s.playback.duration_secs
+    }
+    if s.current_track() is .Some(tr) {
+        if tr.duration_secs is .Some(d) {
+            if d > 0.0 { return d }
+        }
+    }
+    0.0
+}
+
+pub fn AppState.is_track_liked(s: AppState, video_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.liked_tracks.len() {
+        if s.liked_tracks[i].video_id == video_id {
+            return true
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < s.queue.len() {
+        if s.queue[j].video_id == video_id && s.queue[j].is_liked {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+pub fn AppState.show_toast(mut s: AppState, message: str, tone: ToastTone) {
+    s.toast = ToastState {
+        message: message.clone(),
+        tone,
+        ttl_ticks: 55u64,
+    }
+}
+
+// --- Artwork Cache ---
+
+pub fn AppState.lookup_artwork(s: AppState, url: str) -> ui.ImageId {
+    let i: u64 = 0u64
+    while i < s.artwork.len() {
+        if s.artwork[i].url == url {
+            return s.artwork[i].image_id
+        }
+        i += 1u64
+    }
+    ui.ImageId.none()
+}
+
+pub fn AppState.request_artwork(mut s: AppState, url_opt: Option<str>) {
+    let .Some(url) = url_opt else { return }
+    if url.is_empty() { return }
+    if s.artwork_requested.len() >= 180u64 { return }
+    let i: u64 = 0u64
+    while i < s.artwork_requested.len() {
+        if s.artwork_requested[i] == url { return }
+        i += 1u64
+    }
+    s.artwork_requested.push(url.clone())
+    s.pending_bg.push(BgReq.FetchArtwork { url: url.clone() })
+}
+
+pub fn AppState.request_artwork_for_tracks(mut s: AppState, tracks: Vec<muzak_core.Track>, max_count: u64) {
+    let i: u64 = 0u64
+    while i < tracks.len() && i < max_count {
+        s.request_artwork(tracks[i].thumbnail_url)
+        i += 1u64
+    }
+}
+
+pub fn AppState.request_artwork_for_summaries(mut s: AppState, items: Vec<muzak_core.BrowseSummary>, max_count: u64) {
+    let i: u64 = 0u64
+    while i < items.len() && i < max_count {
+        s.request_artwork(items[i].thumbnail_url)
+        i += 1u64
+    }
+}
+
+pub fn AppState.register_uploaded_artwork(mut s: AppState, url: str, image_id: ui.ImageId) {
+    if image_id.is_none() { return }
+    let i: u64 = 0u64
+    while i < s.artwork.len() {
+        if s.artwork[i].url == url {
+            s.artwork[i].image_id = image_id
+            return
+        }
+        i += 1u64
+    }
+    s.artwork.push(ArtworkSlot { url: url.clone(), image_id })
+}
+
+// --- Background Trigger Helpers ---
+
+pub fn AppState.kickoff_initial_fetches(mut s: AppState) {
+    s.trigger_fetch_home()
+    s.trigger_fetch_library()
+    s.trigger_fetch_history()
+    if s.is_signed_in() {
+        s.pending_bg.push(BgReq.FetchAccountInfo { auth: s.auth.clone() })
+    }
+}
+
+pub fn AppState.trigger_fetch_home(mut s: AppState) {
+    s.home_seq += 1u64
+    s.home_loading = true
+    s.home_error = Option<str>.None
+    s.pending_bg.push(BgReq.FetchHome { auth: s.auth.clone(), seq: s.home_seq })
+}
+
+pub fn AppState.trigger_fetch_library(mut s: AppState) {
+    s.library_seq += 1u64
+    s.library_loading = true
+    s.pending_bg.push(BgReq.FetchLibrary { auth: s.auth.clone(), seq: s.library_seq })
+}
+
+pub fn AppState.trigger_fetch_liked(mut s: AppState) {
+    s.liked_seq += 1u64
+    s.liked_loading = true
+    s.pending_bg.push(BgReq.FetchLikedSongs { auth: s.auth.clone(), seq: s.liked_seq })
+}
+
+pub fn AppState.trigger_fetch_history(mut s: AppState) {
+    s.history_loading = true
+    s.pending_bg.push(BgReq.FetchHistory { limit: 100u64 })
+}
+
+pub fn AppState.trigger_search(mut s: AppState, ipc_fd: Option<u64>) {
+    let q = trim_ascii(s.search_query)
+    if q.is_empty() {
+        if ipc_fd is .Some(fd) {
+            s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json: "{\"ok\":false,\"error\":\"empty search query\"}" })
+        }
+        return
+    }
+    s.search_seq += 1u64
+    s.search_loading = true
+    s.search_error = Option<str>.None
+    s.pending_bg.push(BgReq.Search {
+        auth: s.auth.clone(),
+        query: q,
+        filter: s.search_filter,
+        seq: s.search_seq,
+        ipc_fd,
+    })
+}
+
+pub fn AppState.trigger_fetch_collection(mut s: AppState, browse_id: str) {
+    s.collection_seq += 1u64
+    s.collection_loading = true
+    s.collection_error = Option<str>.None
+    s.pending_bg.push(BgReq.FetchCollection {
+        auth: s.auth.clone(),
+        browse_id: browse_id.clone(),
+        seq: s.collection_seq,
+    })
+}
+
+pub fn AppState.trigger_fetch_artist(mut s: AppState, browse_id: str) {
+    s.artist_seq += 1u64
+    s.artist_loading = true
+    s.artist_error = Option<str>.None
+    s.pending_bg.push(BgReq.FetchArtist {
+        auth: s.auth.clone(),
+        browse_id: browse_id.clone(),
+        seq: s.artist_seq,
+    })
+}
+
+// --- Navigation ---
+
+pub fn AppState.navigate_to(mut s: AppState, next: ViewRoute) {
+    if s.route == next { return }
+    s.nav_back.push(s.route.clone())
+    if s.nav_back.len() > 32u64 {
+        let _ = try { s.nav_back.remove(0u64)? } catch { std.NotFound {} => ViewRoute.Home }
+    }
+    s.nav_forward.clear()
+    s.route = next.clone()
+    s.on_route_entered(next)
+}
+
+pub fn AppState.go_back(mut s: AppState) {
+    let prev = try { s.nav_back.pop()? } catch { std.NotFound {} => return }
+    s.nav_forward.push(s.route.clone())
+    s.route = prev.clone()
+    s.on_route_entered(prev)
+}
+
+pub fn AppState.go_forward(mut s: AppState) {
+    let next = try { s.nav_forward.pop()? } catch { std.NotFound {} => return }
+    s.nav_back.push(s.route.clone())
+    s.route = next.clone()
+    s.on_route_entered(next)
+}
+
+priv fn AppState.on_route_entered(mut s: AppState, r: ViewRoute) {
+    match r {
+        .Home => {
+            if s.home_shelves.is_empty() && !s.home_loading {
+                s.trigger_fetch_home()
+            }
+        },
+        .LikedSongs => {
+            if s.liked_tracks.is_empty() && !s.liked_loading {
+                s.trigger_fetch_liked()
+            }
+        },
+        .Playlists => {
+            if s.library.playlists.is_empty() && !s.library_loading {
+                s.trigger_fetch_library()
+            }
+        },
+        .Albums => {
+            if s.library.albums.is_empty() && !s.library_loading {
+                s.trigger_fetch_library()
+            }
+        },
+        .History => {
+            s.trigger_fetch_history()
+        },
+        .CollectionDetail { browse_id, .. } => {
+            let need_load = match s.active_collection {
+                .Some(c) => c.browse_id != browse_id,
+                .None => true,
+            }
+            if need_load {
+                s.active_collection = Option<muzak_core.CollectionDetail>.None
+                s.trigger_fetch_collection(browse_id)
+            }
+        },
+        .ArtistPage { browse_id, .. } => {
+            let need_load = match s.active_artist {
+                .Some(a) => a.browse_id != browse_id,
+                .None => true,
+            }
+            if need_load {
+                s.active_artist = Option<muzak_core.ArtistPage>.None
+                s.trigger_fetch_artist(browse_id)
+            }
+        },
+        _ => {},
+    }
+}
+
+// --- Playback & Queue Engine ---
+
+priv fn AppState.next_rng(mut s: AppState) -> u64 {
+    let x = s.rng_state
+    let x = x ^ (x << 13u64)
+    let x = x ^ (x >> 7u64)
+    let x = x ^ (x << 17u64)
+    if x == 0u64 {
+        s.rng_state = 0x2545f4914f6cdd1du64
+    } else {
+        s.rng_state = x
+    }
+    s.rng_state
+}
+
+priv fn AppState.rebuild_shuffle_order(mut s: AppState) {
+    s.shuffle_order.clear()
+    let n = s.queue.len()
+    if n == 0u64 { return }
+    let cur_idx = match s.queue_index {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    let rest: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        if i != cur_idx {
+            rest.push(i)
+        }
+        i += 1u64
+    }
+    // Fisher-Yates shuffle on rest
+    if rest.len() > 1u64 {
+        let j = rest.len() - 1u64
+        while j > 0u64 {
+            let r = s.next_rng() % (j + 1u64)
+            rest.swap(j, r)
+            j -= 1u64
+        }
+    }
+    if cur_idx < n {
+        s.shuffle_order.push(cur_idx)
+    }
+    let k: u64 = 0u64
+    while k < rest.len() {
+        s.shuffle_order.push(rest[k])
+        k += 1u64
+    }
+}
+
+priv fn AppState.shuffle_pos_of(s: AppState, queue_idx: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.shuffle_order.len() {
+        if s.shuffle_order[i] == queue_idx {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn AppState.next_queue_index(s: AppState) -> Option<u64> {
+    let n = s.queue.len()
+    if n == 0u64 { return .None }
+    let .Some(cur) = s.queue_index else { return .Some(0u64) }
+    if s.shuffle && s.shuffle_order.len() == n {
+        if s.shuffle_pos_of(cur) is .Some(pos) {
+            if pos + 1u64 < s.shuffle_order.len() {
+                return .Some(s.shuffle_order[pos + 1u64])
+            } else if s.repeat is .All {
+                return .Some(s.shuffle_order[0u64])
+            } else {
+                return .None
+            }
+        }
+    }
+    if cur + 1u64 < n {
+        .Some(cur + 1u64)
+    } else if s.repeat is .All {
+        .Some(0u64)
+    } else {
+        .None
+    }
+}
+
+priv fn AppState.prev_queue_index(s: AppState) -> Option<u64> {
+    let n = s.queue.len()
+    if n == 0u64 { return .None }
+    let .Some(cur) = s.queue_index else { return .Some(0u64) }
+    if s.shuffle && s.shuffle_order.len() == n {
+        if s.shuffle_pos_of(cur) is .Some(pos) {
+            if pos > 0u64 {
+                return .Some(s.shuffle_order[pos - 1u64])
+            } else if s.repeat is .All {
+                return .Some(s.shuffle_order[n - 1u64])
+            } else {
+                return .Some(cur)
+            }
+        }
+    }
+    if cur > 0u64 {
+        .Some(cur - 1u64)
+    } else if s.repeat is .All {
+        .Some(n - 1u64)
+    } else {
+        .Some(0u64)
+    }
+}
+
+priv fn AppState.start_playing_index(mut s: AppState, idx: u64) {
+    if idx >= s.queue.len() { return }
+    s.queue_index = .Some(idx)
+    let tr = s.queue[idx].clone()
+    s.playback.status = muzak_core.PlaybackStatus.Buffering
+    s.playback.video_id = .Some(tr.video_id.clone())
+    s.playback.position_secs = 0.0
+    s.playback.duration_secs = match tr.duration_secs {
+        .Some(d) => d,
+        .None => 0.0,
+    }
+    s.playback.error = Option<str>.None
+    s.scrub_preview_secs = Option<f64>.None
+    s.request_artwork(tr.thumbnail_url)
+    s.pending_effects.push(AppEffect.EngineLoadAndPlay {
+        video_id: tr.video_id.clone(),
+        title: tr.title.clone(),
+        artist: tr.artist.clone(),
+    })
+    s.pending_bg.push(BgReq.RecordPlay { track: tr.clone() })
+    s.maybe_prebuffer_next()
+    s.maybe_fetch_up_next()
+}
+
+pub fn AppState.maybe_prebuffer_next(mut s: AppState) {
+    if s.next_queue_index() is .Some(next_idx) {
+        if next_idx < s.queue.len() {
+            let vid = s.queue[next_idx].video_id.clone()
+            if !vid.is_empty() && vid != s.prebuffered_id {
+                s.prebuffered_id = vid.clone()
+                s.pending_effects.push(AppEffect.EnginePrebuffer { video_id: vid })
+            }
+        }
+    }
+}
+
+pub fn AppState.maybe_fetch_up_next(mut s: AppState) {
+    if s.up_next_loading { return }
+    let .Some(idx) = s.queue_index else { return }
+    if idx + 2u64 < s.queue.len() { return }
+    if idx >= s.queue.len() { return }
+    let tr = s.queue[idx].clone()
+    s.up_next_loading = true
+    s.pending_bg.push(BgReq.FetchUpNext {
+        auth: s.auth.clone(),
+        video_id: tr.video_id.clone(),
+        playlist_id: tr.playlist_id.clone(),
+        queue_seq: s.queue_seq,
+    })
+}
+
+pub fn AppState.play_track(mut s: AppState, track: muzak_core.Track) {
+    s.queue_seq += 1u64
+    s.up_next_loading = false
+    s.prebuffered_id = ""
+    s.queue = [track.clone()]
+    s.queue_index = .Some(0u64)
+    if s.shuffle {
+        s.rebuild_shuffle_order()
+    }
+    s.start_playing_index(0u64)
+}
+
+pub fn AppState.play_track_list(mut s: AppState, tracks: Vec<muzak_core.Track>, start_idx: u64) {
+    if tracks.is_empty() { return }
+    s.queue_seq += 1u64
+    s.up_next_loading = false
+    s.prebuffered_id = ""
+    let clamped = if start_idx < tracks.len() { start_idx } else { 0u64 }
+    s.queue = tracks.clone()
+    s.queue_index = .Some(clamped)
+    if s.shuffle {
+        s.rebuild_shuffle_order()
+    }
+    s.start_playing_index(clamped)
+}
+
+pub fn AppState.toggle_play_pause(mut s: AppState) {
+    match s.playback.status {
+        .Playing => {
+            s.playback.status = muzak_core.PlaybackStatus.Paused
+            s.pending_effects.push(AppEffect.EnginePause)
+        },
+        .Paused => {
+            s.playback.status = muzak_core.PlaybackStatus.Playing
+            s.pending_effects.push(AppEffect.EnginePlay)
+        },
+        .Buffering => {
+            s.playback.status = muzak_core.PlaybackStatus.Paused
+            s.pending_effects.push(AppEffect.EnginePause)
+        },
+        _ => {
+            if s.queue_index is .Some(idx) {
+                if idx < s.queue.len() {
+                    s.start_playing_index(idx)
+                }
+            } else if !s.queue.is_empty() {
+                s.start_playing_index(0u64)
+            }
+        },
+    }
+}
+
+pub fn AppState.next_track(mut s: AppState) {
+    if s.next_queue_index() is .Some(next_idx) {
+        s.start_playing_index(next_idx)
+    } else {
+        s.maybe_fetch_up_next()
+        s.playback.status = muzak_core.PlaybackStatus.Stopped
+        s.pending_effects.push(AppEffect.EngineStop)
+    }
+}
+
+pub fn AppState.prev_track(mut s: AppState) {
+    // If more than 3 seconds into a track, restart it instead of going back
+    if s.playback.position_secs > 3.0 {
+        s.seek(0.0)
+        return
+    }
+    if s.prev_queue_index() is .Some(prev_idx) {
+        s.start_playing_index(prev_idx)
+    }
+}
+
+pub fn AppState.seek(mut s: AppState, secs: f64) {
+    let dur = s.effective_duration()
+    let target = if dur > 0.0 {
+        clamp_f64(secs, 0.0, dur)
+    } else if secs < 0.0 {
+        0.0
+    } else {
+        secs
+    }
+    s.playback.position_secs = target
+    s.scrub_preview_secs = Option<f64>.None
+    s.pending_effects.push(AppEffect.EngineSeek { secs: target })
+}
+
+pub fn AppState.set_volume(mut s: AppState, vol: f64) {
+    let v = clamp_f64(vol, 0.0, 1.0)
+    s.playback.volume = v
+    s.settings.volume = v
+    if v > 0.0 && s.playback.muted {
+        s.playback.muted = false
+        s.pending_effects.push(AppEffect.EngineSetMuted { muted: false })
+    }
+    s.pending_effects.push(AppEffect.EngineSetVolume { volume: v })
+    s.pending_effects.push(AppEffect.SaveSettings { settings: s.settings.clone() })
+}
+
+pub fn AppState.toggle_mute(mut s: AppState) {
+    s.playback.muted = !s.playback.muted
+    s.pending_effects.push(AppEffect.EngineSetMuted { muted: s.playback.muted })
+}
+
+pub fn AppState.toggle_shuffle(mut s: AppState) {
+    s.shuffle = !s.shuffle
+    if s.shuffle {
+        s.rebuild_shuffle_order()
+    } else {
+        s.shuffle_order.clear()
+    }
+    s.maybe_prebuffer_next()
+}
+
+pub fn AppState.cycle_repeat(mut s: AppState) {
+    s.repeat = muzak_core.RepeatMode.next(s.repeat)
+    s.maybe_prebuffer_next()
+}
+
+// --- Audio Events ---
+
+pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) {
+    match ev {
+        .StateUpdate { snapshot } => {
+            // Preserve local volume/muted if snapshot looks uninitialized; otherwise sync live playback
+            let prev_vid = s.playback.video_id.clone()
+            s.playback.status = snapshot.status
+            if snapshot.video_id is .Some(v) {
+                if !v.is_empty() {
+                    s.playback.video_id = .Some(v.clone())
+                }
+            } else {
+                s.playback.video_id = prev_vid
+            }
+            if s.scrub_preview_secs is .None {
+                s.playback.position_secs = snapshot.position_secs
+            }
+            if snapshot.duration_secs > 0.0 {
+                s.playback.duration_secs = snapshot.duration_secs
+            }
+            if snapshot.codec is .Some(c) {
+                s.playback.codec = .Some(c.clone())
+            }
+            if snapshot.bitrate_kbps is .Some(b) {
+                s.playback.bitrate_kbps = .Some(b)
+            }
+            s.playback.error = snapshot.error.clone()
+        },
+        .TrackEnded { video_id: _ } => {
+            if s.repeat is .One {
+                if s.queue_index is .Some(idx) {
+                    s.start_playing_index(idx)
+                    return
+                }
+            }
+            if s.next_queue_index() is .Some(next_idx) {
+                s.start_playing_index(next_idx)
+            } else {
+                s.playback.status = muzak_core.PlaybackStatus.Ended
+                s.maybe_fetch_up_next()
+            }
+        },
+        .Error { message } => {
+            s.playback.status = muzak_core.PlaybackStatus.Error
+            s.playback.error = .Some(message.clone())
+            s.show_toast("Playback error: ${message}", ToastTone.Error)
+        },
+        .CookiesUpdated { cookie } => {
+            if !cookie.is_empty() {
+                let creds = muzak_core.AuthCredentials { cookie: cookie.clone() }
+                s.auth = .Some(creds.clone())
+                s.cookie_input = ""
+                s.pending_effects.push(AppEffect.SaveAuth { creds: creds.clone() })
+                s.pending_bg.push(BgReq.FetchAccountInfo { auth: .Some(creds) })
+                s.trigger_fetch_home()
+                s.trigger_fetch_library()
+                s.trigger_fetch_liked()
+                s.show_toast("Signed in to YouTube Music!", ToastTone.Success)
+            }
+        },
+    }
+}
+
+// --- Background Worker Response Handling ---
+
+pub fn AppState.handle_bg_resp(mut s: AppState, move resp: BgResp) {
+    match move resp {
+        .HomeLoaded { seq, shelves, err } => {
+            if seq != s.home_seq { return }
+            s.home_loading = false
+            match err {
+                .Some(e) => {
+                    s.home_error = .Some(e.clone())
+                },
+                .None => {
+                    s.home_error = Option<str>.None
+                    s.home_shelves = shelves.clone()
+                    // Request artwork for first items in each shelf
+                    let si: u64 = 0u64
+                    while si < s.home_shelves.len() && si < 6u64 {
+                        let ii: u64 = 0u64
+                        while ii < s.home_shelves[si].items.len() && ii < 8u64 {
+                            match s.home_shelves[si].items[ii] {
+                                .TrackItem { track } => s.request_artwork(track.thumbnail_url),
+                                .BrowseItem { summary } => s.request_artwork(summary.thumbnail_url),
+                            }
+                            ii += 1u64
+                        }
+                        si += 1u64
+                    }
+                },
+            }
+        },
+        .SearchLoaded { seq, results, err, ipc_fd } => {
+            if ipc_fd is .Some(fd) {
+                let json = match err {
+                    .Some(e) => "{\"ok\":false,\"error\":${std.json.encode(e)}}",
+                    .None => std.json.encode(results),
+                }
+                s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+            }
+            if seq != s.search_seq { return }
+            s.search_loading = false
+            match err {
+                .Some(e) => {
+                    s.search_error = .Some(e)
+                },
+                .None => {
+                    s.search_error = Option<str>.None
+                    s.request_artwork_for_tracks(results.tracks, 12u64)
+                    s.request_artwork_for_summaries(results.albums, 8u64)
+                    s.request_artwork_for_summaries(results.artists, 8u64)
+                    s.request_artwork_for_summaries(results.playlists, 8u64)
+                    s.search_results = .Some(results)
+                },
+            }
+        },
+        .LibraryLoaded { seq, data, err } => {
+            if seq != s.library_seq { return }
+            s.library_loading = false
+            if err is .None {
+                if !data.liked_tracks.is_empty() {
+                    s.liked_tracks = data.liked_tracks.clone()
+                }
+                s.request_artwork_for_summaries(data.playlists, 12u64)
+                s.request_artwork_for_summaries(data.albums, 12u64)
+                s.library = data
+            }
+        },
+        .LikedSongsLoaded { seq, tracks, err } => {
+            if seq != s.liked_seq { return }
+            s.liked_loading = false
+            if err is .None {
+                s.request_artwork_for_tracks(tracks, 16u64)
+                s.liked_tracks = tracks
+            } else if err is .Some(e) {
+                s.show_toast("Failed to load liked songs: ${e}", ToastTone.Error)
+            }
+        },
+        .CollectionLoaded { seq, detail, err } => {
+            if seq != s.collection_seq { return }
+            s.collection_loading = false
+            match err {
+                .Some(e) => {
+                    s.collection_error = .Some(e)
+                },
+                .None => {
+                    s.collection_error = Option<str>.None
+                    if detail is .Some(d) {
+                        s.request_artwork(d.thumbnail_url)
+                        s.request_artwork_for_tracks(d.tracks, 16u64)
+                        s.active_collection = .Some(d)
+                    }
+                },
+            }
+        },
+        .ArtistLoaded { seq, page, err } => {
+            if seq != s.artist_seq { return }
+            s.artist_loading = false
+            match err {
+                .Some(e) => {
+                    s.artist_error = .Some(e)
+                },
+                .None => {
+                    s.artist_error = Option<str>.None
+                    if page is .Some(ap) {
+                        s.request_artwork(ap.thumbnail_url)
+                        s.request_artwork_for_tracks(ap.top_songs, 10u64)
+                        s.request_artwork_for_summaries(ap.albums, 8u64)
+                        s.request_artwork_for_summaries(ap.singles, 8u64)
+                        s.request_artwork_for_summaries(ap.related_artists, 8u64)
+                        s.active_artist = .Some(ap)
+                    }
+                },
+            }
+        },
+        .UpNextLoaded { queue_seq, tracks, err } => {
+            if queue_seq != s.queue_seq { return }
+            s.up_next_loading = false
+            if err is .None {
+                let added: u64 = 0u64
+                let i: u64 = 0u64
+                while i < tracks.len() {
+                    let cand = tracks[i].clone()
+                    if !queue_contains_video(s.queue, cand.video_id) {
+                        s.queue.push(cand)
+                        added += 1u64
+                    }
+                    i += 1u64
+                }
+                if added > 0u64 {
+                    if s.shuffle {
+                        s.rebuild_shuffle_order()
+                    }
+                    s.maybe_prebuffer_next()
+                    // If playback already ended waiting for Up Next, advance automatically
+                    if s.playback.status is .Ended {
+                        if s.next_queue_index() is .Some(next_idx) {
+                            s.start_playing_index(next_idx)
+                        }
+                    }
+                }
+            }
+        },
+        .TrackRated { video_id, liked, err } => {
+            if err is .Some(e) {
+                s.show_toast("Could not update like: ${e}", ToastTone.Error)
+                // Revert optimistic like state
+                s.set_track_liked_local(video_id, !liked)
+            } else {
+                s.show_toast(if liked { "Added to Liked Songs" } else { "Removed from Liked Songs" }, ToastTone.Success)
+            }
+        },
+        .PlaylistCreated { playlist_id: _, title, err } => {
+            s.create_pl_submitting = false
+            match err {
+                .Some(e) => s.show_toast("Create playlist failed: ${e}", ToastTone.Error),
+                .None => {
+                    s.modal = ActiveModal.None
+                    s.create_pl_title = ""
+                    s.create_pl_desc = ""
+                    s.create_pl_seed_track = Option<muzak_core.Track>.None
+                    s.show_toast("Created playlist \"${title}\"", ToastTone.Success)
+                    s.trigger_fetch_library()
+                },
+            }
+        },
+        .AddedToPlaylist { playlist_title, track_title, err } => {
+            match err {
+                .Some(e) => s.show_toast("Add failed: ${e}", ToastTone.Error),
+                .None => {
+                    s.modal = ActiveModal.None
+                    s.add_to_pl_track = Option<muzak_core.Track>.None
+                    s.show_toast("Added \"${track_title}\" to ${playlist_title}", ToastTone.Success)
+                },
+            }
+        },
+        .RemovedFromPlaylist { browse_id, video_id, err } => {
+            match err {
+                .Some(e) => s.show_toast("Remove failed: ${e}", ToastTone.Error),
+                .None => {
+                    if s.active_collection is .Some(col) {
+                        if col.browse_id == browse_id {
+                            let filtered: Vec<muzak_core.Track> = []
+                            let i: u64 = 0u64
+                            while i < col.tracks.len() {
+                                if col.tracks[i].video_id != video_id {
+                                    filtered.push(col.tracks[i].clone())
+                                }
+                                i += 1u64
+                            }
+                            let updated = col.clone()
+                            updated.tracks = filtered
+                            s.active_collection = .Some(updated)
+                        }
+                    }
+                    s.show_toast("Removed from playlist", ToastTone.Info)
+                },
+            }
+        },
+        .PlaylistDeleted { playlist_id: _, err } => {
+            match err {
+                .Some(e) => s.show_toast("Delete failed: ${e}", ToastTone.Error),
+                .None => {
+                    s.show_toast("Playlist deleted", ToastTone.Info)
+                    s.trigger_fetch_library()
+                    s.navigate_to(ViewRoute.Playlists)
+                },
+            }
+        },
+        .AccountInfoLoaded { creds, err: _ } => {
+            if creds is .Some(info) {
+                let merged = match s.auth {
+                    .Some(existing) => muzak_core.AuthCredentials {
+                        cookie: if !info.cookie.is_empty() { info.cookie } else { existing.cookie },
+                        auth_user: info.auth_user,
+                        account_name: info.account_name,
+                        account_email: info.account_email,
+                        account_handle: info.account_handle,
+                        avatar_url: info.avatar_url,
+                    },
+                    .None => info,
+                }
+                s.request_artwork(merged.avatar_url)
+                s.auth = .Some(merged.clone())
+                s.pending_effects.push(AppEffect.SaveAuth { creds: merged })
+            }
+        },
+        .ArtworkLoaded { url, image } => {
+            if image is .Some(decoded) {
+                if decoded.width > 0u32 && decoded.height > 0u32 && !decoded.rgba.is_empty() {
+                    s.pending_artwork_uploads.push(PendingArtworkUpload { url, image: decoded })
+                }
+            }
+        },
+        .HistoryLoaded { entries, err: _ } => {
+            s.history_loading = false
+            let i: u64 = 0u64
+            while i < entries.len() && i < 16u64 {
+                s.request_artwork(entries[i].thumbnail_url)
+                i += 1u64
+            }
+            s.history = entries
+        },
+        .HistoryCleared { err } => {
+            match err {
+                .Some(e) => s.show_toast("Could not clear history: ${e}", ToastTone.Error),
+                .None => {
+                    s.history.clear()
+                    s.show_toast("Listening history cleared", ToastTone.Info)
+                },
+            }
+        },
+    }
+}
+
+priv fn queue_contains_video(q: Vec<muzak_core.Track>, video_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < q.len() {
+        if q[i].video_id == video_id { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn AppState.set_track_liked_local(mut s: AppState, video_id: str, liked: bool) {
+    let i: u64 = 0u64
+    while i < s.queue.len() {
+        if s.queue[i].video_id == video_id {
+            s.queue[i].is_liked = liked
+        }
+        i += 1u64
+    }
+    if !liked {
+        let kept: Vec<muzak_core.Track> = []
+        let j: u64 = 0u64
+        while j < s.liked_tracks.len() {
+            if s.liked_tracks[j].video_id != video_id {
+                kept.push(s.liked_tracks[j].clone())
+            }
+            j += 1u64
+        }
+        s.liked_tracks = kept
+    }
+}
+
+// --- Message Update Reducer ---
+
+pub fn AppState.update(mut s: AppState, move msg: Msg) {
+    match move msg {
+        .Noop => {},
+        .Tick => {
+            if s.toast.ttl_ticks > 0u64 {
+                s.toast.ttl_ticks -= 1u64
+                if s.toast.ttl_ticks == 0u64 {
+                    s.toast.message = ""
+                }
+            }
+        },
+        .ToggleSidebar => {
+            s.sidebar_collapsed = !s.sidebar_collapsed
+        },
+        .Navigate(r) => {
+            s.modal = ActiveModal.None
+            s.navigate_to(r)
+        },
+        .NavBack => s.go_back(),
+        .NavForward => s.go_forward(),
+        .RefreshCurrent => {
+            match s.route {
+                .Home => s.trigger_fetch_home(),
+                .Search => s.trigger_search(Option<u64>.None),
+                .LikedSongs => s.trigger_fetch_liked(),
+                .Playlists => s.trigger_fetch_library(),
+                .Albums => s.trigger_fetch_library(),
+                .History => s.trigger_fetch_history(),
+                .CollectionDetail { browse_id, .. } => s.trigger_fetch_collection(browse_id),
+                .ArtistPage { browse_id, .. } => s.trigger_fetch_artist(browse_id),
+                .Queue => {},
+            }
+        },
+
+        // Search
+        .SetSearchQuery(q) => {
+            s.search_query = q
+        },
+        .SubmitSearch => {
+            if !(s.route is .Search) {
+                s.navigate_to(ViewRoute.Search)
+            }
+            s.trigger_search(Option<u64>.None)
+        },
+        .ClearSearch => {
+            s.search_query = ""
+            s.search_results = Option<muzak_core.SearchResults>.None
+            s.search_error = Option<str>.None
+        },
+        .SetSearchFilter(f) => {
+            s.search_filter = f
+            if !trim_ascii(s.search_query).is_empty() {
+                s.trigger_search(Option<u64>.None)
+            }
+        },
+
+        // Playback & Queue
+        .PlayTrack(tr) => {
+            s.modal = ActiveModal.None
+            s.play_track(tr)
+        },
+        .PlayTrackAt { tracks, index } => {
+            s.modal = ActiveModal.None
+            s.play_track_list(tracks, index)
+        },
+        .PlayCollectionShuffled { tracks } => {
+            if !tracks.is_empty() {
+                s.shuffle = true
+                let start = s.next_rng() % tracks.len()
+                s.play_track_list(tracks, start)
+            }
+        },
+        .PlayNext(tr) => {
+            s.modal = ActiveModal.None
+            if s.queue.is_empty() {
+                s.play_track(tr)
+            } else {
+                let insert_at = match s.queue_index {
+                    .Some(i) => i + 1u64,
+                    .None => 0u64,
+                }
+                let next_q: Vec<muzak_core.Track> = []
+                let i: u64 = 0u64
+                while i < s.queue.len() {
+                    if i == insert_at {
+                        next_q.push(tr.clone())
+                    }
+                    next_q.push(s.queue[i].clone())
+                    i += 1u64
+                }
+                if insert_at >= s.queue.len() {
+                    next_q.push(tr.clone())
+                }
+                s.queue = next_q
+                if s.shuffle { s.rebuild_shuffle_order() }
+                s.maybe_prebuffer_next()
+                s.show_toast("Playing \"${tr.title}\" next", ToastTone.Info)
+            }
+        },
+        .AddToQueue(tr) => {
+            s.modal = ActiveModal.None
+            if s.queue.is_empty() {
+                s.play_track(tr)
+            } else {
+                s.queue.push(tr.clone())
+                if s.shuffle { s.rebuild_shuffle_order() }
+                s.maybe_prebuffer_next()
+                s.show_toast("Added \"${tr.title}\" to queue", ToastTone.Info)
+            }
+        },
+        .JumpToQueueIndex(idx) => {
+            if idx < s.queue.len() {
+                s.start_playing_index(idx)
+            }
+        },
+        .RemoveFromQueue(idx) => {
+            if idx < s.queue.len() {
+                let _ = try { s.queue.remove(idx)? } catch { std.NotFound {} => return }
+                if s.queue.is_empty() {
+                    s.queue_index = Option<u64>.None
+                    s.playback.status = muzak_core.PlaybackStatus.Stopped
+                    s.pending_effects.push(AppEffect.EngineStop)
+                } else if s.queue_index is .Some(cur) {
+                    if idx < cur {
+                        s.queue_index = .Some(cur - 1u64)
+                    } else if idx == cur {
+                        let next_i = if cur < s.queue.len() { cur } else { s.queue.len() - 1u64 }
+                        s.start_playing_index(next_i)
+                    }
+                }
+                if s.shuffle { s.rebuild_shuffle_order() }
+            }
+        },
+        .ClearQueue => {
+            s.queue_seq += 1u64
+            s.queue.clear()
+            s.queue_index = Option<u64>.None
+            s.shuffle_order.clear()
+            s.playback.status = muzak_core.PlaybackStatus.Stopped
+            s.playback.video_id = Option<str>.None
+            s.playback.position_secs = 0.0
+            s.playback.duration_secs = 0.0
+            s.pending_effects.push(AppEffect.EngineStop)
+            s.show_toast("Queue cleared", ToastTone.Info)
+        },
+        .TogglePlayPause => s.toggle_play_pause(),
+        .NextTrack => s.next_track(),
+        .PrevTrack => s.prev_track(),
+        .ScrubPreview(secs) => {
+            s.scrub_preview_secs = .Some(secs)
+        },
+        .SeekTo(secs) => s.seek(secs),
+        .SetVolume(v) => s.set_volume(v),
+        .ToggleMute => s.toggle_mute(),
+        .ToggleShuffle => s.toggle_shuffle(),
+        .CycleRepeat => s.cycle_repeat(),
+
+        // Likes & Library & Playlists
+        .ToggleLikeCurrent => {
+            if s.current_track() is .Some(tr) {
+                s.toggle_like_for_track(tr)
+            }
+        },
+        .ToggleLikeTrack(tr) => {
+            s.modal = ActiveModal.None
+            s.toggle_like_for_track(tr)
+        },
+        .ClearHistory => {
+            s.pending_bg.push(BgReq.ClearHistory)
+        },
+        .OpenCollection { browse_id, title, kind } => {
+            s.modal = ActiveModal.None
+            s.navigate_to(ViewRoute.CollectionDetail { browse_id, title, kind })
+        },
+        .OpenArtist { browse_id, name } => {
+            s.modal = ActiveModal.None
+            s.navigate_to(ViewRoute.ArtistPage { browse_id, name })
+        },
+        .RemoveTrackFromCollection { playlist_id, video_id, set_video_id, browse_id } => {
+            s.pending_bg.push(BgReq.RemoveFromPlaylist {
+                auth: s.auth.clone(),
+                playlist_id,
+                video_id,
+                set_video_id,
+                browse_id,
+            })
+        },
+        .DeletePlaylist(playlist_id) => {
+            s.pending_bg.push(BgReq.DeletePlaylist {
+                auth: s.auth.clone(),
+                playlist_id,
+            })
+        },
+
+        // Modals
+        .OpenModal(m) => {
+            if s.modal == m {
+                s.modal = ActiveModal.None
+            } else {
+                s.modal = m
+            }
+        },
+        .CloseModal => {
+            s.modal = ActiveModal.None
+            s.context_track = Option<muzak_core.Track>.None
+        },
+        .OpenCreatePlaylist { seed } => {
+            s.create_pl_title = ""
+            s.create_pl_desc = ""
+            s.create_pl_privacy = muzak_core.PlaylistPrivacy.Private
+            s.create_pl_seed_track = seed
+            s.create_pl_submitting = false
+            s.modal = ActiveModal.CreatePlaylist
+        },
+        .SetCreatePlaylistTitle(t) => s.create_pl_title = t,
+        .SetCreatePlaylistDesc(d) => s.create_pl_desc = d,
+        .SetCreatePlaylistPrivacy(p) => s.create_pl_privacy = p,
+        .SubmitCreatePlaylist => {
+            let title = trim_ascii(s.create_pl_title)
+            if title.is_empty() {
+                s.show_toast("Please enter a playlist title", ToastTone.Error)
+                return
+            }
+            if !s.is_signed_in() {
+                s.show_toast("Sign in to create playlists", ToastTone.Error)
+                return
+            }
+            s.create_pl_submitting = true
+            let vids: Vec<str> = match s.create_pl_seed_track {
+                .Some(tr) => [tr.video_id.clone()],
+                .None => [],
+            }
+            s.pending_bg.push(BgReq.CreatePlaylist {
+                auth: s.auth.clone(),
+                title,
+                description: s.create_pl_desc.clone(),
+                privacy: s.create_pl_privacy,
+                video_ids: vids,
+            })
+        },
+        .OpenAddToPlaylist(tr) => {
+            s.add_to_pl_track = .Some(tr)
+            s.modal = ActiveModal.AddToPlaylist
+            if s.library.playlists.is_empty() && !s.library_loading {
+                s.trigger_fetch_library()
+            }
+        },
+        .ConfirmAddToPlaylist { playlist_id, playlist_title } => {
+            if s.add_to_pl_track is .Some(tr) {
+                s.pending_bg.push(BgReq.AddToPlaylist {
+                    auth: s.auth.clone(),
+                    playlist_id,
+                    video_id: tr.video_id.clone(),
+                    playlist_title,
+                    track_title: tr.title.clone(),
+                })
+            }
+        },
+        .OpenContextMenu(tr) => {
+            s.context_track = .Some(tr)
+            s.modal = ActiveModal.ContextMenu
+        },
+
+        // Accounts & Auth
+        .StartWebKitLogin => {
+            s.pending_effects.push(AppEffect.EngineOpenLogin)
+            s.show_toast("Opening YouTube Music sign-in window...", ToastTone.Info)
+        },
+        .SetCookieInput(c) => s.cookie_input = c,
+        .SaveManualCookie => {
+            let trimmed = trim_ascii(s.cookie_input)
+            if trimmed.is_empty() {
+                s.show_toast("Paste a Cookie header first", ToastTone.Error)
+                return
+            }
+            let creds = muzak_core.AuthCredentials { cookie: trimmed.clone() }
+            s.auth = .Some(creds.clone())
+            s.cookie_input = ""
+            s.pending_effects.push(AppEffect.SaveAuth { creds: creds.clone() })
+            s.pending_effects.push(AppEffect.EngineSeedCookies { cookie: trimmed })
+            s.pending_bg.push(BgReq.FetchAccountInfo { auth: .Some(creds) })
+            s.trigger_fetch_home()
+            s.trigger_fetch_library()
+            s.trigger_fetch_liked()
+            s.show_toast("Saved YouTube Music cookies", ToastTone.Success)
+        },
+        .SignOut => {
+            s.auth = Option<muzak_core.AuthCredentials>.None
+            s.liked_tracks.clear()
+            s.library = muzak_core.LibraryData {}
+            s.pending_effects.push(AppEffect.ClearAuth)
+            s.pending_effects.push(AppEffect.EngineClearCookies)
+            s.show_toast("Signed out", ToastTone.Info)
+        },
+        .SetAudioQuality(q) => {
+            s.settings.audio_quality = q
+            s.pending_effects.push(AppEffect.SaveSettings { settings: s.settings.clone() })
+            s.show_toast("Audio quality: ${muzak_core.AudioQuality.label(q)}", ToastTone.Info)
+        },
+
+        // EQ
+        .ToggleEqEnabled => {
+            s.settings.eq.enabled = !s.settings.eq.enabled
+            s.apply_eq_change()
+        },
+        .SelectEqPreset(preset) => {
+            let was_enabled = s.settings.eq.enabled
+            let next = muzak_core.eq_preset_values(preset)
+            s.settings.eq = muzak_core.EqSettings {
+                enabled: if preset is .Flat { was_enabled } else { true },
+                preset,
+                preamp_db: next.preamp_db,
+                bands: next.bands,
+            }
+            s.apply_eq_change()
+        },
+        .SetEqPreamp(db) => {
+            s.settings.eq.preamp_db = clamp_f64(db, -12.0, 12.0)
+            s.settings.eq.preset = muzak_core.EqPreset.Custom
+            s.apply_eq_change()
+        },
+        .SetEqBand { index, gain_db } => {
+            if s.settings.eq.bands.len() != 10u64 {
+                s.settings.eq.bands = muzak_core.EqSettings.default().bands
+            }
+            if index < s.settings.eq.bands.len() {
+                s.settings.eq.bands[index] = clamp_f64(gain_db, -12.0, 12.0)
+                s.settings.eq.preset = muzak_core.EqPreset.Custom
+                s.settings.eq.enabled = true
+                s.apply_eq_change()
+            }
+        },
+        .ResetEq => {
+            let was_enabled = s.settings.eq.enabled
+            let def = muzak_core.EqSettings.default()
+            s.settings.eq = muzak_core.EqSettings {
+                enabled: was_enabled,
+                preset: muzak_core.EqPreset.Flat,
+                preamp_db: def.preamp_db,
+                bands: def.bands,
+            }
+            s.apply_eq_change()
+        },
+
+        // Themes
+        .SelectTheme(id) => {
+            s.settings.theme_id = id
+            s.refresh_palette()
+            s.pending_effects.push(AppEffect.SaveSettings { settings: s.settings.clone() })
+        },
+        .SetThemeMode(mode) => {
+            s.settings.mode = mode
+            s.refresh_palette()
+            s.pending_effects.push(AppEffect.SaveSettings { settings: s.settings.clone() })
+        },
+
+        .DismissToast => {
+            s.toast.message = ""
+            s.toast.ttl_ticks = 0u64
+        },
+    }
+}
+
+priv fn AppState.toggle_like_for_track(mut s: AppState, tr: muzak_core.Track) {
+    if !s.is_signed_in() {
+        s.show_toast("Sign in to like songs", ToastTone.Info)
+        return
+    }
+    let next_liked = !s.is_track_liked(tr.video_id)
+    s.set_track_liked_local(tr.video_id, next_liked)
+    if next_liked {
+        let liked_copy = tr.clone()
+        liked_copy.is_liked = true
+        s.liked_tracks.push(liked_copy)
+    }
+    s.pending_bg.push(BgReq.RateTrack {
+        auth: s.auth.clone(),
+        video_id: tr.video_id.clone(),
+        liked: next_liked,
+    })
+}
+
+priv fn AppState.apply_eq_change(mut s: AppState) {
+    s.settings.eq = muzak_core.clamp_eq(s.settings.eq)
+    s.pending_effects.push(AppEffect.EngineSetEq { eq: s.settings.eq.clone() })
+    s.pending_effects.push(AppEffect.SaveSettings { settings: s.settings.clone() })
+}
+
+// --- Live IPC Command Handler ---
+
+pub fn AppState.build_ipc_status(s: AppState) -> muzak_server.IpcStatus {
+    let status_str = match s.playback.status {
+        .Stopped => "stopped",
+        .Buffering => "buffering",
+        .Playing => "playing",
+        .Paused => "paused",
+        .Ended => "ended",
+        .Error => "error",
+    }
+    let repeat_str = match s.repeat {
+        .Off => "off",
+        .All => "all",
+        .One => "one",
+    }
+    let (vid, title, artist, album) = match s.current_track() {
+        .Some(tr) => (
+            tr.video_id.clone(),
+            tr.title.clone(),
+            tr.artist.clone(),
+            match tr.album { .Some(a) => a.clone(), .None => "" },
+        ),
+        .None => (
+            match s.playback.video_id { .Some(v) => v.clone(), .None => "" },
+            "",
+            "",
+            "",
+        ),
+    }
+    muzak_server.IpcStatus {
+        status: status_str,
+        video_id: vid,
+        title,
+        artist,
+        album,
+        position_secs: s.playback.position_secs,
+        duration_secs: s.effective_duration(),
+        volume: s.playback.volume,
+        muted: s.playback.muted,
+        shuffle: s.shuffle,
+        repeat: repeat_str,
+        queue_len: s.queue.len(),
+    }
+}
+
+pub fn AppState.handle_ipc_request(mut s: AppState, req: muzak_server.IpcRequest) {
+    let act = req.cmd.action
+    let fd = req.client_fd
+    if act == "get_status" {
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "play_pause" {
+        s.toggle_play_pause()
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "play" {
+        if !(s.playback.status is .Playing) {
+            s.toggle_play_pause()
+        }
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "pause" {
+        if s.playback.status is .Playing || s.playback.status is .Buffering {
+            s.playback.status = muzak_core.PlaybackStatus.Paused
+            s.pending_effects.push(AppEffect.EnginePause)
+        }
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "next" {
+        s.next_track()
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "previous" {
+        s.prev_track()
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "seek" {
+        s.seek(req.cmd.num)
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "volume" {
+        s.set_volume(req.cmd.num)
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "mute" {
+        if req.cmd.arg == "toggle" {
+            s.toggle_mute()
+        } else {
+            s.playback.muted = req.cmd.flag
+            s.pending_effects.push(AppEffect.EngineSetMuted { muted: s.playback.muted })
+        }
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "search" {
+        s.search_query = req.cmd.arg.clone()
+        s.trigger_search(.Some(fd))
+        return
+    }
+    if act == "play_track" {
+        let vid = trim_ascii(req.cmd.arg)
+        if vid.is_empty() {
+            s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json: "{\"ok\":false,\"error\":\"missing video_id\"}" })
+            return
+        }
+        let tr = muzak_core.Track {
+            video_id: vid.clone(),
+            title: vid,
+            artist: "",
+        }
+        s.play_track(tr)
+        let json = std.json.encode(s.build_ipc_status())
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "queue" {
+        if req.cmd.arg == "clear" {
+            s.update(Msg.ClearQueue)
+        } else if req.cmd.arg == "shuffle" {
+            s.toggle_shuffle()
+        } else if req.cmd.arg == "repeat" {
+            s.cycle_repeat()
+        }
+        let json = std.json.encode(s.queue)
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "eq" {
+        if req.cmd.arg == "on" {
+            s.settings.eq.enabled = true
+            s.apply_eq_change()
+        } else if req.cmd.arg == "off" {
+            s.settings.eq.enabled = false
+            s.apply_eq_change()
+        } else if req.cmd.arg == "flat" {
+            s.update(Msg.SelectEqPreset(muzak_core.EqPreset.Flat))
+        } else if req.cmd.arg == "bass_boost" {
+            s.update(Msg.SelectEqPreset(muzak_core.EqPreset.BassBoost))
+        } else if req.cmd.arg == "electronic" {
+            s.update(Msg.SelectEqPreset(muzak_core.EqPreset.Electronic))
+        } else if req.cmd.arg == "vocal" {
+            s.update(Msg.SelectEqPreset(muzak_core.EqPreset.Vocal))
+        } else if req.cmd.arg == "acoustic" {
+            s.update(Msg.SelectEqPreset(muzak_core.EqPreset.Acoustic))
+        } else if req.cmd.arg == "late_night" {
+            s.update(Msg.SelectEqPreset(muzak_core.EqPreset.LateNight))
+        } else if req.cmd.arg == "treble_boost" {
+            s.update(Msg.SelectEqPreset(muzak_core.EqPreset.TrebleBoost))
+        }
+        let json = std.json.encode(s.settings.eq)
+        s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        return
+    }
+    if act == "like" {
+        if s.current_track() is .Some(tr) {
+            let want = if req.cmd.arg == "unlike" { false } else if req.cmd.arg == "like" { true } else { req.cmd.flag }
+            s.set_track_liked_local(tr.video_id, want)
+            s.pending_bg.push(BgReq.RateTrack {
+                auth: s.auth.clone(),
+                video_id: tr.video_id.clone(),
+                liked: want,
+            })
+            let json = "{\"ok\":true,\"video_id\":${std.json.encode(tr.video_id)},\"liked\":${if want { "true" } else { "false" }}}"
+            s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json })
+        } else {
+            s.pending_effects.push(AppEffect.ReplyIpc { client_fd: fd, json: "{\"ok\":false,\"error\":\"no track playing\"}" })
+        }
+        return
+    }
+    s.pending_effects.push(AppEffect.ReplyIpc {
+        client_fd: fd,
+        json: "{\"ok\":false,\"error\":\"unknown action\"}",
+    })
+}
+
+// --- Background Worker Execution ---
+
+pub fn process_bg_req(req: BgReq) -> BgResp needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match req {
+        .FetchHome { auth, seq } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let shelves = client.fetch_home()?
+                BgResp.HomeLoaded { seq, shelves, err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.HomeLoaded { seq, shelves: [], err: .Some(message) }
+            }
+        },
+        .Search { auth, query, filter, seq, ipc_fd } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let results = client.search(query, filter)?
+                BgResp.SearchLoaded { seq, results, err: Option<str>.None, ipc_fd }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.SearchLoaded {
+                    seq,
+                    results: muzak_core.SearchResults { query: query.clone() },
+                    err: .Some(message),
+                    ipc_fd,
+                }
+            }
+        },
+        .FetchLibrary { auth, seq } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let data = client.fetch_library()?
+                BgResp.LibraryLoaded { seq, data, err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.LibraryLoaded {
+                    seq,
+                    data: muzak_core.LibraryData {},
+                    err: .Some(message),
+                }
+            }
+        },
+        .FetchLikedSongs { auth, seq } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let tracks = client.fetch_liked_songs()?
+                BgResp.LikedSongsLoaded { seq, tracks, err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.LikedSongsLoaded { seq, tracks: [], err: .Some(message) }
+            }
+        },
+        .FetchCollection { auth, browse_id, seq } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let detail = client.fetch_collection(browse_id)?
+                BgResp.CollectionLoaded { seq, detail: .Some(detail), err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.CollectionLoaded {
+                    seq,
+                    detail: Option<muzak_core.CollectionDetail>.None,
+                    err: .Some(message),
+                }
+            }
+        },
+        .FetchArtist { auth, browse_id, seq } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let page = client.fetch_artist(browse_id)?
+                BgResp.ArtistLoaded { seq, page: .Some(page), err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.ArtistLoaded {
+                    seq,
+                    page: Option<muzak_core.ArtistPage>.None,
+                    err: .Some(message),
+                }
+            }
+        },
+        .FetchUpNext { auth, video_id, playlist_id, queue_seq } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let tracks = client.fetch_up_next(video_id, playlist_id)?
+                BgResp.UpNextLoaded { queue_seq, tracks, err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.UpNextLoaded { queue_seq, tracks: [], err: .Some(message) }
+            }
+        },
+        .RateTrack { auth, video_id, liked } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                client.rate_track(video_id, liked)?
+                BgResp.TrackRated { video_id: video_id.clone(), liked, err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.TrackRated {
+                    video_id: video_id.clone(),
+                    liked,
+                    err: .Some(message),
+                }
+            }
+        },
+        .CreatePlaylist { auth, title, description, privacy, video_ids } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let pid = client.create_playlist(title, description, privacy, video_ids)?
+                BgResp.PlaylistCreated { playlist_id: pid, title: title.clone(), err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.PlaylistCreated {
+                    playlist_id: "",
+                    title: title.clone(),
+                    err: .Some(message),
+                }
+            }
+        },
+        .AddToPlaylist { auth, playlist_id, video_id, playlist_title, track_title } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                client.add_to_playlist(playlist_id, video_id)?
+                BgResp.AddedToPlaylist { playlist_title: playlist_title.clone(), track_title: track_title.clone(), err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.AddedToPlaylist {
+                    playlist_title: playlist_title.clone(),
+                    track_title: track_title.clone(),
+                    err: .Some(message),
+                }
+            }
+        },
+        .RemoveFromPlaylist { auth, playlist_id, video_id, set_video_id, browse_id } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                client.remove_from_playlist(playlist_id, video_id, set_video_id)?
+                BgResp.RemovedFromPlaylist { browse_id: browse_id.clone(), video_id: video_id.clone(), err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.RemovedFromPlaylist {
+                    browse_id: browse_id.clone(),
+                    video_id: video_id.clone(),
+                    err: .Some(message),
+                }
+            }
+        },
+        .DeletePlaylist { auth, playlist_id } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                client.delete_playlist(playlist_id)?
+                BgResp.PlaylistDeleted { playlist_id: playlist_id.clone(), err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.PlaylistDeleted {
+                    playlist_id: playlist_id.clone(),
+                    err: .Some(message),
+                }
+            }
+        },
+        .FetchAccountInfo { auth } => {
+            let client = muzak_core.YtmClient.new(auth)
+            try {
+                let creds = client.fetch_account_info()?
+                BgResp.AccountInfoLoaded { creds: .Some(creds), err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.AccountInfoLoaded {
+                    creds: Option<muzak_core.AuthCredentials>.None,
+                    err: .Some(message),
+                }
+            }
+        },
+        .FetchArtwork { url } => {
+            try {
+                let img = muzak_server.fetch_artwork(url)?
+                BgResp.ArtworkLoaded { url: url.clone(), image: .Some(img) }
+            } catch {
+                muzak_core.CoreError { .. } => BgResp.ArtworkLoaded {
+                    url: url.clone(),
+                    image: Option<muzak_server.DecodedImage>.None,
+                }
+            }
+        },
+        .FetchHistory { limit } => {
+            try {
+                let entries = muzak_core.recent_history(limit)?
+                BgResp.HistoryLoaded { entries, err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.HistoryLoaded { entries: [], err: .Some(message) }
+            }
+        },
+        .RecordPlay { track } => {
+            let _ = try { muzak_core.record_play(track)? } catch { muzak_core.CoreError { .. } => () }
+            try {
+                let entries = muzak_core.recent_history(100u64)?
+                BgResp.HistoryLoaded { entries, err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.HistoryLoaded { entries: [], err: .Some(message) }
+            }
+        },
+        .ClearHistory => {
+            try {
+                muzak_core.clear_history()?
+                BgResp.HistoryCleared { err: Option<str>.None }
+            } catch {
+                muzak_core.CoreError { message, .. } => BgResp.HistoryCleared { err: .Some(message) }
+            }
+        },
+    }
+}
+
+// --- Pure Utility Helpers ---
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v != v { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    let end = n
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let out = str.with_capacity(end - start)
+    out.push(s[start..end])
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}

@@ -1,0 +1,277 @@
+namespace muzak;
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette
+    let root_st = v.style(st_app_bg(p))
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        // Window-level keyboard shortcuts (avoid bare Space so text fields work naturally)
+        if !(s.modal is .None) {
+            v.key(.Escape, ui.Mods {}, Msg.CloseModal)
+        }
+        v.key(.Char { ch: 98u32 }, ui.Mods { ctrl: true }, Msg.ToggleSidebar)
+        v.key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.TogglePlayPause)
+        v.key(.Right, ui.Mods { ctrl: true }, Msg.NextTrack)
+        v.key(.Left, ui.Mods { ctrl: true }, Msg.PrevTrack)
+
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            draw_topbar(s, mut v, p)
+
+            let body_pad = if s.sidebar_collapsed {
+                ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 }
+            } else {
+                ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 8.0 }
+            }
+            v.row("body", ui.Box { w: .Fill, h: .Fill, pad: body_pad }, |mut v| {
+                if !s.sidebar_collapsed {
+                    draw_sidebar(s, mut v, p)
+                }
+                draw_stage(s, mut v, p)
+            })
+        })
+
+        draw_modals(s, mut v, p)
+        draw_toast(s, mut v, p)
+    })
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let bar_st = v.style(st_topbar(p))
+    let icon_st = v.style(st_btn_icon(p, false))
+    let back_st = v.style(if s.nav_back.is_empty() {
+        ui.Style { opacity: 0.35, ..st_btn_icon(p, false) }
+    } else {
+        st_btn_icon(p, false)
+    })
+    let fwd_st = v.style(if s.nav_forward.is_empty() {
+        ui.Style { opacity: 0.35, ..st_btn_icon(p, false) }
+    } else {
+        st_btn_icon(p, false)
+    })
+    let eq_active = s.settings.eq.enabled || s.modal is .Eq
+    let eq_st = v.style(st_btn_icon(p, eq_active))
+    let theme_st = v.style(st_btn_icon(p, s.modal is .ThemePicker))
+    let acct_st = v.style(if s.is_signed_in() {
+        st_btn_secondary(p)
+    } else {
+        st_btn_primary(p)
+    })
+    let search_st = v.style(st_input(p))
+    let search_btn_st = v.style(st_btn_secondary(p))
+    let clear_st = v.style(st_btn_ghost(p))
+
+    v.row(
+        "topbar",
+        ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 10.0, align: .Center, style: bar_st },
+        |mut v| {
+            // Left navigation controls
+            v.row("nav_left", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                v.button_styled("toggle_sb", if s.sidebar_collapsed { ">>" } else { "<<" }, icon_st, Msg.ToggleSidebar)
+                v.button_styled("nav_back", "<", back_st, Msg.NavBack)
+                v.button_styled("nav_fwd", ">", fwd_st, Msg.NavForward)
+                v.button_styled("nav_refresh", "Reload", icon_st, Msg.RefreshCurrent)
+            })
+
+            v.spacer("sp_l", .Fill, .Fixed { pt: 1.0 })
+
+            // Centered Search bar
+            v.row("search_wrap", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.field(
+                    "search_input",
+                    "Search songs, albums, artists...",
+                    s.search_query,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: search_st },
+                    |move q: str| -> Msg { Msg.SetSearchQuery(move q) },
+                )
+                v.on_key(.Enter, ui.Mods {}, Msg.SubmitSearch)
+                if !s.search_query.is_empty() {
+                    v.button_styled("search_clear", "x", clear_st, Msg.ClearSearch)
+                }
+                v.button_styled("search_go", "Search", search_btn_st, Msg.SubmitSearch)
+            })
+
+            v.spacer("sp_r", .Fill, .Fixed { pt: 1.0 })
+
+            // Right utility actions
+            v.row("actions_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.button_styled("btn_eq", if s.settings.eq.enabled { "EQ ON" } else { "EQ" }, eq_st, Msg.OpenModal(ActiveModal.Eq))
+                v.button_styled("btn_theme", "Theme", theme_st, Msg.OpenModal(ActiveModal.ThemePicker))
+                v.button_styled("btn_acct", truncate_text(s.account_display_name(), 18u64), acct_st, Msg.OpenModal(ActiveModal.Accounts))
+            })
+        },
+    )
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let sb_st = v.style(st_sidebar(p))
+    let brand_st = v.style(st_text_primary(p, ui.Font.sized(15.0, ui.FACE_BOLD)))
+    let ytm_badge_st = v.style(st_badge_accent(p))
+    let sec_st = v.style(st_text_muted(p, font_caption()))
+    let plus_st = v.style(st_btn_ghost(p))
+    let div_st = v.style(st_divider(p))
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 4.0, style: sb_st }, |mut v| {
+        // Brand strip
+        v.row(
+            "brand",
+            ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) },
+            |mut v| {
+                let dot_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Circle })
+                v.rect("brand_dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+                v.text("brand_name", "Muzak", brand_st)
+                v.spacer("brand_sp", .Fill, .Fixed { pt: 1.0 })
+                v.text("brand_tag", "YTM", ytm_badge_st)
+            },
+        )
+
+        // Discover navigation
+        draw_nav_row(mut v, "nav_home", "Home", "", s.route is .Home, ViewRoute.Home, p)
+        draw_nav_row(mut v, "nav_search", "Search", "", s.route is .Search, ViewRoute.Search, p)
+        let q_count = if s.queue.is_empty() { "" } else { "${s.queue.len()}" }
+        draw_nav_row(mut v, "nav_queue", "Queue", q_count, s.route is .Queue, ViewRoute.Queue, p)
+
+        v.rect("sb_div1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st, pad: ui.Insets.xy(6.0, 4.0) })
+
+        // Library header
+        v.row(
+            "lib_hdr",
+            ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 10.0, top: 6.0, right: 4.0, bottom: 2.0 } },
+            |mut v| {
+                v.text("lib_lbl", "LIBRARY", sec_st)
+                v.spacer("lib_sp", .Fill, .Fixed { pt: 1.0 })
+                v.button_styled("new_pl_btn", "+ New", plus_st, Msg.OpenCreatePlaylist { seed: Option<muzak_core.Track>.None })
+            },
+        )
+
+        let liked_count = if s.liked_tracks.is_empty() { "" } else { "${s.liked_tracks.len()}" }
+        let pl_count = if s.library.playlists.is_empty() { "" } else { "${s.library.playlists.len()}" }
+        let alb_count = if s.library.albums.is_empty() { "" } else { "${s.library.albums.len()}" }
+        let hist_count = if s.history.is_empty() { "" } else { "${s.history.len()}" }
+
+        draw_nav_row(mut v, "nav_liked", "Liked Songs", liked_count, s.route is .LikedSongs, ViewRoute.LikedSongs, p)
+        draw_nav_row(mut v, "nav_playlists", "Playlists", pl_count, s.route is .Playlists, ViewRoute.Playlists, p)
+        draw_nav_row(mut v, "nav_albums", "Albums", alb_count, s.route is .Albums, ViewRoute.Albums, p)
+        draw_nav_row(mut v, "nav_history", "History", hist_count, s.route is .History, ViewRoute.History, p)
+
+        // User's playlists quick-jump list
+        if !s.library.playlists.is_empty() {
+            v.rect("sb_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.row(
+                "pl_hdr",
+                ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 6.0, right: 8.0, bottom: 2.0 } },
+                |mut v| {
+                    v.text("pl_lbl", "YOUR PLAYLISTS", sec_st)
+                },
+            )
+            v.scroll("sb_playlists", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                let i: u64 = 0u64
+                while i < s.library.playlists.len() {
+                    let pl = s.library.playlists[i].clone()
+                    let is_active = match s.route {
+                        .CollectionDetail { browse_id, .. } => browse_id == pl.browse_id,
+                        _ => false,
+                    }
+                    let row_st = v.style(st_nav_item(p, is_active))
+                    v.col_at("sb_pl", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        v.button_box(
+                            "btn",
+                            truncate_text(pl.title, 22u64),
+                            .Fill,
+                            .Hug,
+                            row_st,
+                            Msg.OpenCollection {
+                                browse_id: pl.browse_id.clone(),
+                                title: pl.title.clone(),
+                                kind: pl.kind,
+                            },
+                        )
+                    })
+                    i += 1u64
+                }
+            })
+        } else {
+            v.spacer("sb_fill", .Fixed { pt: 1.0 }, .Fill)
+        }
+
+        // Account footer card
+        let foot_st = v.style(st_card(p))
+        let name_st = v.style(st_text_primary(p, font_small_semibold()))
+        let sub_st = v.style(st_text_muted(p, font_caption()))
+        let status_dot_st = v.style(ui.Style {
+            bg: .Some(if s.is_signed_in() { p.success } else { p.text_muted }),
+            corners: .Circle,
+        })
+        v.row("sb_account", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: foot_st }, |mut v| {
+            v.on_click(Msg.OpenModal(ActiveModal.Accounts))
+            v.rect("acct_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: status_dot_st })
+            v.col("acct_info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                v.text("acct_name", truncate_text(s.account_display_name(), 19u64), name_st)
+                v.text("acct_sub", if s.is_signed_in() { "YouTube Music" } else { "Click to connect" }, sub_st)
+            })
+        })
+    })
+}
+
+priv fn draw_nav_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    count: str,
+    active: bool,
+    target: ViewRoute,
+    p: UiPalette,
+) {
+    let row_st = v.style(st_nav_item(p, active))
+    let lbl_st = v.style(if active {
+        st_text_primary(p, font_body_semibold())
+    } else {
+        st_text_secondary(p, font_body_medium())
+    })
+    let cnt_st = v.style(st_text_muted(p, font_mono_caption()))
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }, |mut v| {
+        v.on_click(Msg.Navigate(target.clone()))
+        if active {
+            let pip_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+            v.rect("pip", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 14.0 }, style: pip_st })
+        }
+        v.text("lbl", label, lbl_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if !count.is_empty() {
+            v.text("cnt", count, cnt_st)
+        }
+    })
+}
+
+priv fn draw_stage(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
+    let stage_st = v.style(st_stage(p))
+    v.col("stage", ui.Box { w: .Fill, h: .Fill, style: stage_st }, |mut v| {
+        // Scrollable primary view area
+        v.scroll(
+            "stage_scroll",
+            ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 16.0,
+                pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 20.0 },
+            },
+            |mut v| {
+                draw_active_view(s, mut v, p)
+            },
+        )
+
+        // Centered floating player capsule dock at the bottom of the raised stage
+        v.row(
+            "player_dock",
+            ui.Box {
+                w: .Fill,
+                h: .Hug,
+                justify: .Center,
+                align: .Center,
+                pad: ui.Insets { left: 16.0, top: 6.0, right: 16.0, bottom: 12.0 },
+            },
+            |mut v| {
+                draw_player_capsule(s, mut v, p)
+            },
+        )
+    })
+}
