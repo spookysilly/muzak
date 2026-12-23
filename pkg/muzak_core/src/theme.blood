@@ -7,7 +7,7 @@ pub struct ThemeColors {
     pub bg_sidebar: u32 = 0x141416u32,
     pub bg_card: u32 = 0x222226u32,
     pub bg_card_hover: u32 = 0x2c2c31u32,
-    pub bg_player: u32 = 0x222226u32,
+    pub bg_player: u32 = 0x232327u32,
     pub bg_input: u32 = 0x1f1f23u32,
     pub border: u32 = 0x323238u32,
     pub border_subtle: u32 = 0x26262cu32,
@@ -29,12 +29,12 @@ pub struct ThemeEntry {
     pub light: ThemeColors = ThemeColors {},
 }
 
-priv fn default_light_colors() -> ThemeColors {
+priv fn opencode_light_colors() -> ThemeColors {
     ThemeColors {
         bg_app: 0xf2f2f2u32,
         bg_stage: 0xffffffu32,
         bg_sidebar: 0xf2f2f2u32,
-        bg_card: 0xf6f6f7u32,
+        bg_card: 0xf5f5f7u32,
         bg_card_hover: 0xebebeeu32,
         bg_player: 0xffffffu32,
         bg_input: 0xeaeaeau32,
@@ -51,204 +51,41 @@ priv fn default_light_colors() -> ThemeColors {
     }
 }
 
-priv fn hex_val(b: u8) -> Option<u32> {
-    if b >= 48u8 && b <= 57u8 {
-        .Some((b - 48u8).to_u32())
-    } else if b >= 97u8 && b <= 102u8 {
-        .Some((b - 87u8).to_u32())
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some((b - 55u8).to_u32())
-    } else {
-        Option<u32>.None
-    }
-}
-
-priv fn parse_hex_pair(hi: u8, lo: u8) -> Option<u32> {
-    let h = hex_val(hi)?
-    let l = hex_val(lo)?
-    .Some((h << 4u32) | l)
-}
-
-priv fn blend_rgb(fg: u32, bg: u32, alpha_pct: u32) -> u32 {
-    let a = if alpha_pct > 100u32 { 100u32 } else { alpha_pct }
-    let inv = 100u32 - a
-    let fr = (fg >> 16u32) & 0xffu32
-    let fg_c = (fg >> 8u32) & 0xffu32
-    let fb = fg & 0xffu32
-    let br = (bg >> 16u32) & 0xffu32
-    let bg_c = (bg >> 8u32) & 0xffu32
-    let bb = bg & 0xffu32
-    let r = (fr * a + br * inv + 50u32) / 100u32
-    let g = (fg_c * a + bg_c * inv + 50u32) / 100u32
-    let b = (fb * a + bb * inv + 50u32) / 100u32
-    (r << 16u32) | (g << 8u32) | b
-}
-
-/// Parses a `#rrggbbaa`, `#rrggbb`, `#rgb`, `alpha-light-N`, or `alpha-dark-N` token
-/// into a 24-bit `0xRRGGBB` color blended over `base_bg`.
-pub fn parse_theme_color(raw: str, base_bg: u32) -> Option<u32> {
-    let t = raw.trim()
-    if t.starts_with("alpha-light-") {
-        let rest: view str = t[12u64..t.len()]
-        let pct = try { std.num.parse_u32(rest.clone())? } catch {
-            std.Malformed { .. } => { return Option<u32>.None },
-            std.Overflow { .. } => { return Option<u32>.None },
-        }
-        return .Some(blend_rgb(0xffffffu32, base_bg, pct))
-    }
-    if t.starts_with("alpha-dark-") {
-        let rest: view str = t[11u64..t.len()]
-        let pct = try { std.num.parse_u32(rest.clone())? } catch {
-            std.Malformed { .. } => { return Option<u32>.None },
-            std.Overflow { .. } => { return Option<u32>.None },
-        }
-        return .Some(blend_rgb(0x000000u32, base_bg, pct))
-    }
-    if !t.starts_with("#") {
-        return Option<u32>.None
-    }
-    let hex_len = t.len() - 1u64
-    if hex_len == 6u64 || hex_len == 8u64 {
-        let r = parse_hex_pair(t.byte(1u64), t.byte(2u64))?
-        let g = parse_hex_pair(t.byte(3u64), t.byte(4u64))?
-        let b = parse_hex_pair(t.byte(5u64), t.byte(6u64))?
-        let rgb = (r << 16u32) | (g << 8u32) | b
-        if hex_len == 8u64 {
-            let a = parse_hex_pair(t.byte(7u64), t.byte(8u64))?
-            if a < 255u32 {
-                let pct = (a * 100u32 + 127u32) / 255u32
-                return .Some(blend_rgb(rgb, base_bg, pct))
-            }
-        }
-        return .Some(rgb)
-    }
-    if hex_len == 3u64 {
-        let r = hex_val(t.byte(1u64))?
-        let g = hex_val(t.byte(2u64))?
-        let b = hex_val(t.byte(3u64))?
-        return .Some((((r << 4u32) | r) << 16u32) | (((g << 4u32) | g) << 8u32) | ((b << 4u32) | b))
-    }
-    Option<u32>.None
-}
-
-priv fn token_color(obj: std.json.DocNode, key: str, base_bg: u32) -> Option<u32> {
-    let node = obj.get(key)?
-    let raw = node.as_str()?
-    parse_theme_color(raw, base_bg)
-}
-
-priv fn pick_color(obj: std.json.DocNode, k1: str, k2: str, k3: str, base_bg: u32, fallback: u32) -> u32 {
-    if !k1.is_empty() {
-        if token_color(obj, k1, base_bg) is .Some(c) {
-            return c
-        }
-    }
-    if !k2.is_empty() {
-        if token_color(obj, k2, base_bg) is .Some(c) {
-            return c
-        }
-    }
-    if !k3.is_empty() {
-        if token_color(obj, k3, base_bg) is .Some(c) {
-            return c
-        }
-    }
-    fallback
-}
-
-priv fn parse_palette(obj: std.json.DocNode, is_dark: bool) -> ThemeColors {
-    let d = if is_dark { ThemeColors {} } else { default_light_colors() }
-    let bg_app = pick_color(obj, "background-bg-deep", "background-stronger", "background-bg-base", d.bg_app, d.bg_app)
-    let bg_stage = pick_color(obj, "background-bg-base", "surface-raised-stronger-non-alpha", "background-stronger", bg_app, d.bg_stage)
-    let bg_sidebar = pick_color(obj, "background-bg-deep", "background-stronger", "background-bg-base", bg_app, d.bg_sidebar)
-    let bg_card = pick_color(obj, "background-bg-layer-01", "surface-raised-stronger-non-alpha", "background-bg-layer-02", bg_stage, d.bg_card)
-    let bg_card_hover = pick_color(obj, "background-bg-layer-02", "surface-raised-base-hover", "background-bg-layer-03", bg_stage, d.bg_card_hover)
-    let bg_player = pick_color(obj, "background-bg-layer-01", "surface-raised-stronger-non-alpha", "background-bg-deep", bg_app, d.bg_player)
-    let bg_input = pick_color(obj, "background-bg-layer-02", "surface-raised-base-hover", "background-bg-layer-01", bg_stage, d.bg_input)
-    let border = pick_color(obj, "border-border-base", "background-bg-layer-03", "icon-weak-base", bg_stage, d.border)
-    let border_subtle = pick_color(obj, "border-border-muted", "background-bg-layer-02", "icon-weak-base", bg_stage, d.border_subtle)
-    let text_primary = pick_color(obj, "text-text-base", "text-stronger", "text-strong", bg_stage, d.text_primary)
-    let text_secondary = pick_color(obj, "text-text-muted", "text-base", "icon-base", bg_stage, d.text_secondary)
-    let text_muted = pick_color(obj, "text-text-faint", "text-weak", "syntax-comment", bg_stage, d.text_muted)
-    let accent = pick_color(obj, "background-bg-accent", "icon-interactive-base", "text-text-accent", bg_stage, d.accent)
-    let accent_hover = pick_color(obj, "text-text-accent-hover", "blue-400", "text-text-accent", bg_stage, d.accent_hover)
-    let accent_text = pick_color(obj, "text-text-contrast", "text-text-inverse", "", accent, d.accent_text)
-    let danger = pick_color(obj, "state-fg-danger", "syntax-diff-delete", "", bg_stage, d.danger)
-    let success = pick_color(obj, "state-fg-success", "syntax-diff-add", "", bg_stage, d.success)
-
+priv fn default_light_colors() -> ThemeColors {
     ThemeColors {
-        bg_app,
-        bg_stage,
-        bg_sidebar,
-        bg_card,
-        bg_card_hover,
-        bg_player,
-        bg_input,
-        border,
-        border_subtle,
-        text_primary,
-        text_secondary,
-        text_muted,
-        accent,
-        accent_hover,
-        accent_text,
-        danger,
-        success,
+        bg_app: 0xf2f2f4u32,
+        bg_stage: 0xffffffu32,
+        bg_sidebar: 0xf2f2f4u32,
+        bg_card: 0xf5f5f8u32,
+        bg_card_hover: 0xeaeaf0u32,
+        bg_player: 0xffffffu32,
+        bg_input: 0xebebefu32,
+        border: 0xd4d4dcu32,
+        border_subtle: 0xe5e5ecu32,
+        text_primary: 0x17171au32,
+        text_secondary: 0x52525cu32,
+        text_muted: 0x767684u32,
+        accent: 0x3b82f6u32,
+        accent_hover: 0x2563ebu32,
+        accent_text: 0xffffffu32,
+        danger: 0xdc2626u32,
+        success: 0x16a34au32,
     }
 }
 
-/// Parses an OpenCode Rune `themes.json` document into `ThemeEntry` records.
-pub fn parse_themes_json(raw: str) -> Vec<ThemeEntry> {
-    let doc = try { std.json.Doc.parse(raw)? } catch {
-        std.json.Bad { .. } => { return [] },
-    }
-    let root = doc.root()
-    if !root.is_array() {
-        return []
-    }
-    let out: Vec<ThemeEntry> = []
-    let it = root.elems()
-    while it.next(root) is .Some(elem) {
-        let id = elem.get("id").and_then({ move n => n.as_str() }) ?? ""
-        let name = elem.get("name").and_then({ move n => n.as_str() }) ?? ""
-        if id.trim().is_empty() {
-            continue
-        }
-        let dark = if elem.get("dark") is .Some(d_obj) {
-            parse_palette(d_obj, true)
-        } else {
-            ThemeColors {}
-        }
-        let light = if elem.get("light") is .Some(l_obj) {
-            parse_palette(l_obj, false)
-        } else {
-            default_light_colors()
-        }
-        let display_name = if name.trim().is_empty() { id.clone() } else { name }
-        out.push(ThemeEntry {
-            id: id,
-            name: display_name,
-            dark: dark,
-            light: light,
-        })
-    }
-    out
-}
-
-/// Built-in fallback palettes covering `opencode`, `tokyo-night`, `catppuccin`,
-/// `gruvbox`, `rose-pine`, `nord`, `dracula`, and `kanagawa`.
+/// Curated themes: OpenCode, Default, and Tokyo Night.
 pub fn builtin_themes() -> Vec<ThemeEntry> {
     [
         ThemeEntry {
             id: "opencode",
             name: "OpenCode",
             dark: ThemeColors {
-                bg_app: 0x141416u32,
-                bg_stage: 0x1b1b1eu32,
-                bg_sidebar: 0x141416u32,
-                bg_card: 0x222226u32,
-                bg_card_hover: 0x2c2c31u32,
-                bg_player: 0x232327u32,
+                bg_app: 0x131315u32,
+                bg_stage: 0x1c1c1fu32,
+                bg_sidebar: 0x131315u32,
+                bg_card: 0x252529u32,
+                bg_card_hover: 0x2f2f35u32,
+                bg_player: 0x27272bu32,
                 bg_input: 0x1f1f23u32,
                 border: 0x323238u32,
                 border_subtle: 0x26262cu32,
@@ -261,6 +98,30 @@ pub fn builtin_themes() -> Vec<ThemeEntry> {
                 danger: 0xf17471u32,
                 success: 0x4ade80u32,
             },
+            light: opencode_light_colors(),
+        },
+        ThemeEntry {
+            id: "default",
+            name: "Default",
+            dark: ThemeColors {
+                bg_app: 0x131316u32,
+                bg_stage: 0x1c1c20u32,
+                bg_sidebar: 0x131316u32,
+                bg_card: 0x25252bu32,
+                bg_card_hover: 0x2f2f37u32,
+                bg_player: 0x27272eu32,
+                bg_input: 0x1f1f25u32,
+                border: 0x33333bu32,
+                border_subtle: 0x26262eu32,
+                text_primary: 0xeeeef2u32,
+                text_secondary: 0xa2a2aeu32,
+                text_muted: 0x72727eu32,
+                accent: 0x3b82f6u32,
+                accent_hover: 0x60a5fau32,
+                accent_text: 0xffffffu32,
+                danger: 0xef4444u32,
+                success: 0x4ade80u32,
+            },
             light: default_light_colors(),
         },
         ThemeEntry {
@@ -268,17 +129,17 @@ pub fn builtin_themes() -> Vec<ThemeEntry> {
             name: "Tokyo Night",
             dark: ThemeColors {
                 bg_app: 0x16161eu32,
-                bg_stage: 0x1a1b26u32,
+                bg_stage: 0x1f212eu32,
                 bg_sidebar: 0x16161eu32,
-                bg_card: 0x24283bu32,
-                bg_card_hover: 0x2f3549u32,
-                bg_player: 0x1f2335u32,
-                bg_input: 0x24283bu32,
+                bg_card: 0x282b3du32,
+                bg_card_hover: 0x32364cu32,
+                bg_player: 0x2a2e42u32,
+                bg_input: 0x222536u32,
                 border: 0x3b4261u32,
                 border_subtle: 0x292e42u32,
                 text_primary: 0xc0caf5u32,
                 text_secondary: 0xa9b1d6u32,
-                text_muted: 0x565f89u32,
+                text_muted: 0x6b7499u32,
                 accent: 0x7aa2f7u32,
                 accent_hover: 0x89b4fau32,
                 accent_text: 0x15161eu32,
@@ -287,12 +148,12 @@ pub fn builtin_themes() -> Vec<ThemeEntry> {
             },
             light: ThemeColors {
                 bg_app: 0xd5d6dbu32,
-                bg_stage: 0xe1e2e7u32,
-                bg_sidebar: 0xd0d5e3u32,
-                bg_card: 0xe9e9edu32,
-                bg_card_hover: 0xc4c8dau32,
-                bg_player: 0xd5d6dbu32,
-                bg_input: 0xf0f0f4u32,
+                bg_stage: 0xe6e7ecu32,
+                bg_sidebar: 0xd5d6dbu32,
+                bg_card: 0xf0f1f5u32,
+                bg_card_hover: 0xdcdfe8u32,
+                bg_player: 0xf5f6fau32,
+                bg_input: 0xebecf0u32,
                 border: 0xb4b8c8u32,
                 border_subtle: 0xc4c8dau32,
                 text_primary: 0x343b58u32,
@@ -303,258 +164,6 @@ pub fn builtin_themes() -> Vec<ThemeEntry> {
                 accent_text: 0xffffffu32,
                 danger: 0xf52a65u32,
                 success: 0x587539u32,
-            },
-        },
-        ThemeEntry {
-            id: "catppuccin",
-            name: "Catppuccin",
-            dark: ThemeColors {
-                bg_app: 0x11111bu32,
-                bg_stage: 0x1e1e2eu32,
-                bg_sidebar: 0x181825u32,
-                bg_card: 0x262637u32,
-                bg_card_hover: 0x313244u32,
-                bg_player: 0x181825u32,
-                bg_input: 0x313244u32,
-                border: 0x45475au32,
-                border_subtle: 0x313244u32,
-                text_primary: 0xcdd6f4u32,
-                text_secondary: 0xbac2deu32,
-                text_muted: 0x6c7086u32,
-                accent: 0xcba6f7u32,
-                accent_hover: 0xb4befeu32,
-                accent_text: 0x11111bu32,
-                danger: 0xf38ba8u32,
-                success: 0xa6e3a1u32,
-            },
-            light: ThemeColors {
-                bg_app: 0xdce0e8u32,
-                bg_stage: 0xeff1f5u32,
-                bg_sidebar: 0xe6e9efu32,
-                bg_card: 0xffffffu32,
-                bg_card_hover: 0xdce0e8u32,
-                bg_player: 0xe6e9efu32,
-                bg_input: 0xffffffu32,
-                border: 0xbcc0ccu32,
-                border_subtle: 0xccd0dau32,
-                text_primary: 0x4c4f69u32,
-                text_secondary: 0x5c5f77u32,
-                text_muted: 0x8c8fa1u32,
-                accent: 0x8839efu32,
-                accent_hover: 0x7287fdu32,
-                accent_text: 0xffffffu32,
-                danger: 0xd20f39u32,
-                success: 0x40a02bu32,
-            },
-        },
-        ThemeEntry {
-            id: "gruvbox",
-            name: "Gruvbox",
-            dark: ThemeColors {
-                bg_app: 0x1d2021u32,
-                bg_stage: 0x282828u32,
-                bg_sidebar: 0x1d2021u32,
-                bg_card: 0x32302fu32,
-                bg_card_hover: 0x3c3836u32,
-                bg_player: 0x242424u32,
-                bg_input: 0x3c3836u32,
-                border: 0x504945u32,
-                border_subtle: 0x3c3836u32,
-                text_primary: 0xebdbb2u32,
-                text_secondary: 0xd5c4a1u32,
-                text_muted: 0x928374u32,
-                accent: 0xfe8019u32,
-                accent_hover: 0xfabd2fu32,
-                accent_text: 0x1d2021u32,
-                danger: 0xfb4934u32,
-                success: 0xb8bb26u32,
-            },
-            light: ThemeColors {
-                bg_app: 0xebdbb2u32,
-                bg_stage: 0xfbf1c7u32,
-                bg_sidebar: 0xf2e5bcu32,
-                bg_card: 0xf9f5d7u32,
-                bg_card_hover: 0xebdbb2u32,
-                bg_player: 0xf2e5bcu32,
-                bg_input: 0xf9f5d7u32,
-                border: 0xd5c4a1u32,
-                border_subtle: 0xebdbb2u32,
-                text_primary: 0x3c3836u32,
-                text_secondary: 0x504945u32,
-                text_muted: 0x7c6f64u32,
-                accent: 0xaf3a03u32,
-                accent_hover: 0xd65d0eu32,
-                accent_text: 0xfbf1c7u32,
-                danger: 0x9d0006u32,
-                success: 0x79740eu32,
-            },
-        },
-        ThemeEntry {
-            id: "rose-pine",
-            name: "Rose Pine",
-            dark: ThemeColors {
-                bg_app: 0x191724u32,
-                bg_stage: 0x1f1d2eu32,
-                bg_sidebar: 0x191724u32,
-                bg_card: 0x26233au32,
-                bg_card_hover: 0x312e47u32,
-                bg_player: 0x1f1d2eu32,
-                bg_input: 0x26233au32,
-                border: 0x403d52u32,
-                border_subtle: 0x2a273fu32,
-                text_primary: 0xe0def4u32,
-                text_secondary: 0x908caau32,
-                text_muted: 0x6e6a86u32,
-                accent: 0xebbcbau32,
-                accent_hover: 0xeb6f92u32,
-                accent_text: 0x191724u32,
-                danger: 0xeb6f92u32,
-                success: 0x9ccfd8u32,
-            },
-            light: ThemeColors {
-                bg_app: 0xf2e9e1u32,
-                bg_stage: 0xfaf4edu32,
-                bg_sidebar: 0xf2e9e1u32,
-                bg_card: 0xfffaf3u32,
-                bg_card_hover: 0xf2e9e1u32,
-                bg_player: 0xf2e9e1u32,
-                bg_input: 0xfffaf3u32,
-                border: 0xdfdad9u32,
-                border_subtle: 0xebe4dbu32,
-                text_primary: 0x575279u32,
-                text_secondary: 0x797593u32,
-                text_muted: 0x9893a5u32,
-                accent: 0xb4637au32,
-                accent_hover: 0xd7827eu32,
-                accent_text: 0xfaf4edu32,
-                danger: 0xb4637au32,
-                success: 0x286983u32,
-            },
-        },
-        ThemeEntry {
-            id: "nord",
-            name: "Nord",
-            dark: ThemeColors {
-                bg_app: 0x242933u32,
-                bg_stage: 0x2e3440u32,
-                bg_sidebar: 0x272c36u32,
-                bg_card: 0x3b4252u32,
-                bg_card_hover: 0x434c5eu32,
-                bg_player: 0x2e3440u32,
-                bg_input: 0x3b4252u32,
-                border: 0x4c566au32,
-                border_subtle: 0x3b4252u32,
-                text_primary: 0xeceff4u32,
-                text_secondary: 0xd8dee9u32,
-                text_muted: 0x81a1c1u32,
-                accent: 0x88c0d0u32,
-                accent_hover: 0x8fbcbbu32,
-                accent_text: 0x2e3440u32,
-                danger: 0xbf616au32,
-                success: 0xa3be8cu32,
-            },
-            light: ThemeColors {
-                bg_app: 0xd8dee9u32,
-                bg_stage: 0xeceff4u32,
-                bg_sidebar: 0xe5e9f0u32,
-                bg_card: 0xf8f9fbu32,
-                bg_card_hover: 0xe5e9f0u32,
-                bg_player: 0xe5e9f0u32,
-                bg_input: 0xffffffu32,
-                border: 0xc2c9d6u32,
-                border_subtle: 0xd8dee9u32,
-                text_primary: 0x2e3440u32,
-                text_secondary: 0x434c5eu32,
-                text_muted: 0x4c566au32,
-                accent: 0x5e81acu32,
-                accent_hover: 0x81a1c1u32,
-                accent_text: 0xeceff4u32,
-                danger: 0xbf616au32,
-                success: 0x6f9954u32,
-            },
-        },
-        ThemeEntry {
-            id: "dracula",
-            name: "Dracula",
-            dark: ThemeColors {
-                bg_app: 0x1d1e28u32,
-                bg_stage: 0x282a36u32,
-                bg_sidebar: 0x21222cu32,
-                bg_card: 0x303342u32,
-                bg_card_hover: 0x3b3f52u32,
-                bg_player: 0x21222cu32,
-                bg_input: 0x343746u32,
-                border: 0x44475au32,
-                border_subtle: 0x343746u32,
-                text_primary: 0xf8f8f2u32,
-                text_secondary: 0xbfbfbfu32,
-                text_muted: 0x6272a4u32,
-                accent: 0xbd93f9u32,
-                accent_hover: 0xff79c6u32,
-                accent_text: 0x1d1e28u32,
-                danger: 0xff5555u32,
-                success: 0x50fa7bu32,
-            },
-            light: ThemeColors {
-                bg_app: 0xe8e8e1u32,
-                bg_stage: 0xf8f8f2u32,
-                bg_sidebar: 0xeeeee7u32,
-                bg_card: 0xffffffu32,
-                bg_card_hover: 0xe8e8e1u32,
-                bg_player: 0xeeeee7u32,
-                bg_input: 0xffffffu32,
-                border: 0xd0d0c8u32,
-                border_subtle: 0xe0e0d9u32,
-                text_primary: 0x282a36u32,
-                text_secondary: 0x44475au32,
-                text_muted: 0x6272a4u32,
-                accent: 0x7c6bf5u32,
-                accent_hover: 0xd16090u32,
-                accent_text: 0xffffffu32,
-                danger: 0xd63031u32,
-                success: 0x1e8449u32,
-            },
-        },
-        ThemeEntry {
-            id: "kanagawa",
-            name: "Kanagawa",
-            dark: ThemeColors {
-                bg_app: 0x16161du32,
-                bg_stage: 0x1f1f28u32,
-                bg_sidebar: 0x1a1a22u32,
-                bg_card: 0x2a2a37u32,
-                bg_card_hover: 0x363646u32,
-                bg_player: 0x1a1a22u32,
-                bg_input: 0x2a2a37u32,
-                border: 0x54546du32,
-                border_subtle: 0x363646u32,
-                text_primary: 0xdcd7bau32,
-                text_secondary: 0xc8c093u32,
-                text_muted: 0x727169u32,
-                accent: 0x7e9cd8u32,
-                accent_hover: 0x957fb8u32,
-                accent_text: 0x16161du32,
-                danger: 0xe82424u32,
-                success: 0x98bb6cu32,
-            },
-            light: ThemeColors {
-                bg_app: 0xe4d9cbu32,
-                bg_stage: 0xf2e9deu32,
-                bg_sidebar: 0xebe0d2u32,
-                bg_card: 0xf7f1e8u32,
-                bg_card_hover: 0xe4d9cbu32,
-                bg_player: 0xebe0d2u32,
-                bg_input: 0xf7f1e8u32,
-                border: 0xcfc2b2u32,
-                border_subtle: 0xdcd1c3u32,
-                text_primary: 0x3d3846u32,
-                text_secondary: 0x545464u32,
-                text_muted: 0x766b90u32,
-                accent: 0x2d4f67u32,
-                accent_hover: 0xba6984u32,
-                accent_text: 0xf2e9deu32,
-                danger: 0xc84053u32,
-                success: 0x6f894eu32,
             },
         },
     ]
@@ -574,30 +183,16 @@ priv fn canonical_theme_key(id: str) -> str {
     let lower = ascii_lower_str(id.trim())
     if lower == "oc-2" || lower == "opencode" {
         "opencode"
+    } else if lower == "default" {
+        "default"
     } else if lower == "tokyonight" || lower == "tokyo-night" {
         "tokyo-night"
-    } else if lower == "rosepine" || lower == "rose-pine" {
-        "rose-pine"
     } else {
         lower
     }
 }
 
 pub fn load_themes() -> Vec<ThemeEntry> needs { std.sys.Fs } {
-    let candidates: Vec<str> = [
-        "./assets/themes.json",
-        "/home/chaz/Projects/muzak/assets/themes.json",
-    ]
-    for path in candidates {
-        let raw = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => { continue },
-            std.Malformed { .. } => { continue },
-        }
-        let parsed = parse_themes_json(raw)
-        if !parsed.is_empty() {
-            return parsed
-        }
-    }
     builtin_themes()
 }
 
@@ -619,7 +214,7 @@ pub fn resolve_theme(themes: Vec<ThemeEntry>, theme_id: str, mode: ThemeMode) ->
     } else {
         match mode {
             .Dark => ThemeColors {},
-            .Light => default_light_colors(),
+            .Light => opencode_light_colors(),
         }
     }
 }

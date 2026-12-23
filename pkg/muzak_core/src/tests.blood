@@ -98,52 +98,25 @@ test "eq presets and clamping" {
     assert clamped.bands[9u64] == 0.0
 }
 
-// --- Theme Parsing & Resolution Tests ---
+// --- Theme Tests ---
 
-test "theme color parsing and json fixture" {
-    assert parse_theme_color("#1a1b26ff", 0x000000u32) == .Some(0x1a1b26u32)
-    assert parse_theme_color("#ff8800", 0x000000u32) == .Some(0xff8800u32)
-    assert parse_theme_color("#abc", 0x000000u32) == .Some(0xaabbccu32)
-    assert parse_theme_color("alpha-light-10", 0x000000u32) == .Some(0x1a1a1au32)
-
-    let fixture = "[{\"id\":\"tokyonight\",\"name\":\"Tokyo Night\",\"dark\":{\"background-bg-deep\":\"#16161eff\",\"background-bg-base\":\"#1a1b26ff\",\"text-text-base\":\"#c0caf5ff\",\"background-bg-accent\":\"#7aa2f7ff\",\"border-border-base\":\"alpha-light-10\"},\"light\":{\"background-bg-deep\":\"#d5d6dbff\",\"background-bg-base\":\"#e1e2e7ff\",\"text-text-base\":\"#343b58ff\",\"background-bg-accent\":\"#2e7de9ff\"}}]"
-    let parsed = parse_themes_json(fixture)
-    assert parsed.len() == 1u64
-    assert parsed[0u64].id == "tokyonight"
-    assert parsed[0u64].dark.bg_app == 0x16161eu32
-    assert parsed[0u64].dark.bg_stage == 0x1a1b26u32
-    assert parsed[0u64].dark.accent == 0x7aa2f7u32
-    assert parsed[0u64].light.bg_stage == 0xe1e2e7u32
-
-    // Alias resolution: "tokyo-night" matches "tokyonight"
-    let resolved_dark = resolve_theme(parsed.clone(), "tokyo-night", ThemeMode.Dark)
-    assert resolved_dark.accent == 0x7aa2f7u32
-    let resolved_light = resolve_theme(parsed, "TOKYO-NIGHT", ThemeMode.Light)
-    assert resolved_light.accent == 0x2e7de9u32
-}
-
-test "builtin themes and fallback loading" {
+test "curated themes opencode default and tokyonight" {
     let builtins = builtin_themes()
-    assert builtins.len() == 8u64
-    let dracula = resolve_theme(builtins.clone(), "dracula", ThemeMode.Dark)
-    assert dracula.accent == 0xbd93f9u32
-    let nord = resolve_theme(builtins.clone(), "nord", ThemeMode.Light)
-    assert nord.accent == 0x5e81acu32
+    assert builtins.len() == 3u64
     let oc = resolve_theme(builtins, "oc-2", ThemeMode.Dark)
     assert oc.accent == 0xfc533au32
+    let def = resolve_theme(builtins, "default", ThemeMode.Dark)
+    assert def.accent == 0x3b82f6u32
+    let tn_dark = resolve_theme(builtins, "tokyonight", ThemeMode.Dark)
+    assert tn_dark.accent == 0x7aa2f7u32
+    let tn_light = resolve_theme(builtins, "TOKYO-NIGHT", ThemeMode.Light)
+    assert tn_light.accent == 0x2e7de9u32
+    let fb = resolve_theme(builtins, "nonexistent", ThemeMode.Dark)
+    assert fb.accent == 0xfc533au32
 
     provide { std.sys.MemFs() } {
         let loaded = load_themes()
-        assert loaded.len() == 8u64
-    }
-}
-
-test "load real assets themes.json" {
-    provide { std.sys.SystemFs } {
-        let loaded = load_themes()
-        assert loaded.len() >= 8u64
-        let c = resolve_theme(loaded, "catppuccin", ThemeMode.Dark)
-        assert c.bg_stage != 0u32
+        assert loaded.len() == 3u64
     }
 }
 

@@ -489,7 +489,7 @@ priv fn draw_theme_picker_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) 
 
         v.rect("th_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
-        v.scroll("theme_list", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 3.0 }, |mut v| {
+        v.col("theme_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
             let i: u64 = 0u64
             while i < s.themes.len() {
                 let th = s.themes[i]
