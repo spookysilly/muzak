@@ -153,8 +153,8 @@ priv fn run_desktop() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std
                         theme: ui_tokens_theme(s.settings.mode),
                     }
                     sh.window_with(ui.app.MAIN, "Muzak", spec)
-                    if ipc_fd != 0u64 {
-                        sh.fd(ipc_fd.to_i32(), Msg.Tick)
+                    if ipc_fd > 0u64 {
+                        sh.fd((ipc_fd - 1u64).to_i32(), Msg.Tick)
                     }
                     let tick_ms = if s.needs_fast_tick() { 200 } else { 1500 }
                     sh.every("tick", std.time.millis(tick_ms), Msg.Tick)

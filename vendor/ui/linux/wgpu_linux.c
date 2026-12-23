@@ -456,7 +456,13 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
+    WGPUInstanceExtras iextras;
+    memset(&iextras, 0, sizeof(iextras));
+    iextras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
+    iextras.backends = WGPUInstanceBackend_Vulkan;
+    iextras.flags = WGPUInstanceFlag_AllowUnderlyingNoncompliantAdapter | WGPUInstanceFlag_WithEnv;
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    idesc.nextInChain = &iextras.chain;
     g->instance = wgpuCreateInstance(&idesc);
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
