@@ -1,8 +1,8 @@
 namespace muzak_core;
 
-priv const MAX_LIKED_PAGES: u64 = 10u64;
-priv const MAX_LIBRARY_PAGES: u64 = 10u64;
-priv const MAX_COLLECTION_PAGES: u64 = 15u64;
+priv const MAX_LIKED_PAGES: u64 = 4u64;
+priv const MAX_LIBRARY_PAGES: u64 = 4u64;
+priv const MAX_COLLECTION_PAGES: u64 = 6u64;
 priv const SESSION_EXPIRED_MSG: str = "Your YouTube Music session has expired. Sign in again to restore your library.";
 
 pub struct YtmClient {

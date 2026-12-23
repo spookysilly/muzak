@@ -428,7 +428,7 @@ priv fn draw_home_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
                                 mut v,
                                 "tr",
                                 shelf_tracks[ti],
-                                Msg.PlayTrackAt { tracks: shelf_tracks.clone(), index: ti },
+                                Msg.PlayFromHomeShelf { shelf_idx, track_idx: ti },
                                 s,
                                 p,
                             )
@@ -522,14 +522,14 @@ priv fn draw_search_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
         v.col("sr_tracks", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
             v.text("hdr", "Songs", sec_st)
             let i: u64 = 0u64
-            while i < res.tracks.len() {
+            while i < res.tracks.len() && i < s.list_limit {
                 v.col_at("sr_tr", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
                     draw_track_row(
                         mut v,
                         "tr",
                         "${i + 1u64}",
                         res.tracks[i],
-                        Msg.PlayTrackAt { tracks: res.tracks.clone(), index: i },
+                        Msg.PlayFromSearch(i),
                         Option<str>.None,
                         "",
                         s,
@@ -575,8 +575,8 @@ priv fn draw_liked_songs_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
             v.text("sub", "${s.liked_tracks.len()} songs", sub_st)
         })
         if !s.liked_tracks.is_empty() {
-            draw_play_pill_btn(mut v, "play_all", "Play", Msg.PlayTrackAt { tracks: s.liked_tracks.clone(), index: 0u64 }, p)
-            draw_shuffle_pill_btn(mut v, "shuf_all", Msg.PlayCollectionShuffled { tracks: s.liked_tracks.clone() }, p)
+            draw_play_pill_btn(mut v, "play_all", "Play", Msg.PlayFromLiked(0u64), p)
+            draw_shuffle_pill_btn(mut v, "shuf_all", Msg.ShuffleLiked, p)
         }
         draw_icon_btn(mut v, "refresh", IconKind.Refresh, 28.0, 14.0, p.text_muted, false, false, Msg.RefreshCurrent, p)
     })
@@ -603,16 +603,17 @@ priv fn draw_liked_songs_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
         return
     }
 
+    let visible = if s.list_limit < s.liked_tracks.len() { s.list_limit } else { s.liked_tracks.len() }
     v.col("liked_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
         let i: u64 = 0u64
-        while i < s.liked_tracks.len() {
+        while i < visible {
             v.col_at("lk_row", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
                 draw_track_row(
                     mut v,
                     "tr",
                     "${i + 1u64}",
                     s.liked_tracks[i],
-                    Msg.PlayTrackAt { tracks: s.liked_tracks.clone(), index: i },
+                    Msg.PlayFromLiked(i),
                     Option<str>.None,
                     "",
                     s,
@@ -620,6 +621,13 @@ priv fn draw_liked_songs_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
                 )
             })
             i += 1u64
+        }
+        if visible < s.liked_tracks.len() {
+            let rem = s.liked_tracks.len() - visible
+            let more_st = v.style(st_btn_secondary(p))
+            v.row("liked_more_w", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 12.0 } }, |mut v| {
+                v.button_styled("more", "Show more (${rem} remaining)", more_st, Msg.ShowMoreList)
+            })
         }
     })
 }
@@ -739,9 +747,10 @@ priv fn draw_history_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
         return
     }
 
+    let h_visible = if s.list_limit < s.history.len() { s.list_limit } else { s.history.len() }
     v.col("hist_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
         let i: u64 = 0u64
-        while i < s.history.len() {
+        while i < h_visible {
             let entry = s.history[i]
             let tr = muzak_core.Track {
                 video_id: entry.video_id.clone(),
@@ -805,9 +814,10 @@ priv fn draw_queue_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
         return
     }
 
+    let q_visible = if s.list_limit < s.queue.len() { s.list_limit } else { s.queue.len() }
     v.col("q_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
         let i: u64 = 0u64
-        while i < s.queue.len() {
+        while i < q_visible {
             let tr = s.queue[i]
             let is_cur = match s.queue_index {
                 .Some(ci) => ci == i,
@@ -837,6 +847,13 @@ priv fn draw_queue_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
                 draw_icon_btn(mut v, "rm", IconKind.Close, 24.0, 12.0, p.text_muted, false, false, Msg.RemoveFromQueue(i), p)
             })
             i += 1u64
+        }
+        if q_visible < s.queue.len() {
+            let rem = s.queue.len() - q_visible
+            let more_st = v.style(st_btn_secondary(p))
+            v.row("q_more_w", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 12.0 } }, |mut v| {
+                v.button_styled("more", "Show more (${rem} remaining)", more_st, Msg.ShowMoreList)
+            })
         }
     })
 }
@@ -903,8 +920,8 @@ priv fn draw_collection_view(
             }
             v.row("hero_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }, |mut v| {
                 if !col.tracks.is_empty() {
-                    draw_play_pill_btn(mut v, "play_all", "Play", Msg.PlayTrackAt { tracks: col.tracks.clone(), index: 0u64 }, p)
-                    draw_shuffle_pill_btn(mut v, "shuffle", Msg.PlayCollectionShuffled { tracks: col.tracks.clone() }, p)
+                    draw_play_pill_btn(mut v, "play_all", "Play", Msg.PlayFromCollection(0u64), p)
+                    draw_shuffle_pill_btn(mut v, "shuffle", Msg.ShuffleCollection, p)
                 }
                 if col.is_editable {
                     if col.playlist_id is .Some(pid) {
@@ -923,16 +940,17 @@ priv fn draw_collection_view(
     }
 
     let rm_pid = if col.is_editable { col.playlist_id.clone() } else { Option<str>.None }
+    let c_visible = if s.list_limit < col.tracks.len() { s.list_limit } else { col.tracks.len() }
     v.col("col_tracks", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
         let i: u64 = 0u64
-        while i < col.tracks.len() {
+        while i < c_visible {
             v.col_at("c_tr", i, ui.Box { w: .Fill, h: .Hug }, |mut v| {
                 draw_track_row(
                     mut v,
                     "tr",
                     "${i + 1u64}",
                     col.tracks[i],
-                    Msg.PlayTrackAt { tracks: col.tracks.clone(), index: i },
+                    Msg.PlayFromCollection(i),
                     rm_pid.clone(),
                     browse_id.clone(),
                     s,
@@ -940,6 +958,13 @@ priv fn draw_collection_view(
                 )
             })
             i += 1u64
+        }
+        if c_visible < col.tracks.len() {
+            let rem = col.tracks.len() - c_visible
+            let more_st = v.style(st_btn_secondary(p))
+            v.row("c_more_w", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 12.0 } }, |mut v| {
+                v.button_styled("more", "Show more (${rem} remaining)", more_st, Msg.ShowMoreList)
+            })
         }
     })
     let _ = fallback_kind
@@ -996,8 +1021,8 @@ priv fn draw_artist_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette, browse_
             }
             v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }, |mut v| {
                 if !ap.top_songs.is_empty() {
-                    draw_play_pill_btn(mut v, "play_top", "Play", Msg.PlayTrackAt { tracks: ap.top_songs.clone(), index: 0u64 }, p)
-                    draw_shuffle_pill_btn(mut v, "shuf_top", Msg.PlayCollectionShuffled { tracks: ap.top_songs.clone() }, p)
+                    draw_play_pill_btn(mut v, "play_top", "Play", Msg.PlayFromArtistTop(0u64), p)
+                    draw_shuffle_pill_btn(mut v, "shuf_top", Msg.ShuffleArtistTop, p)
                 }
             })
         })
@@ -1016,7 +1041,7 @@ priv fn draw_artist_view(s: AppState, mut v: ui.View<Msg>, p: UiPalette, browse_
                         "tr",
                         "${i + 1u64}",
                         ap.top_songs[i],
-                        Msg.PlayTrackAt { tracks: ap.top_songs.clone(), index: i },
+                        Msg.PlayFromArtistTop(i),
                         Option<str>.None,
                         "",
                         s,

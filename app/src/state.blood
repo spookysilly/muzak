@@ -132,6 +132,15 @@ pub enum Msg {
     PlayTrack(muzak_core.Track),
     PlayTrackAt { tracks: Vec<muzak_core.Track>, index: u64 },
     PlayCollectionShuffled { tracks: Vec<muzak_core.Track> },
+    PlayFromHomeShelf { shelf_idx: u64, track_idx: u64 },
+    PlayFromSearch(u64),
+    PlayFromLiked(u64),
+    PlayFromCollection(u64),
+    PlayFromArtistTop(u64),
+    ShuffleLiked,
+    ShuffleCollection,
+    ShuffleArtistTop,
+    ShowMoreList,
     PlayNext(muzak_core.Track),
     AddToQueue(muzak_core.Track),
     JumpToQueueIndex(u64),
@@ -270,9 +279,13 @@ pub struct AppState {
     // Toast
     pub toast: ToastState = ToastState {},
 
-    // Artwork texture cache (GPU ImageIds uploaded on UI thread)
+    // Artwork texture cache (O(1) Map/Set lookups)
     pub artwork: Vec<ArtworkSlot> = [],
+    pub artwork_map: Map<str, ui.ImageId> = Map.new<str, ui.ImageId>(),
     pub artwork_requested: Vec<str> = [],
+    pub artwork_requested_set: Set<str> = Set.new<str>(),
+    pub liked_ids: Set<str> = Set.new<str>(),
+    pub list_limit: u64 = 60u64,
     pub pending_artwork_uploads: Vec<PendingArtworkUpload> = [],
 
     // Queued side effects & background work
@@ -354,21 +367,17 @@ pub fn AppState.effective_duration(s: AppState) -> f64 {
 }
 
 pub fn AppState.is_track_liked(s: AppState, video_id: str) -> bool {
+    s.liked_ids.contains(video_id)
+}
+
+priv fn AppState.rebuild_liked_ids(mut s: AppState) {
+    let next = Set.new<str>()
     let i: u64 = 0u64
     while i < s.liked_tracks.len() {
-        if s.liked_tracks[i].video_id == video_id {
-            return true
-        }
+        let _ = next.insert(s.liked_tracks[i].video_id.clone())
         i += 1u64
     }
-    let j: u64 = 0u64
-    while j < s.queue.len() {
-        if s.queue[j].video_id == video_id && s.queue[j].is_liked {
-            return true
-        }
-        j += 1u64
-    }
-    false
+    s.liked_ids = next
 }
 
 pub fn AppState.show_toast(mut s: AppState, message: str, tone: ToastTone) {
@@ -382,25 +391,18 @@ pub fn AppState.show_toast(mut s: AppState, message: str, tone: ToastTone) {
 // --- Artwork Cache ---
 
 pub fn AppState.lookup_artwork(s: AppState, url: str) -> ui.ImageId {
-    let i: u64 = 0u64
-    while i < s.artwork.len() {
-        if s.artwork[i].url == url {
-            return s.artwork[i].image_id
-        }
-        i += 1u64
+    match s.artwork_map.lookup(url) {
+        .Some(id) => id,
+        .None => ui.ImageId.none(),
     }
-    ui.ImageId.none()
 }
 
 pub fn AppState.request_artwork(mut s: AppState, url_opt: Option<str>) {
     let .Some(url) = url_opt else { return }
     if url.is_empty() { return }
-    if s.artwork_requested.len() >= 180u64 { return }
-    let i: u64 = 0u64
-    while i < s.artwork_requested.len() {
-        if s.artwork_requested[i] == url { return }
-        i += 1u64
-    }
+    if s.artwork_requested_set.len() >= 180u64 { return }
+    if s.artwork_requested_set.contains(url) { return }
+    let _ = s.artwork_requested_set.insert(url.clone())
     s.artwork_requested.push(url.clone())
     s.pending_bg.push(BgReq.FetchArtwork { url: url.clone() })
 }
@@ -423,14 +425,7 @@ pub fn AppState.request_artwork_for_summaries(mut s: AppState, items: Vec<muzak_
 
 pub fn AppState.register_uploaded_artwork(mut s: AppState, url: str, image_id: ui.ImageId) {
     if image_id.is_none() { return }
-    let i: u64 = 0u64
-    while i < s.artwork.len() {
-        if s.artwork[i].url == url {
-            s.artwork[i].image_id = image_id
-            return
-        }
-        i += 1u64
-    }
+    let _ = s.artwork_map.insert(url.clone(), image_id)
     s.artwork.push(ArtworkSlot { url: url.clone(), image_id })
 }
 
@@ -539,6 +534,7 @@ pub fn AppState.go_forward(mut s: AppState) {
 }
 
 priv fn AppState.on_route_entered(mut s: AppState, r: ViewRoute) {
+    s.list_limit = 60u64
     match r {
         .Home => {
             if s.home_shelves.is_empty() && !s.home_loading {
@@ -868,18 +864,22 @@ pub fn AppState.cycle_repeat(mut s: AppState) {
 
 // --- Audio Events ---
 
-pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) {
+pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) -> bool {
     match ev {
         .StateUpdate { snapshot } => {
-            // Preserve local volume/muted if snapshot looks uninitialized; otherwise sync live playback
+            let prev_status = s.playback.status
             let prev_vid = s.playback.video_id.clone()
+            let prev_sec = s.playback.position_secs.to_i64()
+            let prev_dur = s.playback.duration_secs.to_i64()
+            let prev_err = s.playback.error.clone()
+
             s.playback.status = snapshot.status
             if snapshot.video_id is .Some(v) {
                 if !v.is_empty() {
                     s.playback.video_id = .Some(v.clone())
                 }
             } else {
-                s.playback.video_id = prev_vid
+                s.playback.video_id = prev_vid.clone()
             }
             if s.scrub_preview_secs is .None {
                 s.playback.position_secs = snapshot.position_secs
@@ -894,12 +894,18 @@ pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) 
                 s.playback.bitrate_kbps = .Some(b)
             }
             s.playback.error = snapshot.error.clone()
+
+            prev_status != s.playback.status
+                || prev_vid != s.playback.video_id
+                || prev_sec != s.playback.position_secs.to_i64()
+                || prev_dur != s.playback.duration_secs.to_i64()
+                || prev_err != s.playback.error
         },
         .TrackEnded { video_id: _ } => {
             if s.repeat is .One {
                 if s.queue_index is .Some(idx) {
                     s.start_playing_index(idx)
-                    return
+                    return true
                 }
             }
             if s.next_queue_index() is .Some(next_idx) {
@@ -908,11 +914,13 @@ pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) 
                 s.playback.status = muzak_core.PlaybackStatus.Ended
                 s.maybe_fetch_up_next()
             }
+            true
         },
         .Error { message } => {
             s.playback.status = muzak_core.PlaybackStatus.Error
             s.playback.error = .Some(message.clone())
             s.show_toast("Playback error: ${message}", ToastTone.Error)
+            true
         },
         .CookiesUpdated { cookie } => {
             if !cookie.is_empty() {
@@ -925,7 +933,9 @@ pub fn AppState.handle_audio_event(mut s: AppState, ev: muzak_audio.AudioEvent) 
                 s.trigger_fetch_library()
                 s.trigger_fetch_liked()
                 s.show_toast("Signed in to YouTube Music!", ToastTone.Success)
+                return true
             }
+            false
         },
     }
 }
@@ -990,6 +1000,7 @@ pub fn AppState.handle_bg_resp(mut s: AppState, move resp: BgResp) {
             if err is .None {
                 if !data.liked_tracks.is_empty() {
                     s.liked_tracks = data.liked_tracks.clone()
+                    s.rebuild_liked_ids()
                 }
                 s.request_artwork_for_summaries(data.playlists, 12u64)
                 s.request_artwork_for_summaries(data.albums, 12u64)
@@ -1002,6 +1013,7 @@ pub fn AppState.handle_bg_resp(mut s: AppState, move resp: BgResp) {
             if err is .None {
                 s.request_artwork_for_tracks(tracks, 16u64)
                 s.liked_tracks = tracks
+                s.rebuild_liked_ids()
             } else if err is .Some(e) {
                 s.show_toast("Failed to load liked songs: ${e}", ToastTone.Error)
             }
@@ -1193,6 +1205,11 @@ priv fn queue_contains_video(q: Vec<muzak_core.Track>, video_id: str) -> bool {
 }
 
 priv fn AppState.set_track_liked_local(mut s: AppState, video_id: str, liked: bool) {
+    if liked {
+        let _ = s.liked_ids.insert(video_id.clone())
+    } else {
+        let _ = s.liked_ids.remove(video_id)
+    }
     let i: u64 = 0u64
     while i < s.queue.len() {
         if s.queue[i].video_id == video_id {
@@ -1306,6 +1323,84 @@ pub fn AppState.update(mut s: AppState, move msg: Msg) {
                 let start = s.next_rng() % tracks.len()
                 s.play_track_list(tracks, start)
             }
+        },
+        .PlayFromHomeShelf { shelf_idx, track_idx } => {
+            s.modal = ActiveModal.None
+            if shelf_idx < s.home_shelves.len() {
+                let tracks: Vec<muzak_core.Track> = []
+                let ii: u64 = 0u64
+                while ii < s.home_shelves[shelf_idx].items.len() {
+                    if s.home_shelves[shelf_idx].items[ii] is .TrackItem { track } {
+                        tracks.push(track.clone())
+                    }
+                    ii += 1u64
+                }
+                if track_idx < tracks.len() {
+                    s.play_track_list(tracks, track_idx)
+                }
+            }
+        },
+        .PlayFromSearch(idx) => {
+            s.modal = ActiveModal.None
+            if s.search_results is .Some(res) {
+                if idx < res.tracks.len() {
+                    s.play_track_list(res.tracks.clone(), idx)
+                }
+            }
+        },
+        .PlayFromLiked(idx) => {
+            s.modal = ActiveModal.None
+            if idx < s.liked_tracks.len() {
+                let tracks = s.liked_tracks.clone()
+                s.play_track_list(tracks, idx)
+            }
+        },
+        .PlayFromCollection(idx) => {
+            s.modal = ActiveModal.None
+            if s.active_collection is .Some(col) {
+                if idx < col.tracks.len() {
+                    s.play_track_list(col.tracks.clone(), idx)
+                }
+            }
+        },
+        .PlayFromArtistTop(idx) => {
+            s.modal = ActiveModal.None
+            if s.active_artist is .Some(ap) {
+                if idx < ap.top_songs.len() {
+                    s.play_track_list(ap.top_songs.clone(), idx)
+                }
+            }
+        },
+        .ShuffleLiked => {
+            if !s.liked_tracks.is_empty() {
+                s.shuffle = true
+                let tracks = s.liked_tracks.clone()
+                let start = s.next_rng() % tracks.len()
+                s.play_track_list(tracks, start)
+            }
+        },
+        .ShuffleCollection => {
+            if s.active_collection is .Some(col) {
+                if !col.tracks.is_empty() {
+                    s.shuffle = true
+                    let tracks = col.tracks.clone()
+                    let start = s.next_rng() % tracks.len()
+                    s.play_track_list(tracks, start)
+                }
+            }
+        },
+        .ShuffleArtistTop => {
+            if s.active_artist is .Some(ap) {
+                if !ap.top_songs.is_empty() {
+                    s.shuffle = true
+                    let tracks = ap.top_songs.clone()
+                    let start = s.next_rng() % tracks.len()
+                    s.play_track_list(tracks, start)
+                }
+            }
+        },
+        .ShowMoreList => {
+            s.list_limit += 60u64
         },
         .PlayNext(tr) => {
             s.modal = ActiveModal.None
