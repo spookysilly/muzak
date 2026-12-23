@@ -1,0 +1,501 @@
+namespace muzak_audio;
+
+pub fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+pub fn clamp_volume(v: f64) -> f64 {
+    if !is_finite_f64(v) {
+        return 1.0
+    }
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+pub fn sanitize_non_negative_secs(v: f64) -> f64 {
+    if is_finite_f64(v) && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+pub fn clamp_eq_db(v: f64) -> f64 {
+    if !is_finite_f64(v) {
+        return 0.0
+    }
+    if v < -12.0 {
+        -12.0
+    } else if v > 12.0 {
+        12.0
+    } else {
+        v
+    }
+}
+
+/// Validates a YouTube video ID: exactly 11 ASCII characters in `[A-Za-z0-9_-]`.
+pub fn is_valid_video_id(id: str) -> bool {
+    if id.len() != 11u64 {
+        return false
+    }
+    for i in 0u64..11u64 {
+        let b = id.byte(i)
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_extra = b == 95u8 || b == 45u8
+        if !(is_upper || is_lower || is_digit || is_extra) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strips CR, LF, and NUL bytes from a Cookie header and trims surrounding whitespace.
+pub fn sanitize_cookie_header(cookie: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(cookie.len())
+    for i in 0u64..cookie.len() {
+        let b = cookie.byte(i)
+        if b != 13u8 && b != 10u8 && b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    let cleaned = std.text.from_utf8_lossy(out.view_of())
+    cleaned.trim()
+}
+
+fn has_control_chars(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes `s` as a RFC 8259 JSON string literal including surrounding quotes.
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns the JSON-escaped inner text of `s` (without surrounding quotes).
+pub fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut out, s)
+    if out.len() >= 2u64 {
+        std.text.from_utf8_lossy(out.view_range(1u64, out.len() - 1u64))
+    } else {
+        ""
+    }
+}
+
+/// Serializes `EqSettings` to the JSON payload expected by `webkit_controller.js`:
+/// `{"enabled":bool,"preampDb":f64,"bands":[10 f64s]}`.
+pub fn serialize_eq_json(eq: muzak_core.EqSettings) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", eq.enabled)
+    w.field_f64("preampDb", clamp_eq_db(eq.preamp_db))
+    w.key("bands")
+    w.begin_array()
+    for i in 0u64..10u64 {
+        let db = if i < eq.bands.len() {
+            clamp_eq_db(eq.bands[i])
+        } else {
+            0.0
+        }
+        w.f64(db)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// --- Helper stdin command serializers ---
+
+pub fn cmd_init_json(
+    user_agent: str,
+    data_dir: str,
+    guard_script: str,
+    controller_script: str,
+    cookie: Option<str>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "init")
+    w.field_str("userAgent", user_agent)
+    w.field_str("dataDir", data_dir)
+    w.field_str("guardScript", guard_script)
+    w.field_str("controllerScript", controller_script)
+    if cookie is .Some(raw_cookie) {
+        let clean = sanitize_cookie_header(raw_cookie)
+        if !clean.is_empty() {
+            w.field_str("cookie", clean)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_seed_cookies_json(cookie: str, force_overwrite: bool) -> str {
+    let clean = sanitize_cookie_header(cookie)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "seedCookies")
+    w.field_str("cookieHeader", clean)
+    w.field_bool("forceOverwrite", force_overwrite)
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_clear_cookies_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "clearCookies")
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_prewarm_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "prewarm")
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_prebuffer_json(video_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "prebuffer")
+    w.field_str("videoId", video_id.trim())
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_load_and_play_json(
+    generation: u64,
+    video_id: str,
+    volume: f64,
+    muted: bool,
+    eq: muzak_core.EqSettings,
+) -> str {
+    let eq_json = serialize_eq_json(eq)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "loadAndPlay")
+    w.field_u64("generation", generation)
+    w.field_str("videoId", video_id.trim())
+    w.field_f64("volume", clamp_volume(volume))
+    w.field_bool("muted", muted)
+    w.field_str("eqJson", eq_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_play_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "play")
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_pause_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "pause")
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_stop_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "stop")
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_seek_json(seconds: f64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "seek")
+    w.field_f64("seconds", sanitize_non_negative_secs(seconds))
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_set_volume_json(volume: f64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "setVolume")
+    w.field_f64("volume", clamp_volume(volume))
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_set_muted_json(muted: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "setMuted")
+    w.field_bool("muted", muted)
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_set_eq_json(eq: muzak_core.EqSettings) -> str {
+    let eq_json = serialize_eq_json(eq)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "setEq")
+    w.field_str("eqJson", eq_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_open_login_window_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "openLoginWindow")
+    w.end_object()
+    w.finish()
+}
+
+pub fn cmd_shutdown_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "shutdown")
+    w.end_object()
+    w.finish()
+}
+
+// --- Helper stdout event parser ---
+
+fn parse_status_str(s: str) -> Option<muzak_core.PlaybackStatus> {
+    if s == "stopped" {
+        .Some(muzak_core.PlaybackStatus.Stopped)
+    } else if s == "buffering" {
+        .Some(muzak_core.PlaybackStatus.Buffering)
+    } else if s == "playing" {
+        .Some(muzak_core.PlaybackStatus.Playing)
+    } else if s == "paused" {
+        .Some(muzak_core.PlaybackStatus.Paused)
+    } else if s == "ended" {
+        .Some(muzak_core.PlaybackStatus.Ended)
+    } else if s == "error" {
+        .Some(muzak_core.PlaybackStatus.Error)
+    } else {
+        Option<muzak_core.PlaybackStatus>.None
+    }
+}
+
+fn opt_non_empty_str(root: std.json.DocNode, key: str) -> Option<str> {
+    if root.get(key) is .Some(node) {
+        if node.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+        }
+    }
+    Option<str>.None
+}
+
+fn parse_bitrate_kbps(root: std.json.DocNode) -> Option<u64> {
+    if root.get("bitrateKbps") is .Some(node) {
+        if node.as_u64() is .Some(u) {
+            if u > 0u64 {
+                return .Some(u)
+            }
+            return Option<u64>.None
+        }
+        if node.as_f64() is .Some(f) {
+            if is_finite_f64(f) && f > 0.0 && f <= 4294967295.0 {
+                let rounded = (f + 0.5).to_u64()
+                if rounded > 0u64 {
+                    return .Some(rounded)
+                }
+            }
+        }
+    }
+    Option<u64>.None
+}
+
+pub fn parse_helper_event_with_defaults(
+    line: str,
+    default_volume: f64,
+    default_muted: bool,
+) -> Option<AudioEvent> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return Option<AudioEvent>.None
+    }
+    let doc = try {
+        std.json.Doc.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return Option<AudioEvent>.None
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return Option<AudioEvent>.None
+    }
+    let ev_type = if root.get("type") is .Some(t_node) {
+        if t_node.as_str() is .Some(t_str) {
+            t_str
+        } else {
+            return Option<AudioEvent>.None
+        }
+    } else {
+        return Option<AudioEvent>.None
+    }
+
+    if ev_type == "state" {
+        let status = if root.get("status") is .Some(st_node) {
+            if st_node.is_null() {
+                muzak_core.PlaybackStatus.Buffering
+            } else if st_node.as_str() is .Some(st_str) {
+                let .Some(parsed) = parse_status_str(st_str) else {
+                    return Option<AudioEvent>.None
+                }
+                parsed
+            } else {
+                return Option<AudioEvent>.None
+            }
+        } else {
+            muzak_core.PlaybackStatus.Buffering
+        }
+
+        let video_id = if root.get("videoId") is .Some(vid_node) {
+            if vid_node.is_null() {
+                Option<str>.None
+            } else if vid_node.as_str() is .Some(vid_str) {
+                let v = vid_str.trim()
+                if v.is_empty() { Option<str>.None } else { Option<str>.Some(v) }
+            } else {
+                return Option<AudioEvent>.None
+            }
+        } else {
+            Option<str>.None
+        }
+
+        let position_secs = if root.get("positionSecs") is .Some(p_node) {
+            if p_node.as_f64() is .Some(p) {
+                sanitize_non_negative_secs(p)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+
+        let duration_secs = if root.get("durationSecs") is .Some(d_node) {
+            if d_node.as_f64() is .Some(d) {
+                sanitize_non_negative_secs(d)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+
+        let volume = if root.get("volume") is .Some(v_node) {
+            if v_node.as_f64() is .Some(v) {
+                clamp_volume(v)
+            } else {
+                clamp_volume(default_volume)
+            }
+        } else {
+            clamp_volume(default_volume)
+        }
+
+        let muted = if root.get("muted") is .Some(m_node) {
+            if m_node.as_bool() is .Some(m) {
+                m
+            } else {
+                default_muted
+            }
+        } else {
+            default_muted
+        }
+
+        let codec = opt_non_empty_str(root, "codec")
+        let bitrate_kbps = parse_bitrate_kbps(root)
+        let error = opt_non_empty_str(root, "error")
+
+        return .Some(AudioEvent.StateUpdate {
+            snapshot: muzak_core.PlaybackSnapshot {
+                status: status,
+                video_id: video_id,
+                position_secs: position_secs,
+                duration_secs: duration_secs,
+                volume: volume,
+                muted: muted,
+                codec: codec,
+                bitrate_kbps: bitrate_kbps,
+                error: error,
+            },
+        })
+    }
+
+    if ev_type == "ended" {
+        let video_id = if root.get("videoId") is .Some(vid_node) {
+            if vid_node.is_null() {
+                ""
+            } else if vid_node.as_str() is .Some(vid_str) {
+                vid_str.trim()
+            } else {
+                return Option<AudioEvent>.None
+            }
+        } else {
+            ""
+        }
+        return .Some(AudioEvent.TrackEnded { video_id: video_id })
+    }
+
+    if ev_type == "error" {
+        let msg = if opt_non_empty_str(root, "error") is .Some(e) {
+            e
+        } else if opt_non_empty_str(root, "message") is .Some(m) {
+            m
+        } else {
+            "Unknown WebKit playback error"
+        }
+        return .Some(AudioEvent.Error { message: msg })
+    }
+
+    if ev_type == "cookies" {
+        let cookie_header = if root.get("cookieHeader") is .Some(c_node) {
+            if c_node.as_str() is .Some(c_str) {
+                c_str.trim()
+            } else {
+                return Option<AudioEvent>.None
+            }
+        } else {
+            return Option<AudioEvent>.None
+        }
+        if cookie_header.is_empty() || has_control_chars(cookie_header) {
+            return Option<AudioEvent>.None
+        }
+        if root.get("fromLogin") is .Some(fl_node) {
+            if !fl_node.is_null() && !fl_node.is_bool() {
+                return Option<AudioEvent>.None
+            }
+        }
+        return .Some(AudioEvent.CookiesUpdated { cookie: cookie_header })
+    }
+
+    Option<AudioEvent>.None
+}
+
+pub fn parse_helper_event(line: str) -> Option<AudioEvent> {
+    parse_helper_event_with_defaults(line, 0.85, false)
+}
