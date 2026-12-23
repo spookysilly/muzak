@@ -3,7 +3,7 @@ namespace muzak;
 priv fn exec_effects(
     mut s: AppState,
     mut engine: muzak_audio.AudioEngine,
-) needs { muzak_audio.LinuxProc, std.sys.Env, std.sys.Fs } {
+) needs { muzak_audio.LinuxProc, muzak_server.UnixSock, std.sys.Env, std.sys.Fs } {
     let effs = std.mem.replace(mut s.pending_effects, [])
     let i: u64 = 0u64
     while i < effs.len() {
@@ -54,7 +54,6 @@ priv fn exec_effects(
                 let _ = try { muzak_core.clear_auth()? } catch { muzak_core.CoreError { .. } => () }
             },
             .ReplyIpc { client_fd, json } => {
-                // Note: add muzak_server.UnixSock to needs/provide when merging server-dev
                 muzak_server.reply_ipc(client_fd, json)
             },
         }
@@ -91,7 +90,7 @@ priv fn worker_loop(
     }
 }
 
-priv fn run_desktop() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, muzak_audio.LinuxProc } {
+priv fn run_desktop() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, muzak_audio.LinuxProc, muzak_server.UnixSock } {
     let auth = muzak_core.load_auth()
     let settings = muzak_core.load_settings()
     let themes = muzak_core.load_themes()
@@ -256,8 +255,7 @@ priv fn run_desktop() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std
 }
 
 pub fn main() -> u8 {
-    // Note: add muzak_server.UnixSock to provide { ... } when merging server-dev
-    provide { http.Client.Host } {
+    provide { http.Client.Host, muzak_server.UnixSock } {
         let args = std.os.args()
         let i: u64 = 0u64
         while i < args.len() {
