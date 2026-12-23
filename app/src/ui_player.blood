@@ -1,137 +1,186 @@
 namespace muzak;
 
+// Rune V5 floating player capsule ("narrow centered capsule"):
+//   - Centered at bottom of the stage, max_w 680pt, radius 12pt (concentric with 4pt art + 8pt pad)
+//   - Left: 40x40 rounded art + title & clickable artist + Heart vector icon
+//   - Center: Shuffle / Prev / high-contrast circular Play-Pause / Next / Repeat + scrub timeline
+//   - Right: EQ / Queue / Mute + slim volume bar with white circular thumb knob
+
 pub fn draw_player_capsule(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let cap_st = v.style(st_player_capsule(p))
-    let title_st = v.style(st_text_primary(p, font_body_semibold()))
-    let muted_st = v.style(st_text_muted(p, font_small()))
+    let title_st = v.style(st_text_primary(p, font_body_medium()))
+    let muted_st = v.style(st_text_muted(p, font_caption()))
     let artist_btn_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        color: .Some(p.text_secondary),
+        color: .Some(p.text_muted),
         hover_color: .Some(p.text_primary),
         font: font_caption(),
         pad: ui.Insets.zero(),
     })
     let time_st = v.style(st_text_muted(p, font_mono_caption()))
-    let badge_st = v.style(st_badge(p))
     let play_st = v.style(st_btn_play_circle(p))
-    let icon_st = v.style(st_btn_icon(p, false))
-    let shuf_st = v.style(st_btn_icon(p, s.shuffle))
-    let rep_st = v.style(st_btn_icon(p, !(s.repeat is .Off)))
-    let eq_st = v.style(st_btn_icon(p, s.settings.eq.enabled || s.modal is .Eq))
-    let mute_st = v.style(st_btn_icon(p, s.playback.muted))
 
     let cur_opt = s.current_track()
     let has_track = cur_opt is .Some(_)
+    let is_playing = s.playback.status == muzak_core.PlaybackStatus.Playing
     let is_liked = match cur_opt {
         .Some(tr) => tr.is_liked || s.is_track_liked(tr.video_id),
         .None => false,
     }
-    let like_st = v.style(st_btn_icon(p, is_liked))
+    let eq_active = s.settings.eq.enabled || s.modal is .Eq
+    let is_silent = s.playback.muted || s.playback.volume <= 0.001
 
-    let play_label = match s.playback.status {
-        .Playing => "||",
-        .Buffering => "...",
-        _ => ">",
+    let dur = s.effective_duration()
+    let shown_pos = match s.scrub_preview_secs {
+        .Some(pv) => clamp_f64(pv, 0.0, if dur > 0.0 { dur } else { pv }),
+        .None => clamp_f64(s.playback.position_secs, 0.0, if dur > 0.0 { dur } else { s.playback.position_secs }),
     }
-    let repeat_label = match s.repeat {
-        .Off => "Rep",
-        .All => "All",
-        .One => "1x",
+    let ratio: f32 = if dur > 0.0 {
+        ui.clamp01((shown_pos / dur).to_f32())
+    } else {
+        0.0
     }
+    let elapsed_str = if has_track { muzak_core.format_seconds(shown_pos) } else { "0:00" }
+    let dur_str = if dur > 0.0 { muzak_core.format_seconds(dur) } else { "--:--" }
 
-    v.col(
+    v.row(
         "player_capsule",
-        ui.Box { w: .Fill, max_w: 800.0, h: .Hug, gap: 7.0, style: cap_st },
+        ui.Box { w: .Fill, max_w: 720.0, h: .Hug, gap: 14.0, align: .Center, style: cap_st },
         |mut v| {
-            // Top row: Track info | Transport controls | Utility & Volume
-            v.row("player_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
-                // Left: artwork + track metadata
-                v.row("now_playing", ui.Box { w: .Fixed { pt: 230.0 }, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                    match cur_opt {
-                        .Some(tr) => {
-                            draw_cover_art(mut v, "art", 40.0, 6.0, tr.thumbnail_url, tr.title, s, p)
-                            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
-                                v.text("title", truncate_text(tr.title, 22u64), title_st)
-                                if !tr.artist.is_empty() {
-                                    if tr.artist_browse_id is .Some(abid) {
-                                        if !abid.is_empty() {
-                                            v.button_styled(
-                                                "artist",
-                                                truncate_text(tr.artist, 22u64),
-                                                artist_btn_st,
-                                                Msg.OpenArtist { browse_id: abid.clone(), name: tr.artist.clone() },
-                                            )
-                                        } else {
-                                            v.text("artist", truncate_text(tr.artist, 22u64), muted_st)
-                                        }
+            // LEFT ZONE: 40x40 art + title/artist + heart icon
+            v.row("now_playing", ui.Box { w: .Fixed { pt: 215.0 }, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                match cur_opt {
+                    .Some(tr) => {
+                        draw_cover_art(mut v, "art", 40.0, 4.0, tr.thumbnail_url, tr.title, s, p)
+                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                            v.text("title", truncate_text(tr.title, 20u64), title_st)
+                            if !tr.artist.is_empty() {
+                                if tr.artist_browse_id is .Some(abid) {
+                                    if !abid.is_empty() {
+                                        v.button_styled(
+                                            "artist",
+                                            truncate_text(tr.artist, 20u64),
+                                            artist_btn_st,
+                                            Msg.OpenArtist { browse_id: abid.clone(), name: tr.artist.clone() },
+                                        )
                                     } else {
-                                        v.text("artist", truncate_text(tr.artist, 22u64), muted_st)
+                                        v.text("artist", truncate_text(tr.artist, 20u64), muted_st)
                                     }
+                                } else {
+                                    v.text("artist", truncate_text(tr.artist, 20u64), muted_st)
                                 }
-                            })
+                            }
+                        })
+                        let heart_kind = if is_liked { IconKind.HeartFilled } else { IconKind.Heart }
+                        let heart_col = if is_liked { p.accent } else { p.text_muted }
+                        draw_icon_btn(mut v, "like", heart_kind, 24.0, 14.0, heart_col, false, false, Msg.ToggleLikeCurrent, p)
+                    },
+                    .None => {
+                        draw_cover_art(mut v, "art_empty", 40.0, 4.0, Option<str>.None, "", s, p)
+                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                            v.text("title", "Nothing playing", muted_st)
+                            v.text("sub", "Select a track", muted_st)
+                        })
+                    },
+                }
+            })
+
+            // CENTER ZONE: Transport icons + slim scrub timeline
+            v.col("center_zone", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                v.row("transport", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
+                    draw_icon_btn(
+                        mut v,
+                        "shuf",
+                        IconKind.Shuffle,
+                        24.0,
+                        13.5,
+                        if s.shuffle { p.text_primary } else { p.text_muted },
+                        false,
+                        false,
+                        Msg.ToggleShuffle,
+                        p,
+                    )
+                    draw_icon_btn(mut v, "prev", IconKind.Prev, 26.0, 14.5, p.text_primary, false, !has_track, Msg.PrevTrack, p)
+
+                    // Crisp high-contrast circular Play / Pause button
+                    v.col(
+                        "play",
+                        ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: play_st },
+                        |mut v| {
+                            v.on_click(Msg.TogglePlayPause)
+                            let glyph = if is_playing { IconKind.Pause } else { IconKind.Play }
+                            draw_icon(mut v, "glyph", glyph, 14.0, p.contrast_ink)
                         },
-                        .None => {
-                            let blank_st = v.style(ui.Style {
-                                bg: .Some(p.bg_card_hover),
-                                radius: 6.0,
-                                border_w: 1.0,
-                                border: .Some(p.border_subtle),
-                            })
-                            v.rect("art_empty", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, style: blank_st })
-                            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
-                                v.text("title", "Not Playing", title_st)
-                                v.text("sub", "Pick a track to start", muted_st)
-                            })
-                        },
-                    }
+                    )
+
+                    draw_icon_btn(mut v, "next", IconKind.Next, 26.0, 14.5, p.text_primary, false, !has_track, Msg.NextTrack, p)
+
+                    let rep_kind = if s.repeat is .One { IconKind.RepeatOne } else { IconKind.Repeat }
+                    let rep_active = !(s.repeat is .Off)
+                    draw_icon_btn(
+                        mut v,
+                        "rep",
+                        rep_kind,
+                        24.0,
+                        13.5,
+                        if rep_active { p.text_primary } else { p.text_muted },
+                        false,
+                        false,
+                        Msg.CycleRepeat,
+                        p,
+                    )
                 })
 
-                // Center: Transport buttons
-                v.row("transport", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
-                    v.button_styled("shuf", "Shuf", shuf_st, Msg.ToggleShuffle)
-                    v.button_styled("prev", "|<", icon_st, Msg.PrevTrack)
-                    v.button_box("play", play_label, .Fixed { pt: 34.0 }, .Fixed { pt: 34.0 }, play_st, Msg.TogglePlayPause)
-                    v.button_styled("next", ">|", icon_st, Msg.NextTrack)
-                    v.button_styled("rep", repeat_label, rep_st, Msg.CycleRepeat)
-                })
-
-                // Right: Like, Codec badge, Mute, Volume bar, EQ
-                v.row("utils", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    if has_track {
-                        v.button_styled("like", if is_liked { "Liked" } else { "Like" }, like_st, Msg.ToggleLikeCurrent)
-                    }
-                    let codec_lbl = format_codec_badge(s.playback)
-                    if !codec_lbl.is_empty() {
-                        v.text("codec", codec_lbl, badge_st)
-                    }
-                    v.button_styled("mute", if s.playback.muted { "Muted" } else { "Vol" }, mute_st, Msg.ToggleMute)
-                    draw_volume_bar(s, mut v, p)
-                    v.button_styled("eq", "EQ", eq_st, Msg.OpenModal(ActiveModal.Eq))
+                v.row("progress_row", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+                    v.col("el_w", ui.Box { w: .Fixed { pt: 32.0 }, h: .Hug, align: .End }, |mut v| {
+                        v.text("elapsed", elapsed_str, time_st)
+                    })
+                    draw_seek_bar(mut v, ratio, dur, has_track, p)
+                    v.col("du_w", ui.Box { w: .Fixed { pt: 32.0 }, h: .Hug, align: .Start }, |mut v| {
+                        v.text("duration", dur_str, time_st)
+                    })
                 })
             })
 
-            // Bottom row: Interactive Seek / Progress bar
-            let dur = s.effective_duration()
-            let shown_pos = match s.scrub_preview_secs {
-                .Some(pv) => clamp_f64(pv, 0.0, if dur > 0.0 { dur } else { pv }),
-                .None => clamp_f64(s.playback.position_secs, 0.0, if dur > 0.0 { dur } else { s.playback.position_secs }),
-            }
-            let ratio: f32 = if dur > 0.0 {
-                ui.clamp01((shown_pos / dur).to_f32())
-            } else {
-                0.0
-            }
-            let elapsed_str = if has_track { muzak_core.format_seconds(shown_pos) } else { "0:00" }
-            let dur_str = if dur > 0.0 { muzak_core.format_seconds(dur) } else { "--:--" }
-
-            v.row("progress_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.col("el_w", ui.Box { w: .Fixed { pt: 36.0 }, h: .Hug, align: .End }, |mut v| {
-                    v.text("elapsed", elapsed_str, time_st)
-                })
-                draw_seek_bar(mut v, ratio, dur, has_track, p)
-                v.col("du_w", ui.Box { w: .Fixed { pt: 36.0 }, h: .Hug, align: .Start }, |mut v| {
-                    v.text("duration", dur_str, time_st)
-                })
+            // RIGHT ZONE: EQ, Queue, Mute + Volume slider
+            v.row("utils", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                draw_icon_btn(
+                    mut v,
+                    "eq",
+                    IconKind.Equalizer,
+                    26.0,
+                    14.5,
+                    if eq_active { p.accent } else { p.text_muted },
+                    eq_active,
+                    false,
+                    Msg.OpenModal(ActiveModal.Eq),
+                    p,
+                )
+                draw_icon_btn(
+                    mut v,
+                    "queue_btn",
+                    IconKind.Queue,
+                    26.0,
+                    14.5,
+                    if s.route is .Queue { p.text_primary } else { p.text_muted },
+                    false,
+                    false,
+                    Msg.Navigate(ViewRoute.Queue),
+                    p,
+                )
+                draw_icon_btn(
+                    mut v,
+                    "mute",
+                    if is_silent { IconKind.VolumeMuted } else { IconKind.VolumeHigh },
+                    26.0,
+                    14.5,
+                    if is_silent { p.text_muted } else { p.text_secondary },
+                    false,
+                    false,
+                    Msg.ToggleMute,
+                    p,
+                )
+                draw_volume_bar(s, mut v, p)
             })
         },
     )
@@ -147,31 +196,49 @@ priv fn draw_seek_bar(mut v: ui.View<Msg>, ratio: f32, dur: f64, enabled: bool, 
         bg: .Some(p.accent),
         corners: .Capsule,
     })
-    let hit_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()),
-        pad: ui.Insets.zero(),
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(p.text_primary),
+        corners: .Circle,
+        shadow_blur: 4.0,
+        shadow_dy: 1.0,
+        shadow_alpha: 0.4,
     })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
 
-    // Use a 520pt bar width or Fill with fixed visual track + drag ratio_x
-    v.stack("seek_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 } }, |mut v| {
-        // Visual bar track using proportional GridTrack fill
-        let fill_fr = if ratio > 0.002 { ratio } else { 0.0001 }
-        let rem_fr = if (1.0 - ratio) > 0.002 { 1.0 - ratio } else { 0.0001 }
-        let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(fill_fr), ui.GridTrack.fr(rem_fr)]
+    let fill_fr = if ratio > 0.002 { ratio } else { 0.0001 }
+    let rem_fr = if (1.0 - ratio) > 0.002 { 1.0 - ratio } else { 0.0001 }
+    let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(fill_fr), ui.GridTrack.fr(rem_fr)]
+    let thumb_cols: [ui.GridTrack; 3] = [
+        ui.GridTrack.fr(fill_fr),
+        ui.GridTrack.fixed(9.0),
+        ui.GridTrack.fr(rem_fr),
+    ]
 
+    v.stack("seek_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 } }, |mut v| {
         v.row("track_center", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
             v.decorative()
-            v.grid("track", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: track_bg }, cols, |mut v| {
+            v.grid("track", ui.Box { w: .Fill, h: .Fixed { pt: 3.5 }, style: track_bg }, cols, |mut v| {
                 if ratio > 0.002 {
-                    v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_bg })
+                    v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: 3.5 }, style: fill_bg })
                 } else {
-                    v.spacer("fill_empty", .Fill, .Fill)
+                    v.spacer("fill_empty", .Fill, .Fixed { pt: 3.5 })
                 }
-                v.spacer("rest", .Fill, .Fill)
+                v.spacer("rest", .Fill, .Fixed { pt: 3.5 })
             })
         })
 
-        // Interactive drag / click hit overlay
+        // Crisp circular scrub thumb
+        if enabled && dur > 0.0 {
+            v.row("thumb_center", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                v.decorative()
+                v.grid("thumb_grid", ui.Box { w: .Fill, h: .Fixed { pt: 9.0 } }, thumb_cols, |mut v| {
+                    v.spacer("l", .Fill, .Fill)
+                    v.rect("knob", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: thumb_st })
+                    v.spacer("r", .Fill, .Fill)
+                })
+            })
+        }
+
         v.col("seek_hit", ui.Box { w: .Fill, h: .Fill, style: hit_st }, |mut v| {
             if enabled && dur > 0.0 {
                 v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
@@ -190,27 +257,44 @@ priv fn draw_seek_bar(mut v: ui.View<Msg>, ratio: f32, dur: f64, enabled: bool, 
 
 priv fn draw_volume_bar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let vol: f32 = if s.playback.muted { 0.0 } else { ui.clamp01(s.playback.volume.to_f32()) }
-    let bar_w: f32 = 72.0
+    let bar_w: f32 = 68.0
     let fill_w: f32 = bar_w * vol
+    let thumb_d: f32 = 9.0
+    let thumb_left: f32 = clamp_f32(fill_w - thumb_d * 0.5, 0.0, bar_w - thumb_d)
+
     let track_st = v.style(ui.Style {
         bg: .Some(p.border),
         corners: .Capsule,
         clip_children: true,
     })
     let fill_st = v.style(ui.Style {
-        bg: .Some(if s.playback.muted { p.text_muted } else { p.text_primary }),
+        bg: .Some(if s.playback.muted { p.text_muted } else { p.text_secondary }),
         corners: .Capsule,
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(p.text_primary),
+        corners: .Circle,
+        shadow_blur: 3.0,
+        shadow_dy: 1.0,
+        shadow_alpha: 0.35,
     })
     let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
 
-    v.stack("vol_wrap", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 18.0 } }, |mut v| {
+    v.stack("vol_wrap", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 16.0 } }, |mut v| {
         v.row("vol_track_c", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
             v.decorative()
-            v.row("vol_track", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track_st }, |mut v| {
+            v.row("vol_track", ui.Box { w: .Fill, h: .Fixed { pt: 3.5 }, style: track_st }, |mut v| {
                 if fill_w > 0.5 {
                     v.rect("vol_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
                 }
             })
+        })
+        v.row("vol_knob_c", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            if thumb_left > 0.5 {
+                v.spacer("vl", .Fixed { pt: thumb_left }, .Fixed { pt: 1.0 })
+            }
+            v.rect("knob", ui.Box { w: .Fixed { pt: thumb_d }, h: .Fixed { pt: thumb_d }, style: thumb_st })
         })
         v.col("vol_hit", ui.Box { w: .Fill, h: .Fill, style: hit_st }, |mut v| {
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
@@ -219,21 +303,4 @@ priv fn draw_volume_bar(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
             })
         })
     })
-}
-
-priv fn format_codec_badge(snap: muzak_core.PlaybackSnapshot) -> str {
-    let c = match snap.codec {
-        .Some(name) => name.clone(),
-        .None => "",
-    }
-    match snap.bitrate_kbps {
-        .Some(kbps) => {
-            if kbps > 0u64 {
-                if !c.is_empty() { "${c} ${kbps}k" } else { "${kbps}k" }
-            } else {
-                c
-            }
-        },
-        .None => c,
-    }
 }

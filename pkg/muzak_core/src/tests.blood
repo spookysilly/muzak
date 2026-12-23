@@ -130,7 +130,7 @@ test "builtin themes and fallback loading" {
     let nord = resolve_theme(builtins.clone(), "nord", ThemeMode.Light)
     assert nord.accent == 0x5e81acu32
     let oc = resolve_theme(builtins, "oc-2", ThemeMode.Dark)
-    assert oc.accent == 0xe11d48u32
+    assert oc.accent == 0xfc533au32
 
     provide { std.sys.MemFs() } {
         let loaded = load_themes()

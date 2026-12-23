@@ -1,0 +1,365 @@
+namespace muzak;
+
+// Crisp GPU anti-aliased vector icons matching Lucide icons used in the macOS Rune app.
+// Every icon renders in a normalized 24x24 viewBox scaled cleanly to `size` pt.
+
+@derive(Copy, Eq)
+pub enum IconKind {
+    Sidebar,
+    ChevronLeft,
+    ChevronRight,
+    Home,
+    Search,
+    Queue,
+    Heart,
+    HeartFilled,
+    Playlist,
+    Album,
+    Artist,
+    History,
+    Music,
+    Play,
+    Pause,
+    Prev,
+    Next,
+    Shuffle,
+    Repeat,
+    RepeatOne,
+    VolumeHigh,
+    VolumeMuted,
+    Equalizer,
+    Sun,
+    Moon,
+    Palette,
+    Plus,
+    Reset,
+    Close,
+    MoreHorizontal,
+    Check,
+    Trash,
+    Refresh,
+}
+
+priv fn ic_pt(x: f32, y: f32, s: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x * s, y * s)
+}
+
+priv fn ic_stroke(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }
+}
+
+priv fn ic_poly(mut c: ui.canvas.Ctx, pts: [(f32, f32)], s: f32, st: ui.canvas.StrokeStyle, closed: bool) {
+    let i: u64 = 0u64
+    while i + 1u64 < pts.len() {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        c.line(ic_pt(a.0, a.1, s), ic_pt(b.0, b.1, s), st)
+        i += 1u64
+    }
+    if closed && pts.len() >= 3u64 {
+        let a = pts[pts.len() - 1u64]
+        let b = pts[0u64]
+        c.line(ic_pt(a.0, a.1, s), ic_pt(b.0, b.1, s), st)
+    }
+}
+
+priv fn ic_rect_outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, s: f32, st: ui.canvas.StrokeStyle) {
+    let x1 = x + w
+    let y1 = y + h
+    c.line(ic_pt(x, y, s), ic_pt(x1, y, s), st)
+    c.line(ic_pt(x1, y, s), ic_pt(x1, y1, s), st)
+    c.line(ic_pt(x1, y1, s), ic_pt(x, y1, s), st)
+    c.line(ic_pt(x, y1, s), ic_pt(x, y, s), st)
+}
+
+priv fn ic_fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, s: f32, ink: ui.Color) {
+    let p0 = ic_pt(x, y, s)
+    let p1 = ic_pt(x + w, y, s)
+    let p2 = ic_pt(x + w, y + h, s)
+    let p3 = ic_pt(x, y + h, s)
+    c.tri_solid(p0, p1, p2, ink, 0u32)
+    c.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+pub fn draw_icon(mut v: ui.View<Msg>, key: str, kind: IconKind, size: f32, color: ui.Color) {
+    let scale = size / 24.0
+    let sw = if size <= 13.0 { 1.45 } else if size <= 16.0 { 1.65 } else { 1.85 }
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = ic_stroke(color, sw)
+        let st_thin = ic_stroke(color, sw * 0.85)
+        match kind {
+            .Sidebar => {
+                // Panel-left icon
+                ic_rect_outline(mut c, 3.0, 4.0, 18.0, 16.0, scale, st)
+                c.line(ic_pt(9.0, 4.0, scale), ic_pt(9.0, 20.0, scale), st)
+            },
+            .ChevronLeft => {
+                c.line(ic_pt(15.0, 6.0, scale), ic_pt(9.0, 12.0, scale), st)
+                c.line(ic_pt(9.0, 12.0, scale), ic_pt(15.0, 18.0, scale), st)
+            },
+            .ChevronRight => {
+                c.line(ic_pt(9.0, 6.0, scale), ic_pt(15.0, 12.0, scale), st)
+                c.line(ic_pt(15.0, 12.0, scale), ic_pt(9.0, 18.0, scale), st)
+            },
+            .Home => {
+                // Crisp Lucide house
+                c.line(ic_pt(3.5, 10.5, scale), ic_pt(12.0, 3.5, scale), st)
+                c.line(ic_pt(12.0, 3.5, scale), ic_pt(20.5, 10.5, scale), st)
+                c.line(ic_pt(5.5, 9.2, scale), ic_pt(5.5, 20.0, scale), st)
+                c.line(ic_pt(18.5, 9.2, scale), ic_pt(18.5, 20.0, scale), st)
+                c.line(ic_pt(5.5, 20.0, scale), ic_pt(18.5, 20.0, scale), st)
+                c.line(ic_pt(9.5, 20.0, scale), ic_pt(9.5, 13.5, scale), st)
+                c.line(ic_pt(9.5, 13.5, scale), ic_pt(14.5, 13.5, scale), st)
+                c.line(ic_pt(14.5, 13.5, scale), ic_pt(14.5, 20.0, scale), st)
+            },
+            .Search => {
+                c.arc(ic_pt(10.8, 10.8, scale), 6.5 * scale, 0.0, 6.2831853, st)
+                c.line(ic_pt(15.6, 15.6, scale), ic_pt(20.5, 20.5, scale), st)
+            },
+            .Queue => {
+                // List lines + small play indicator
+                c.line(ic_pt(4.0, 6.5, scale), ic_pt(20.0, 6.5, scale), st)
+                c.line(ic_pt(4.0, 12.0, scale), ic_pt(15.0, 12.0, scale), st)
+                c.line(ic_pt(4.0, 17.5, scale), ic_pt(12.5, 17.5, scale), st)
+                c.tri_solid(ic_pt(16.5, 14.5, scale), ic_pt(21.0, 17.2, scale), ic_pt(16.5, 20.0, scale), color, 0u32)
+            },
+            .Heart => {
+                // Outlined heart using smooth quadratic curves
+                c.quad_bezier(ic_pt(12.0, 7.5, scale), ic_pt(9.5, 3.5, scale), ic_pt(6.0, 5.2, scale), st)
+                c.quad_bezier(ic_pt(6.0, 5.2, scale), ic_pt(2.6, 7.0, scale), ic_pt(4.2, 11.4, scale), st)
+                c.quad_bezier(ic_pt(4.2, 11.4, scale), ic_pt(5.8, 15.2, scale), ic_pt(12.0, 20.2, scale), st)
+                c.quad_bezier(ic_pt(12.0, 7.5, scale), ic_pt(14.5, 3.5, scale), ic_pt(18.0, 5.2, scale), st)
+                c.quad_bezier(ic_pt(18.0, 5.2, scale), ic_pt(21.4, 7.0, scale), ic_pt(19.8, 11.4, scale), st)
+                c.quad_bezier(ic_pt(19.8, 11.4, scale), ic_pt(18.2, 15.2, scale), ic_pt(12.0, 20.2, scale), st)
+            },
+            .HeartFilled => {
+                // Filled heart using overlapping triangles + rounded lobes
+                c.tri_solid(ic_pt(4.0, 10.0, scale), ic_pt(20.0, 10.0, scale), ic_pt(12.0, 20.2, scale), color, 0u32)
+                let fill_st = ic_stroke(color, 3.6 * scale)
+                c.arc(ic_pt(8.2, 8.6, scale), 2.5 * scale, 0.0, 6.2831853, fill_st)
+                c.arc(ic_pt(15.8, 8.6, scale), 2.5 * scale, 0.0, 6.2831853, fill_st)
+                c.tri_solid(ic_pt(8.2, 8.5, scale), ic_pt(15.8, 8.5, scale), ic_pt(12.0, 14.0, scale), color, 0u32)
+            },
+            .Playlist => {
+                // ListMusic
+                c.line(ic_pt(3.5, 6.5, scale), ic_pt(15.0, 6.5, scale), st)
+                c.line(ic_pt(3.5, 12.0, scale), ic_pt(13.0, 12.0, scale), st)
+                c.line(ic_pt(3.5, 17.5, scale), ic_pt(10.5, 17.5, scale), st)
+                c.line(ic_pt(17.5, 16.2, scale), ic_pt(17.5, 7.2, scale), st)
+                c.line(ic_pt(17.5, 7.2, scale), ic_pt(21.0, 8.5, scale), st)
+                c.arc(ic_pt(15.5, 16.8, scale), 2.1 * scale, 0.0, 6.2831853, st)
+            },
+            .Album => {
+                // Disc icon
+                c.arc(ic_pt(12.0, 12.0, scale), 8.5 * scale, 0.0, 6.2831853, st)
+                c.arc(ic_pt(12.0, 12.0, scale), 2.6 * scale, 0.0, 6.2831853, st)
+            },
+            .Artist => {
+                // User icon
+                c.arc(ic_pt(12.0, 8.2, scale), 3.8 * scale, 0.0, 6.2831853, st)
+                c.quad_bezier(ic_pt(5.0, 20.0, scale), ic_pt(6.0, 14.5, scale), ic_pt(12.0, 14.5, scale), st)
+                c.quad_bezier(ic_pt(12.0, 14.5, scale), ic_pt(18.0, 14.5, scale), ic_pt(19.0, 20.0, scale), st)
+            },
+            .History => {
+                // Clock icon
+                c.arc(ic_pt(12.0, 12.0, scale), 8.4 * scale, 0.0, 6.2831853, st)
+                c.line(ic_pt(12.0, 7.2, scale), ic_pt(12.0, 12.2, scale), st)
+                c.line(ic_pt(12.0, 12.2, scale), ic_pt(15.5, 14.2, scale), st)
+            },
+            .Music => {
+                // Double beamed music note
+                c.line(ic_pt(9.0, 17.5, scale), ic_pt(9.0, 6.2, scale), st)
+                c.line(ic_pt(19.0, 15.5, scale), ic_pt(19.0, 4.5, scale), st)
+                c.line(ic_pt(9.0, 6.2, scale), ic_pt(19.0, 4.5, scale), st)
+                c.arc(ic_pt(6.8, 17.8, scale), 2.3 * scale, 0.0, 6.2831853, st)
+                c.arc(ic_pt(16.8, 15.8, scale), 2.3 * scale, 0.0, 6.2831853, st)
+            },
+            .Play => {
+                // Crisp optically-centered filled play triangle
+                c.tri_solid(ic_pt(7.2, 4.8, scale), ic_pt(19.6, 12.0, scale), ic_pt(7.2, 19.2, scale), color, 0u32)
+            },
+            .Pause => {
+                ic_fill_rect(mut c, 6.2, 5.0, 3.8, 14.0, scale, color)
+                ic_fill_rect(mut c, 14.0, 5.0, 3.8, 14.0, scale, color)
+            },
+            .Prev => {
+                ic_fill_rect(mut c, 5.0, 5.5, 2.2, 13.0, scale, color)
+                c.tri_solid(ic_pt(18.5, 5.6, scale), ic_pt(8.8, 12.0, scale), ic_pt(18.5, 18.4, scale), color, 0u32)
+            },
+            .Next => {
+                c.tri_solid(ic_pt(5.5, 5.6, scale), ic_pt(15.2, 12.0, scale), ic_pt(5.5, 18.4, scale), color, 0u32)
+                ic_fill_rect(mut c, 16.8, 5.5, 2.2, 13.0, scale, color)
+            },
+            .Shuffle => {
+                c.line(ic_pt(3.5, 7.0, scale), ic_pt(8.5, 7.0, scale), st)
+                c.line(ic_pt(8.5, 7.0, scale), ic_pt(15.5, 17.0, scale), st)
+                c.line(ic_pt(15.5, 17.0, scale), ic_pt(20.0, 17.0, scale), st)
+                c.line(ic_pt(3.5, 17.0, scale), ic_pt(8.5, 17.0, scale), st)
+                c.line(ic_pt(8.5, 17.0, scale), ic_pt(15.5, 7.0, scale), st)
+                c.line(ic_pt(15.5, 7.0, scale), ic_pt(20.0, 7.0, scale), st)
+                // Arrow tips
+                c.line(ic_pt(17.5, 4.8, scale), ic_pt(20.2, 7.0, scale), st)
+                c.line(ic_pt(17.5, 9.2, scale), ic_pt(20.2, 7.0, scale), st)
+                c.line(ic_pt(17.5, 14.8, scale), ic_pt(20.2, 17.0, scale), st)
+                c.line(ic_pt(17.5, 19.2, scale), ic_pt(20.2, 17.0, scale), st)
+            },
+            .Repeat => {
+                c.line(ic_pt(4.5, 11.0, scale), ic_pt(4.5, 8.0, scale), st)
+                c.line(ic_pt(4.5, 8.0, scale), ic_pt(19.5, 8.0, scale), st)
+                c.line(ic_pt(16.8, 5.3, scale), ic_pt(19.6, 8.0, scale), st)
+                c.line(ic_pt(16.8, 10.7, scale), ic_pt(19.6, 8.0, scale), st)
+                c.line(ic_pt(19.5, 13.0, scale), ic_pt(19.5, 16.0, scale), st)
+                c.line(ic_pt(19.5, 16.0, scale), ic_pt(4.5, 16.0, scale), st)
+                c.line(ic_pt(7.2, 13.3, scale), ic_pt(4.4, 16.0, scale), st)
+                c.line(ic_pt(7.2, 18.7, scale), ic_pt(4.4, 16.0, scale), st)
+            },
+            .RepeatOne => {
+                c.line(ic_pt(4.5, 11.0, scale), ic_pt(4.5, 8.0, scale), st)
+                c.line(ic_pt(4.5, 8.0, scale), ic_pt(19.5, 8.0, scale), st)
+                c.line(ic_pt(16.8, 5.5, scale), ic_pt(19.6, 8.0, scale), st)
+                c.line(ic_pt(19.5, 13.0, scale), ic_pt(19.5, 16.0, scale), st)
+                c.line(ic_pt(19.5, 16.0, scale), ic_pt(4.5, 16.0, scale), st)
+                c.line(ic_pt(7.2, 18.5, scale), ic_pt(4.4, 16.0, scale), st)
+                // Small "1" in center
+                c.line(ic_pt(12.0, 9.8, scale), ic_pt(12.0, 14.4, scale), st)
+                c.line(ic_pt(10.8, 10.8, scale), ic_pt(12.0, 9.8, scale), st)
+            },
+            .VolumeHigh => {
+                c.line(ic_pt(4.0, 9.5, scale), ic_pt(7.5, 9.5, scale), st)
+                c.line(ic_pt(7.5, 9.5, scale), ic_pt(12.0, 5.8, scale), st)
+                c.line(ic_pt(12.0, 5.8, scale), ic_pt(12.0, 18.2, scale), st)
+                c.line(ic_pt(12.0, 18.2, scale), ic_pt(7.5, 14.5, scale), st)
+                c.line(ic_pt(7.5, 14.5, scale), ic_pt(4.0, 14.5, scale), st)
+                c.line(ic_pt(4.0, 14.5, scale), ic_pt(4.0, 9.5, scale), st)
+                c.arc(ic_pt(13.5, 12.0, scale), 3.4 * scale, -0.85, 0.85, st_thin)
+                c.arc(ic_pt(13.5, 12.0, scale), 6.2 * scale, -0.85, 0.85, st_thin)
+            },
+            .VolumeMuted => {
+                c.line(ic_pt(3.5, 9.5, scale), ic_pt(7.0, 9.5, scale), st)
+                c.line(ic_pt(7.0, 9.5, scale), ic_pt(11.5, 5.8, scale), st)
+                c.line(ic_pt(11.5, 5.8, scale), ic_pt(11.5, 18.2, scale), st)
+                c.line(ic_pt(11.5, 18.2, scale), ic_pt(7.0, 14.5, scale), st)
+                c.line(ic_pt(7.0, 14.5, scale), ic_pt(3.5, 14.5, scale), st)
+                c.line(ic_pt(3.5, 14.5, scale), ic_pt(3.5, 9.5, scale), st)
+                c.line(ic_pt(15.5, 9.0, scale), ic_pt(20.5, 15.0, scale), st)
+                c.line(ic_pt(20.5, 9.0, scale), ic_pt(15.5, 15.0, scale), st)
+            },
+            .Equalizer => {
+                // 3 vertical fader sliders (Lucide sliders-vertical)
+                c.line(ic_pt(6.0, 4.5, scale), ic_pt(6.0, 19.5, scale), st_thin)
+                c.line(ic_pt(12.0, 4.5, scale), ic_pt(12.0, 19.5, scale), st_thin)
+                c.line(ic_pt(18.0, 4.5, scale), ic_pt(18.0, 19.5, scale), st_thin)
+                c.line(ic_pt(4.0, 14.0, scale), ic_pt(8.0, 14.0, scale), st)
+                c.line(ic_pt(10.0, 8.5, scale), ic_pt(14.0, 8.5, scale), st)
+                c.line(ic_pt(16.0, 15.5, scale), ic_pt(20.0, 15.5, scale), st)
+            },
+            .Sun => {
+                c.arc(ic_pt(12.0, 12.0, scale), 4.0 * scale, 0.0, 6.2831853, st)
+                c.line(ic_pt(12.0, 3.0, scale), ic_pt(12.0, 5.2, scale), st)
+                c.line(ic_pt(12.0, 18.8, scale), ic_pt(12.0, 21.0, scale), st)
+                c.line(ic_pt(3.0, 12.0, scale), ic_pt(5.2, 12.0, scale), st)
+                c.line(ic_pt(18.8, 12.0, scale), ic_pt(21.0, 12.0, scale), st)
+                c.line(ic_pt(5.6, 5.6, scale), ic_pt(7.2, 7.2, scale), st)
+                c.line(ic_pt(16.8, 16.8, scale), ic_pt(18.4, 18.4, scale), st)
+                c.line(ic_pt(18.4, 5.6, scale), ic_pt(16.8, 7.2, scale), st)
+                c.line(ic_pt(7.2, 16.8, scale), ic_pt(5.6, 18.4, scale), st)
+            },
+            .Moon => {
+                c.arc(ic_pt(12.2, 12.2, scale), 7.4 * scale, 0.75, 4.35, st)
+                c.quad_bezier(ic_pt(9.6, 5.3, scale), ic_pt(9.2, 14.5, scale), ic_pt(17.6, 17.2, scale), st)
+            },
+            .Palette => {
+                c.arc(ic_pt(12.0, 12.0, scale), 8.2 * scale, 0.45, 5.85, st)
+                c.arc(ic_pt(8.5, 9.5, scale), 1.0 * scale, 0.0, 6.2831853, st)
+                c.arc(ic_pt(12.2, 7.5, scale), 1.0 * scale, 0.0, 6.2831853, st)
+                c.arc(ic_pt(16.0, 9.8, scale), 1.0 * scale, 0.0, 6.2831853, st)
+                c.arc(ic_pt(8.5, 14.2, scale), 1.0 * scale, 0.0, 6.2831853, st)
+            },
+            .Plus => {
+                c.line(ic_pt(12.0, 5.0, scale), ic_pt(12.0, 19.0, scale), st)
+                c.line(ic_pt(5.0, 12.0, scale), ic_pt(19.0, 12.0, scale), st)
+            },
+            .Reset => {
+                c.arc(ic_pt(12.0, 12.0, scale), 6.8 * scale, -2.55, 2.35, st)
+                c.line(ic_pt(6.2, 6.2, scale), ic_pt(6.2, 10.2, scale), st)
+                c.line(ic_pt(6.2, 10.2, scale), ic_pt(10.2, 10.2, scale), st)
+            },
+            .Close => {
+                c.line(ic_pt(6.0, 6.0, scale), ic_pt(18.0, 18.0, scale), st)
+                c.line(ic_pt(18.0, 6.0, scale), ic_pt(6.0, 18.0, scale), st)
+            },
+            .MoreHorizontal => {
+                let dot_st = ic_stroke(color, 2.2 * scale)
+                c.arc(ic_pt(6.0, 12.0, scale), 0.7 * scale, 0.0, 6.2831853, dot_st)
+                c.arc(ic_pt(12.0, 12.0, scale), 0.7 * scale, 0.0, 6.2831853, dot_st)
+                c.arc(ic_pt(18.0, 12.0, scale), 0.7 * scale, 0.0, 6.2831853, dot_st)
+            },
+            .Check => {
+                c.line(ic_pt(4.8, 12.5, scale), ic_pt(9.8, 17.5, scale), st)
+                c.line(ic_pt(9.8, 17.5, scale), ic_pt(19.2, 7.0, scale), st)
+            },
+            .Trash => {
+                c.line(ic_pt(4.5, 7.0, scale), ic_pt(19.5, 7.0, scale), st)
+                c.line(ic_pt(9.0, 7.0, scale), ic_pt(9.5, 4.5, scale), st)
+                c.line(ic_pt(9.5, 4.5, scale), ic_pt(14.5, 4.5, scale), st)
+                c.line(ic_pt(14.5, 4.5, scale), ic_pt(15.0, 7.0, scale), st)
+                c.line(ic_pt(6.5, 7.0, scale), ic_pt(7.5, 19.5, scale), st)
+                c.line(ic_pt(7.5, 19.5, scale), ic_pt(16.5, 19.5, scale), st)
+                c.line(ic_pt(16.5, 19.5, scale), ic_pt(17.5, 7.0, scale), st)
+            },
+            .Refresh => {
+                c.arc(ic_pt(12.0, 12.0, scale), 6.8 * scale, -2.5, 2.3, st)
+                c.line(ic_pt(17.2, 5.2, scale), ic_pt(17.8, 9.2, scale), st)
+                c.line(ic_pt(17.8, 9.2, scale), ic_pt(13.8, 9.2, scale), st)
+            },
+        }
+    })
+}
+
+pub fn draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: IconKind,
+    btn_size: f32,
+    icon_size: f32,
+    color: ui.Color,
+    active: bool,
+    disabled: bool,
+    msg: Msg,
+    p: UiPalette,
+) {
+    let base_st = if active {
+        ui.Style {
+            bg: .Some(p.accent_soft),
+            hover_bg: .Some(p.accent_soft),
+            pressed_bg: .Some(p.accent_soft),
+            radius: 6.0,
+            opacity: if disabled { 0.32 } else { 1.0 },
+        }
+    } else {
+        ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: if disabled { Option<ui.Color>.None } else { .Some(p.bg_card_hover.with_alpha(0.75)) },
+            pressed_bg: if disabled { Option<ui.Color>.None } else { .Some(p.bg_card_hover) },
+            radius: 6.0,
+            opacity: if disabled { 0.32 } else { 1.0 },
+        }
+    }
+    let st = v.style(base_st)
+    v.col(
+        key,
+        ui.Box {
+            w: .Fixed { pt: btn_size },
+            h: .Fixed { pt: btn_size },
+            align: .Center,
+            justify: .Center,
+            style: st,
+        },
+        |mut v| {
+            if !disabled {
+                v.on_click(msg.clone())
+            }
+            draw_icon(mut v, "ic", kind, icon_size, color)
+        },
+    )
+}

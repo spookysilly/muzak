@@ -1,17 +1,20 @@
 namespace muzak;
 
+// Rune/OpenCode V5 modals & overlays matching screenshots/eq-panel.png:
+//   - Equalizer with Active toggle switch, 7 pill presets, recessed smooth Bezier graph with area fill + dots,
+//     10 center-zero vertical sliders with crisp white circular thumb knobs, and Ctrl+E / Done footer
+//   - Accounts, Theme Picker (with 3-dot swatches + Check icon), Playlist modals, Context Menu, and Toast
+
 pub fn draw_modals(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     if s.modal is .None { return }
 
     let backdrop_st = v.style(st_modal_backdrop(p))
     v.stack("modal_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st }, |mut v| {
-        // Click outside dialog card to dismiss
         let dismiss_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
         v.col("backdrop_hit", ui.Box { w: .Fill, h: .Fill, style: dismiss_st }, |mut v| {
             v.on_click(Msg.CloseModal)
         })
 
-        // Centered modal container
         v.col("modal_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }, |mut v| {
             match s.modal {
                 .Accounts => draw_accounts_modal(s, mut v, p),
@@ -28,21 +31,53 @@ pub fn draw_modals(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
 
 priv fn draw_modal_header(mut v: ui.View<Msg>, title: str, p: UiPalette) {
     let title_st = v.style(st_text_primary(p, font_title()))
-    let close_st = v.style(st_btn_ghost(p))
     v.row("modal_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
         v.text("title", title, title_st)
         v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-        v.button_styled("close", "Close", close_st, Msg.CloseModal)
+        draw_icon_btn(mut v, "close", IconKind.Close, 26.0, 14.0, p.text_muted, false, false, Msg.CloseModal, p)
     })
 }
 
-// --- 1. Accounts & Quality Modal ---
+priv fn draw_toggle_switch(mut v: ui.View<Msg>, key: str, label: str, active: bool, msg: Msg, p: UiPalette) {
+    let lbl_st = v.style(st_text_secondary(p, font_small_medium()))
+    let track_st = v.style(ui.Style {
+        bg: .Some(if active { p.accent } else { p.border }),
+        corners: .Capsule,
+        pad: ui.Insets.all(2.0),
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)),
+        corners: .Circle,
+        shadow_blur: 3.0,
+        shadow_dy: 1.0,
+        shadow_alpha: 0.35,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }, |mut v| {
+        v.on_click(msg.clone())
+        v.text("lbl", label, lbl_st)
+        v.row(
+            "sw_track",
+            ui.Box {
+                w: .Fixed { pt: 34.0 },
+                h: .Fixed { pt: 18.0 },
+                align: .Center,
+                justify: if active { .End } else { .Start },
+                style: track_st,
+            },
+            |mut v| {
+                v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob_st })
+            },
+        )
+    })
+}
+
+// --- 1. Accounts & Audio Quality Modal ---
 
 priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let card_st = v.style(st_modal_card(p))
-    let sec_st = v.style(st_text_primary(p, font_section()))
+    let sec_st = v.style(st_text_primary(p, font_body_semibold()))
     let body_st = v.style(st_text_primary(p, font_body_medium()))
-    let sub_st = v.style(st_text_secondary(p, font_small()))
+    let sub_st = v.style(st_text_muted(p, font_small()))
     let pri_st = v.style(st_btn_primary(p))
     let sec_btn_st = v.style(st_btn_secondary(p))
     let danger_st = v.style(st_btn_danger(p))
@@ -54,8 +89,8 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
             bg: .Some(p.success_soft),
             color: .Some(p.success),
             font: font_caption(),
-            corners: .Capsule,
-            pad: ui.Insets.xy(10.0, 3.0),
+            radius: 5.0,
+            pad: ui.Insets.xy(8.0, 2.0),
         }
     } else {
         st_badge(p)
@@ -64,11 +99,10 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     v.col("accounts_modal", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 14.0, style: card_st }, |mut v| {
         draw_modal_header(mut v, "YouTube Music Account", p)
 
-        // Status box
         let info_st = v.style(st_card_static(p))
         v.col("acct_status", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: info_st }, |mut v| {
             v.row("st_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                v.text("badge", if s.is_signed_in() { "Signed In" } else { "Not Signed In" }, status_st)
+                v.text("badge", if s.is_signed_in() { "Connected" } else { "Not Connected" }, status_st)
                 if s.is_signed_in() {
                     v.text("name", s.account_display_name(), body_st)
                 }
@@ -93,7 +127,6 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
             })
         })
 
-        // Manual cookie entry
         v.col("manual_cookie", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
             v.text("hdr", "Manual Cookie Header", sec_st)
             v.text("hint", "Alternatively, paste a Cookie header from music.youtube.com:", sub_st)
@@ -102,7 +135,7 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
                     "cookie_input",
                     "SAPISID=...; __Secure-3PAPISID=...",
                     s.cookie_input,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: input_st },
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: input_st },
                     |move c: str| -> Msg { Msg.SetCookieInput(move c) },
                 )
                 v.on_key(.Enter, ui.Mods {}, Msg.SaveManualCookie)
@@ -112,7 +145,6 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
 
         v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
-        // Audio quality selector
         v.col("quality_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
             v.text("hdr", "Audio Quality", sec_st)
             let qualities: [muzak_core.AudioQuality; 3] = [
@@ -149,47 +181,51 @@ priv fn draw_accounts_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     })
 }
 
-// --- 2. 10-Band EQ Panel ---
+// --- 2. 10-Band Equalizer Modal (exact match to screenshots/eq-panel.png) ---
 
 priv fn draw_eq_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let card_st = v.style(st_modal_card(p))
-    let toggle_st = v.style(if s.settings.eq.enabled { st_btn_primary(p) } else { st_btn_secondary(p) })
-    let sec_btn_st = v.style(st_btn_secondary(p))
-    let lbl_st = v.style(st_text_secondary(p, font_caption()))
-    let val_st = v.style(st_text_primary(p, font_mono_caption()))
-    let small_btn_st = v.style(ui.Style {
-        bg: .Some(p.bg_card),
-        hover_bg: .Some(p.bg_card_hover),
-        color: .Some(p.text_primary),
-        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center),
-        radius: 5.0,
-        pad: ui.Insets.xy(6.0, 2.0),
-    })
+    let div_st = v.style(st_divider(p))
+    let badge_st = v.style(st_badge(p))
+    let reset_st = v.style(st_btn_secondary(p))
+    let reset_lbl_st = v.style(st_text_primary(p, font_small_medium()))
+    let lbl_st = v.style(st_text_muted(p, font_caption()))
+    let kbd_st = v.style(st_keybind(p))
+    let pri_st = v.style(st_btn_primary(p))
+    let axis_st = v.style(st_text_muted(p, ui.Font.sized(9.5, ui.FACE_TABULAR_MONO)))
 
     let eq = s.settings.eq
     let bands = if eq.bands.len() == 10u64 { eq.bands } else { muzak_core.EqSettings.default().bands }
     let band_labels = muzak_core.eq_band_labels()
     let presets = muzak_core.all_eq_presets()
 
-    v.col("eq_modal", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
-        // Header + Enable/Reset controls
-        v.row("eq_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            let t_st = v.style(st_text_primary(p, font_title()))
-            let close_st = v.style(st_btn_ghost(p))
-            v.text("t", "10-Band Equalizer", t_st)
+    v.col("eq_modal", ui.Box { w: .Fixed { pt: 576.0 }, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
+        // Header: Equalizer + X
+        draw_modal_header(mut v, "Equalizer", p)
+
+        // Control strip: Active switch on left, Preset badge + Reset button on right
+        v.row("eq_controls", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+            draw_toggle_switch(mut v, "eq_sw", if eq.enabled { "Active" } else { "Bypassed" }, eq.enabled, Msg.ToggleEqEnabled, p)
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-            v.button_styled("eq_en", if eq.enabled { "Enabled" } else { "Bypassed" }, toggle_st, Msg.ToggleEqEnabled)
-            v.button_styled("eq_reset", "Reset", sec_btn_st, Msg.ResetEq)
-            v.button_styled("close", "Close", close_st, Msg.CloseModal)
+            v.row("eq_ctrl_r", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                draw_badge(mut v, "preset_badge", muzak_core.eq_preset_label(eq.preset), p)
+                v.row("eq_reset", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: reset_st }, |mut v| {
+                    v.on_click(Msg.ResetEq)
+                    draw_icon(mut v, "ic", IconKind.Reset, 12.0, p.text_secondary)
+                    v.text("lbl", "Reset", reset_lbl_st)
+                })
+            })
         })
 
-        // 7 Preset chips
+        v.rect("eq_div1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // 7 Pill Preset Buttons
         v.row("eq_presets", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
             let i: u64 = 0u64
             while i < presets.len() {
                 let pr = presets[i]
                 let active = eq.preset == pr
-                let chip_st = v.style(st_chip(p, active))
+                let chip_st = v.style(st_chip(p, active && eq.enabled))
                 v.col_at("pr_slot", i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
                     v.button_styled("btn", muzak_core.eq_preset_label(pr), chip_st, Msg.SelectEqPreset(pr))
                 })
@@ -197,133 +233,207 @@ priv fn draw_eq_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
             }
         })
 
-        // Frequency response curve canvas
-        let chart_card_st = v.style(ui.Style {
-            bg: .Some(p.bg_card),
+        // Recessed Dark Frequency Response Curve Graph (smooth Bezier + area fill + dots)
+        let chart_box_st = v.style(ui.Style {
+            bg: .Some(p.bg_app),
             border_w: 1.0,
             border: .Some(p.border_subtle),
             radius: 10.0,
-            pad: ui.Insets.xy(10.0, 8.0),
+            pad: ui.Insets.xy(8.0, 6.0),
         })
-        v.col("eq_chart_box", ui.Box { w: .Fill, h: .Hug, style: chart_card_st }, |mut v| {
+        v.row("eq_chart_box", ui.Box { w: .Fill, h: .Fixed { pt: 132.0 }, gap: 6.0, align: .Center, style: chart_box_st }, |mut v| {
+            // Left dB axis labels (+12 / 0 dB / -12)
+            v.col("axis", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fill, justify: .SpaceBetween, align: .End, pad: ui.Insets.xy(0.0, 6.0) }, |mut v| {
+                v.text("top", "+12", axis_st)
+                v.text("mid", "0 dB", axis_st)
+                v.text("bot", "-12", axis_st)
+            })
+
             let line_col = if eq.enabled { p.accent } else { p.text_muted }
-            let grid_col = p.border
+            let fill_col = line_col.with_alpha(if eq.enabled { 0.22 } else { 0.08 })
+            let grid_major = p.border.with_alpha(0.65)
+            let grid_minor = p.border_subtle.with_alpha(0.55)
+            let zero_col = p.border
+            let dot_ring = p.bg_app
             let preamp = eq.preamp_db
-            v.canvas_static("eq_curve", ui.Size { w: 560.0, h: 78.0 }, |mut c| {
-                let w: f32 = 560.0
-                let h: f32 = 78.0
-                let mid_y: f32 = h * 0.5
-                let grid_st = ui.canvas.StrokeStyle.plain(grid_col)
-                c.line(ui.canvas.Pt.new(0.0, mid_y), ui.canvas.Pt.new(w, mid_y), grid_st)
-                let curve_st = ui.canvas.StrokeStyle.plain(line_col)
+
+            v.canvas_static("eq_curve", ui.Size { w: 486.0, h: 118.0 }, |mut c| {
+                let w: f32 = 486.0
+                let h: f32 = 118.0
+                let pad_x: f32 = 10.0
+                let pad_y: f32 = 10.0
+                let plot_w = w - pad_x * 2.0
+                let plot_h = h - pad_y * 2.0
+                let mid_y = pad_y + plot_h * 0.5
+
+                let g_maj = ui.canvas.StrokeStyle { width: 1.0, ink: grid_major, caps: 0u32 }
+                let g_min = ui.canvas.StrokeStyle { width: 1.0, ink: grid_minor, caps: 0u32 }
+                let g_zero = ui.canvas.StrokeStyle { width: 1.2, ink: zero_col, caps: 0u32 }
+
+                // Horizontal gridlines (+12, +6, 0, -6, -12)
+                c.line(ui.canvas.Pt.new(0.0, pad_y), ui.canvas.Pt.new(w, pad_y), g_maj)
+                c.line(ui.canvas.Pt.new(0.0, pad_y + plot_h * 0.25), ui.canvas.Pt.new(w, pad_y + plot_h * 0.25), g_min)
+                c.line(ui.canvas.Pt.new(0.0, mid_y), ui.canvas.Pt.new(w, mid_y), g_zero)
+                c.line(ui.canvas.Pt.new(0.0, pad_y + plot_h * 0.75), ui.canvas.Pt.new(w, pad_y + plot_h * 0.75), g_min)
+                c.line(ui.canvas.Pt.new(0.0, pad_y + plot_h), ui.canvas.Pt.new(w, pad_y + plot_h), g_maj)
+
+                // 10 vertical band gridlines
+                let vi: u64 = 0u64
+                while vi < 10u64 {
+                    let vx = pad_x + (vi.to_f32() / 9.0) * plot_w
+                    c.line(ui.canvas.Pt.new(vx, 0.0), ui.canvas.Pt.new(vx, h), g_min)
+                    vi += 1u64
+                }
+
+                // Compute smooth curve sample points + translucent filled area under curve
+                let curve_st = ui.canvas.StrokeStyle { width: 2.2, ink: line_col, caps: ui.CAP_ROUND }
                 let bi: u64 = 0u64
-                while bi + 1u64 < bands.len() {
-                    let x0 = (bi.to_f32() / 9.0) * (w - 20.0) + 10.0
-                    let x1 = ((bi + 1u64).to_f32() / 9.0) * (w - 20.0) + 10.0
+                while bi + 1u64 < 10u64 {
+                    let x0 = pad_x + (bi.to_f32() / 9.0) * plot_w
+                    let x1 = pad_x + ((bi + 1u64).to_f32() / 9.0) * plot_w
                     let g0 = clamp_f64(bands[bi] + preamp, -12.0, 12.0).to_f32()
                     let g1 = clamp_f64(bands[bi + 1u64] + preamp, -12.0, 12.0).to_f32()
-                    let y0 = mid_y - (g0 / 12.0) * (h * 0.42)
-                    let y1 = mid_y - (g1 / 12.0) * (h * 0.42)
-                    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), curve_st)
+                    let y0 = mid_y - (g0 / 12.0) * (plot_h * 0.5)
+                    let y1 = mid_y - (g1 / 12.0) * (plot_h * 0.5)
+                    let xm = (x0 + x1) * 0.5
+
+                    // Smooth cubic spline segment with horizontal tangents at nodes
+                    c.cubic_bezier(
+                        ui.canvas.Pt.new(x0, y0),
+                        ui.canvas.Pt.new(xm, y0),
+                        ui.canvas.Pt.new(xm, y1),
+                        ui.canvas.Pt.new(x1, y1),
+                        curve_st,
+                    )
+
+                    // Area fill triangles between curve segment and 0 dB line
+                    let p0 = ui.canvas.Pt.new(x0, y0)
+                    let p1 = ui.canvas.Pt.new(x1, y1)
+                    let z0 = ui.canvas.Pt.new(x0, mid_y)
+                    let z1 = ui.canvas.Pt.new(x1, mid_y)
+                    c.tri_solid(p0, p1, z1, fill_col, 0u32)
+                    c.tri_solid(p0, z1, z0, fill_col, 0u32)
                     bi += 1u64
+                }
+
+                // Band dot markers
+                let dot_halo = ui.canvas.StrokeStyle { width: 3.4, ink: dot_ring, caps: ui.CAP_ROUND }
+                let dot_fill = ui.canvas.StrokeStyle { width: 2.2, ink: line_col, caps: ui.CAP_ROUND }
+                let di: u64 = 0u64
+                while di < 10u64 {
+                    let dx = pad_x + (di.to_f32() / 9.0) * plot_w
+                    let dg = clamp_f64(bands[di] + preamp, -12.0, 12.0).to_f32()
+                    let dy = mid_y - (dg / 12.0) * (plot_h * 0.5)
+                    c.arc(ui.canvas.Pt.new(dx, dy), 2.4, 0.0, 6.2831853, dot_halo)
+                    c.arc(ui.canvas.Pt.new(dx, dy), 1.6, 0.0, 6.2831853, dot_fill)
+                    di += 1u64
                 }
             })
         })
 
-        // Preamp slider row
-        v.row("preamp_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-            v.text("lbl", "Preamp", lbl_st)
-            v.button_styled("pre_m", "-", small_btn_st, Msg.SetEqPreamp(eq.preamp_db - 1.0))
-            let pre_ratio = ui.clamp01(((eq.preamp_db + 12.0) / 24.0).to_f32())
-            draw_eq_horiz_bar(mut v, "pre_bar", pre_ratio, p, |r: f32| -> Msg {
-                Msg.SetEqPreamp(round_half_db(r.to_f64() * 24.0 - 12.0))
-            })
-            v.button_styled("pre_p", "+", small_btn_st, Msg.SetEqPreamp(eq.preamp_db + 1.0))
-            v.col("pre_v", ui.Box { w: .Fixed { pt: 52.0 }, h: .Hug, align: .End }, |mut v| {
-                v.text("v", format_db(eq.preamp_db), val_st)
-            })
-        })
-
-        // 10 Band fader columns
-        v.row("eq_bands", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        // 10 Clean Vertical Faders (NO +/- button clutter; center-zero accent bar + crisp white circular thumb)
+        v.row("eq_bands", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(4.0, 4.0) }, |mut v| {
             let bi: u64 = 0u64
             while bi < 10u64 {
                 let db = bands[bi]
                 let freq_lbl = if bi < band_labels.len() { band_labels[bi] } else { "" }
                 let idx_copy = bi
-                v.col_at("band", bi, ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+                let is_nonzero = db > 0.05 || db < -0.05
+                let val_st = v.style(if is_nonzero && eq.enabled {
+                    st_text_accent(p, font_mono_caption())
+                } else {
+                    st_text_muted(p, font_mono_caption())
+                })
+                v.col_at("band", bi, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     v.text("db", format_db(db), val_st)
-                    v.button_styled("up", "+", small_btn_st, Msg.SetEqBand { index: idx_copy, gain_db: db + 1.0 })
                     draw_eq_vert_fader(mut v, "fader", db, eq.enabled, p, |next_db: f64| -> Msg {
                         Msg.SetEqBand { index: idx_copy, gain_db: next_db }
                     })
-                    v.button_styled("dn", "-", small_btn_st, Msg.SetEqBand { index: idx_copy, gain_db: db - 1.0 })
                     v.text("hz", freq_lbl, lbl_st)
                 })
                 bi += 1u64
             }
         })
-    })
-}
 
-priv fn draw_eq_horiz_bar(mut v: ui.View<Msg>, key: str, ratio: f32, p: UiPalette, on_ratio: |f32| -> Msg) {
-    let track_st = v.style(ui.Style { bg: .Some(p.border), corners: .Capsule, clip_children: true })
-    let fill_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
-    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-    let f1 = if ratio > 0.002 { ratio } else { 0.0001 }
-    let f2 = if (1.0 - ratio) > 0.002 { 1.0 - ratio } else { 0.0001 }
-    let cols: [ui.GridTrack; 2] = [ui.GridTrack.fr(f1), ui.GridTrack.fr(f2)]
+        v.rect("eq_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
-    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 18.0 } }, |mut v| {
-        v.row("tr_c", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
-            v.decorative()
-            v.grid("tr", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: track_st }, cols, |mut v| {
-                v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
-                v.spacer("rest", .Fill, .Fill)
+        // Footer: Ctrl+E 10-Band Parametric | Done
+        v.row("eq_footer", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+            v.row("eq_ft_l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                draw_keybind(mut v, "k", "Ctrl E", p)
+                v.text("desc", "10-Band Parametric", lbl_st)
             })
-        })
-        v.col("hit", ui.Box { w: .Fill, h: .Fill, style: hit_st }, |mut v| {
-            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
-                if ev.kind is .Cancel { return .None }
-                .Some(on_ratio(ev.ratio_x()))
-            })
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("done", "Done", pri_st, Msg.CloseModal)
         })
     })
 }
 
+/// Center-zero vertical EQ fader matching Rune's `eq-panel.png` (4pt rail + center-zero accent fill + 14pt white knob)
 priv fn draw_eq_vert_fader(mut v: ui.View<Msg>, key: str, db: f64, enabled: bool, p: UiPalette, on_db: |f64| -> Msg) {
-    let fader_h: f32 = 104.0
+    let fader_h: f32 = 128.0
+    let knob_d: f32 = 14.0
+    let travel = fader_h - knob_d
     let norm = ui.clamp01(((db + 12.0) / 24.0).to_f32())
-    let fill_h = fader_h * norm
-    let empty_h = fader_h - fill_h
-    let track_st = v.style(ui.Style {
+    let knob_top = (1.0 - norm) * travel
+    let knob_center = knob_top + knob_d * 0.5
+    let mid_y = fader_h * 0.5
+    let fill_top = if knob_center < mid_y { knob_center } else { mid_y }
+    let fill_h = if knob_center < mid_y { mid_y - knob_center } else { knob_center - mid_y }
+
+    let rail_st = v.style(ui.Style {
         bg: .Some(p.border),
         corners: .Capsule,
-        clip_children: true,
     })
     let fill_st = v.style(ui.Style {
         bg: .Some(if enabled { p.accent } else { p.text_muted }),
         corners: .Capsule,
     })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xfafafau32, 1.0)),
+        border_w: 1.0,
+        border: .Some(if enabled && (db > 0.05 || db < -0.05) { p.accent.with_alpha(0.55) } else { p.border }),
+        corners: .Circle,
+        shadow_blur: 5.0,
+        shadow_dy: 1.5,
+        shadow_alpha: 0.45,
+    })
     let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
 
-    v.stack(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: fader_h } }, |mut v| {
+    v.stack(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: fader_h } }, |mut v| {
+        // Slim 4pt background rail
         v.col("rail_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
             v.decorative()
-            v.col("rail", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fill, style: track_st }, |mut v| {
-                if empty_h > 0.5 {
-                    v.spacer("top", .Fill, .Fixed { pt: empty_h })
-                }
-                if fill_h > 0.5 {
-                    v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: fill_h }, style: fill_st })
-                }
-            })
+            v.rect("rail", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: rail_st })
         })
+
+        // Center-zero accent fill bar
+        if fill_h > 1.0 {
+            v.col("fill_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                v.decorative()
+                if fill_top > 0.5 {
+                    v.spacer("ft", .Fixed { pt: 1.0 }, .Fixed { pt: fill_top })
+                }
+                v.rect("fill", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: fill_h }, style: fill_st })
+            })
+        }
+
+        // Crisp 14pt circular thumb knob
+        v.col("knob_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            if knob_top > 0.5 {
+                v.spacer("kt", .Fixed { pt: 1.0 }, .Fixed { pt: knob_top })
+            }
+            v.rect("knob", ui.Box { w: .Fixed { pt: knob_d }, h: .Fixed { pt: knob_d }, style: knob_st })
+        })
+
+        // Interactive vertical drag target (snaps cleanly to 0.0 dB near center)
         v.col("hit", ui.Box { w: .Fill, h: .Fill, style: hit_st }, |mut v| {
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                 if ev.kind is .Cancel { return .None }
-                let val = round_half_db((1.0 - ev.ratio_y().to_f64()) * 24.0 - 12.0)
-                .Some(on_db(val))
+                let raw = (1.0 - ev.ratio_y().to_f64()) * 24.0 - 12.0
+                let snapped = if raw > -0.35 && raw < 0.35 { 0.0 } else { round_half_db(raw) }
+                .Some(on_db(snapped))
             })
         })
     })
@@ -347,22 +457,47 @@ priv fn format_db(db: f64) -> str {
 
 priv fn draw_theme_picker_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let card_st = v.style(st_modal_card(p))
-    let dark_st = v.style(st_chip(p, s.settings.mode is .Dark))
-    let light_st = v.style(st_chip(p, s.settings.mode is .Light))
-    let sub_st = v.style(st_text_secondary(p, font_small()))
+    let seg_wrap_st = v.style(ui.Style {
+        bg: .Some(p.bg_app),
+        border_w: 1.0,
+        border: .Some(p.border_subtle),
+        radius: 8.0,
+        pad: ui.Insets.all(3.0),
+    })
+    let seg_active_st = v.style(ui.Style {
+        bg: .Some(p.bg_card_hover),
+        color: .Some(p.text_primary),
+        font: font_small_medium(),
+        radius: 6.0,
+        pad: ui.Insets.xy(14.0, 4.0),
+    })
+    let seg_idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.bg_card),
+        color: .Some(p.text_muted),
+        hover_color: .Some(p.text_primary),
+        font: font_small(),
+        radius: 6.0,
+        pad: ui.Insets.xy(14.0, 4.0),
+    })
+    let sub_st = v.style(st_text_muted(p, font_small()))
+    let div_st = v.style(st_divider(p))
 
-    v.col("theme_modal", ui.Box { w: .Fixed { pt: 440.0 }, max_h: 540.0, gap: 12.0, style: card_st }, |mut v| {
-        draw_modal_header(mut v, "Appearance & Themes", p)
+    v.col("theme_modal", ui.Box { w: .Fixed { pt: 420.0 }, max_h: 540.0, gap: 12.0, style: card_st }, |mut v| {
+        draw_modal_header(mut v, "Appearance", p)
 
-        // Dark / Light toggle
-        v.row("mode_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            v.text("lbl", "Mode:", sub_st)
-            v.button_styled("dark", "Dark", dark_st, Msg.SetThemeMode(muzak_core.ThemeMode.Dark))
-            v.button_styled("light", "Light", light_st, Msg.SetThemeMode(muzak_core.ThemeMode.Light))
+        v.row("mode_row", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+            v.text("lbl", "Theme mode", sub_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            v.row("seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: seg_wrap_st }, |mut v| {
+                v.button_styled("dark", "Dark", if s.settings.mode is .Dark { seg_active_st } else { seg_idle_st }, Msg.SetThemeMode(muzak_core.ThemeMode.Dark))
+                v.button_styled("light", "Light", if s.settings.mode is .Light { seg_active_st } else { seg_idle_st }, Msg.SetThemeMode(muzak_core.ThemeMode.Light))
+            })
         })
 
-        // Scrollable theme list
-        v.scroll("theme_list", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 6.0 }, |mut v| {
+        v.rect("th_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.scroll("theme_list", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 3.0 }, |mut v| {
             let i: u64 = 0u64
             while i < s.themes.len() {
                 let th = s.themes[i]
@@ -372,23 +507,22 @@ priv fn draw_theme_picker_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) 
                     .Light => th.light,
                 }
                 let row_st = v.style(st_row(p, active))
-                let name_st = v.style(if active { st_text_accent(p, font_body_semibold()) } else { st_text_primary(p, font_body_medium()) })
-                let sw_bg = v.style(ui.Style { bg: .Some(rgb_to_color(tc.bg_stage, 1.0)), border_w: 1.0, border: .Some(p.border), corners: .Circle })
+                let name_st = v.style(if active { st_text_primary(p, font_body_semibold()) } else { st_text_secondary(p, font_body()) })
+                let sw_app = v.style(ui.Style { bg: .Some(rgb_to_color(tc.bg_app, 1.0)), border_w: 1.0, border: .Some(p.border), corners: .Circle })
+                let sw_stage = v.style(ui.Style { bg: .Some(rgb_to_color(tc.bg_stage, 1.0)), border_w: 1.0, border: .Some(p.border), corners: .Circle })
                 let sw_acc = v.style(ui.Style { bg: .Some(rgb_to_color(tc.accent, 1.0)), corners: .Circle })
-                let sw_txt = v.style(ui.Style { bg: .Some(rgb_to_color(tc.text_primary, 1.0)), corners: .Circle })
 
-                v.row_at("th_row", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+                v.row_at("th_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 10.0, align: .Center, style: row_st }, |mut v| {
                     v.on_click(Msg.SelectTheme(th.id.clone()))
                     v.row("swatches", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                        v.rect("s1", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: sw_bg })
-                        v.rect("s2", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: sw_acc })
-                        v.rect("s3", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: sw_txt })
+                        v.rect("s1", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_app })
+                        v.rect("s2", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_stage })
+                        v.rect("s3", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_acc })
                     })
                     v.text("name", th.name, name_st)
                     v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
                     if active {
-                        let chk_st = v.style(st_badge_accent(p))
-                        v.text("chk", "Active", chk_st)
+                        draw_icon(mut v, "chk", IconKind.Check, 14.0, p.accent)
                     }
                 })
                 i += 1u64
@@ -401,7 +535,7 @@ priv fn draw_theme_picker_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) 
 
 priv fn draw_create_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let card_st = v.style(st_modal_card(p))
-    let lbl_st = v.style(st_text_secondary(p, font_small_medium()))
+    let lbl_st = v.style(st_text_muted(p, font_small_medium()))
     let input_st = v.style(st_input(p))
     let pri_st = v.style(st_btn_primary(p))
     let sec_st = v.style(st_btn_secondary(p))
@@ -418,7 +552,7 @@ priv fn draw_create_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
             v.text("lbl", "Title", lbl_st)
             v.field(
                 "pl_title",
-                "My awesome playlist",
+                "Playlist name",
                 s.create_pl_title,
                 ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: input_st },
                 |move t: str| -> Msg { Msg.SetCreatePlaylistTitle(move t) },
@@ -458,7 +592,7 @@ priv fn draw_create_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
 
         v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 6.0 } }, |mut v| {
             v.button_styled("cancel", "Cancel", sec_st, Msg.CloseModal)
-            v.button_styled("submit", if s.create_pl_submitting { "Creating..." } else { "Create Playlist" }, pri_st, Msg.SubmitCreatePlaylist)
+            v.button_styled("submit", if s.create_pl_submitting { "Creating..." } else { "Create" }, pri_st, Msg.SubmitCreatePlaylist)
         })
     })
 }
@@ -467,8 +601,8 @@ priv fn draw_create_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
 
 priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let card_st = v.style(st_modal_card(p))
-    let sub_st = v.style(st_text_secondary(p, font_small()))
-    let title_st = v.style(st_text_primary(p, font_body_semibold()))
+    let sub_st = v.style(st_text_muted(p, font_small()))
+    let title_st = v.style(st_text_primary(p, font_body_medium()))
     let pri_st = v.style(st_btn_primary(p))
 
     v.col("add_pl_modal", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 12.0, style: card_st }, |mut v| {
@@ -488,7 +622,7 @@ priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
         if s.library.playlists.is_empty() {
             v.text("empty", "No playlists found in your library.", sub_st)
         } else {
-            v.scroll("pl_pick_list", ui.Box { w: .Fill, h: .Fixed { pt: 240.0 }, gap: 4.0 }, |mut v| {
+            v.scroll("pl_pick_list", ui.Box { w: .Fill, h: .Fixed { pt: 240.0 }, gap: 3.0 }, |mut v| {
                 let i: u64 = 0u64
                 while i < s.library.playlists.len() {
                     let pl = s.library.playlists[i]
@@ -497,7 +631,7 @@ priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
                         .None => pl.browse_id.clone(),
                     }
                     let row_st = v.style(st_row(p, false))
-                    v.row_at("pl_opt", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+                    v.row_at("pl_opt", i, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, style: row_st }, |mut v| {
                         v.on_click(Msg.ConfirmAddToPlaylist { playlist_id: pid, playlist_title: pl.title.clone() })
                         draw_cover_art(mut v, "art", 30.0, 5.0, pl.thumbnail_url, pl.title, s, p)
                         v.text("name", truncate_text(pl.title, 32u64), title_st)
@@ -507,7 +641,7 @@ priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
             })
         }
 
-        v.button_styled("new_with", "+ Create New Playlist", pri_st, Msg.OpenCreatePlaylist { seed: s.add_to_pl_track.clone() })
+        v.button_styled("new_with", "Create New Playlist", pri_st, Msg.OpenCreatePlaylist { seed: s.add_to_pl_track.clone() })
     })
 }
 
@@ -516,27 +650,29 @@ priv fn draw_add_to_playlist_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalett
 priv fn draw_context_menu_modal(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let card_st = v.style(st_modal_card(p))
     let title_st = v.style(st_text_primary(p, font_body_semibold()))
-    let sub_st = v.style(st_text_secondary(p, font_small()))
+    let sub_st = v.style(st_text_muted(p, font_caption()))
+    let div_st = v.style(st_divider(p))
     let item_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
         hover_bg: .Some(p.bg_card_hover),
         pressed_bg: .Some(p.bg_card_hover),
         color: .Some(p.text_primary),
-        font: font_body_medium(),
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 9.0),
+        font: font_body(),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 8.0),
     })
 
-    v.col("ctx_modal", ui.Box { w: .Fixed { pt: 320.0 }, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
+    v.col("ctx_modal", ui.Box { w: .Fixed { pt: 310.0 }, h: .Hug, gap: 4.0, style: card_st }, |mut v| {
         if s.context_track is .Some(tr) {
             let is_liked = tr.is_liked || s.is_track_liked(tr.video_id)
-            v.row("ctx_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { bottom: 8.0 } }, |mut v| {
+            v.row("ctx_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { bottom: 6.0 } }, |mut v| {
                 draw_cover_art(mut v, "art", 38.0, 6.0, tr.thumbnail_url, tr.title, s, p)
-                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
                     v.text("t", truncate_text(tr.title, 26u64), title_st)
                     v.text("a", truncate_text(tr.artist, 26u64), sub_st)
                 })
             })
+            v.rect("ctx_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
             v.button_box("play_now", "Play Now", .Fill, .Hug, item_st, Msg.PlayTrack(tr.clone()))
             v.button_box("play_next", "Play Next", .Fill, .Hug, item_st, Msg.PlayNext(tr.clone()))
             v.button_box("add_q", "Add to Queue", .Fill, .Hug, item_st, Msg.AddToQueue(tr.clone()))
@@ -571,16 +707,15 @@ pub fn draw_toast(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
     let toast_st = v.style(ui.Style {
         bg: .Some(p.bg_player),
         border_w: 1.0,
-        border: .Some(stripe_col.with_alpha(0.6)),
+        border: .Some(p.border),
         radius: 10.0,
-        pad: ui.Insets.xy(14.0, 10.0),
-        shadow_blur: 16.0,
-        shadow_dy: 4.0,
-        shadow_alpha: 0.35,
+        pad: ui.Insets.xy(12.0, 9.0),
+        shadow_blur: 18.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.42,
     })
     let dot_st = v.style(ui.Style { bg: .Some(stripe_col), corners: .Circle })
     let msg_st = v.style(st_text_primary(p, font_small_medium()))
-    let dismiss_st = v.style(st_btn_ghost(p))
 
     v.col(
         "toast_layer",
@@ -589,14 +724,14 @@ pub fn draw_toast(s: AppState, mut v: ui.View<Msg>, p: UiPalette) {
             h: .Fill,
             align: .End,
             justify: .Start,
-            pad: ui.Insets { left: 16.0, top: 58.0, right: 20.0, bottom: 16.0 },
+            pad: ui.Insets { left: 16.0, top: 54.0, right: 18.0, bottom: 16.0 },
             style: wrap_st,
         },
         |mut v| {
-            v.row("toast_card", ui.Box { w: .Hug, max_w: 380.0, h: .Hug, gap: 10.0, align: .Center, style: toast_st }, |mut v| {
-                v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+            v.row("toast_card", ui.Box { w: .Hug, max_w: 380.0, h: .Hug, gap: 9.0, align: .Center, style: toast_st }, |mut v| {
+                v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
                 v.text("msg", s.toast.message, msg_st)
-                v.button_styled("x", "x", dismiss_st, Msg.DismissToast)
+                draw_icon_btn(mut v, "x", IconKind.Close, 20.0, 11.0, p.text_muted, false, false, Msg.DismissToast, p)
             })
         },
     )

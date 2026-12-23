@@ -1,5 +1,11 @@
 namespace muzak;
 
+// Rune/OpenCode V5 design tokens & elevation hierarchy:
+//   Layer 0 (bg_app):    Seamless deep window chrome + sidebar
+//   Layer 1 (bg_stage):  Raised rounded stage card inset 8pt from window edges
+//   Layer 2 (bg_player): Floating player capsule with crisp rim & raised drop shadow
+//   Layer 3 (modals):    Deep scrim + elevated dialog cards
+
 @derive(Copy, Eq)
 pub struct UiPalette {
     pub bg_app: ui.Color,
@@ -18,11 +24,15 @@ pub struct UiPalette {
     pub accent_hover: ui.Color,
     pub accent_soft: ui.Color,
     pub accent_text: ui.Color,
+    pub contrast_bg: ui.Color,
+    pub contrast_hover: ui.Color,
+    pub contrast_ink: ui.Color,
     pub danger: ui.Color,
     pub danger_soft: ui.Color,
     pub success: ui.Color,
     pub success_soft: ui.Color,
     pub backdrop: ui.Color,
+    pub rim_light: ui.Color,
     pub is_dark: bool,
 }
 
@@ -35,13 +45,15 @@ pub fn palette_from(tc: muzak_core.ThemeColors, mode: muzak_core.ThemeMode) -> U
     let accent = rgb_to_color(tc.accent, 1.0)
     let danger = rgb_to_color(tc.danger, 1.0)
     let success = rgb_to_color(tc.success, 1.0)
+    let bg_app = rgb_to_color(tc.bg_app, 1.0)
     UiPalette {
-        bg_app: rgb_to_color(tc.bg_app, 1.0),
+        bg_app,
         bg_stage: rgb_to_color(tc.bg_stage, 1.0),
-        bg_sidebar: rgb_to_color(tc.bg_sidebar, 1.0),
+        // Layer 0: sidebar shares the exact deep surface as top chrome (no seam!)
+        bg_sidebar: bg_app,
         bg_card: rgb_to_color(tc.bg_card, 1.0),
         bg_card_hover: rgb_to_color(tc.bg_card_hover, 1.0),
-        bg_player: rgb_to_color(tc.bg_player, 0.96),
+        bg_player: rgb_to_color(if tc.bg_player == tc.bg_stage { tc.bg_card } else { tc.bg_player }, 1.0),
         bg_input: rgb_to_color(tc.bg_input, 1.0),
         border: rgb_to_color(tc.border, 1.0),
         border_subtle: rgb_to_color(tc.border_subtle, 1.0),
@@ -50,13 +62,22 @@ pub fn palette_from(tc: muzak_core.ThemeColors, mode: muzak_core.ThemeMode) -> U
         text_muted: rgb_to_color(tc.text_muted, 1.0),
         accent,
         accent_hover: rgb_to_color(tc.accent_hover, 1.0),
-        accent_soft: accent.with_alpha(if is_dark { 0.18 } else { 0.14 }),
+        accent_soft: accent.with_alpha(if is_dark { 0.16 } else { 0.12 }),
         accent_text: rgb_to_color(tc.accent_text, 1.0),
+        // High-contrast circular Play/Pause & primary pill button (like Rune's `bg_icon_button_contrast`)
+        contrast_bg: if is_dark { ui.Color.from_rgb(0xededf0u32, 1.0) } else { ui.Color.from_rgb(0x171719u32, 1.0) },
+        contrast_hover: if is_dark { ui.Color.from_rgb(0xffffffu32, 1.0) } else { ui.Color.from_rgb(0x2a2a2eu32, 1.0) },
+        contrast_ink: if is_dark { ui.Color.from_rgb(0x141416u32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) },
         danger,
-        danger_soft: danger.with_alpha(0.18),
+        danger_soft: danger.with_alpha(0.16),
         success,
-        success_soft: success.with_alpha(0.18),
-        backdrop: ui.Color.from_rgb(0x000000u32, if is_dark { 0.62 } else { 0.42 }),
+        success_soft: success.with_alpha(0.16),
+        backdrop: ui.Color.from_rgb(0x000000u32, if is_dark { 0.64 } else { 0.38 }),
+        rim_light: if is_dark {
+            ui.Color.from_rgb(0xffffffu32, 0.065)
+        } else {
+            ui.Color.from_rgb(0x000000u32, 0.08)
+        },
         is_dark,
     }
 }
@@ -68,11 +89,11 @@ pub fn ui_tokens_theme(mode: muzak_core.ThemeMode) -> ui.tokens.Theme {
     }
 }
 
-// --- Typography ---
+// --- Typography (matching Rune's `ty::DISPLAY`, `ty::HEADING`, `k.ty.ui_medium`, `ty::mono_time`) ---
 
-pub fn font_display() -> ui.Font { ui.Font.sized(24.0, ui.FACE_BOLD) }
-pub fn font_title() -> ui.Font { ui.Font.sized(19.0, ui.FACE_BOLD) }
-pub fn font_section() -> ui.Font { ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }
+pub fn font_display() -> ui.Font { ui.Font.sized(26.0, ui.FACE_BOLD) }
+pub fn font_title() -> ui.Font { ui.Font.sized(18.0, ui.FACE_BOLD) }
+pub fn font_section() -> ui.Font { ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }
 pub fn font_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
 pub fn font_body_medium() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
 pub fn font_body_semibold() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
@@ -92,7 +113,7 @@ pub fn st_app_bg(p: UiPalette) -> ui.Style {
 pub fn st_sidebar(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_sidebar),
-        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 10.0 },
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 8.0 },
     }
 }
 
@@ -100,16 +121,19 @@ pub fn st_stage(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_stage),
         border_w: 1.0,
-        border: .Some(p.border_subtle),
+        border: .Some(p.rim_light),
         radius: 12.0,
         clip_children: true,
+        shadow_blur: 14.0,
+        shadow_dy: 3.0,
+        shadow_alpha: if p.is_dark { 0.34 } else { 0.08 },
     }
 }
 
 pub fn st_topbar(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_app),
-        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 },
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 },
     }
 }
 
@@ -127,6 +151,17 @@ pub fn st_card(p: UiPalette) -> ui.Style {
     }
 }
 
+/// Borderless Rune shelf card (subtle hover wash only, artwork carries the visual weight)
+pub fn st_shelf_card(p: UiPalette) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.bg_card.with_alpha(0.75)),
+        pressed_bg: .Some(p.bg_card_hover),
+        radius: 10.0,
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 8.0 },
+    }
+}
+
 pub fn st_card_static(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_card),
@@ -140,21 +175,21 @@ pub fn st_card_static(p: UiPalette) -> ui.Style {
 pub fn st_row(p: UiPalette, active: bool) -> ui.Style {
     if active {
         ui.Style {
-            bg: .Some(p.accent_soft),
-            hover_bg: .Some(p.accent_soft),
-            pressed_bg: .Some(p.accent_soft),
+            bg: .Some(p.bg_card.with_alpha(0.9)),
+            hover_bg: .Some(p.bg_card_hover),
+            pressed_bg: .Some(p.bg_card_hover),
             border_w: 1.0,
             border: .Some(p.accent.with_alpha(0.35)),
             radius: 8.0,
-            pad: ui.Insets.xy(10.0, 7.0),
+            pad: ui.Insets.xy(10.0, 6.0),
         }
     } else {
         ui.Style {
             bg: .Some(ui.Color.clear()),
-            hover_bg: .Some(p.bg_card),
+            hover_bg: .Some(p.bg_card.with_alpha(0.8)),
             pressed_bg: .Some(p.bg_card_hover),
             radius: 8.0,
-            pad: ui.Insets.xy(10.0, 7.0),
+            pad: ui.Insets.xy(10.0, 6.0),
         }
     }
 }
@@ -162,24 +197,24 @@ pub fn st_row(p: UiPalette, active: bool) -> ui.Style {
 pub fn st_nav_item(p: UiPalette, active: bool) -> ui.Style {
     if active {
         ui.Style {
-            bg: .Some(p.bg_card_hover),
+            bg: .Some(p.bg_card_hover.with_alpha(0.85)),
             hover_bg: .Some(p.bg_card_hover),
             pressed_bg: .Some(p.bg_card_hover),
             color: .Some(p.text_primary),
-            font: font_body_semibold(),
-            radius: 8.0,
-            pad: ui.Insets.xy(10.0, 7.0),
+            font: font_body_medium(),
+            radius: 7.0,
+            pad: ui.Insets.xy(10.0, 0.0),
         }
     } else {
         ui.Style {
             bg: .Some(ui.Color.clear()),
-            hover_bg: .Some(p.bg_card),
+            hover_bg: .Some(p.bg_card.with_alpha(0.75)),
             pressed_bg: .Some(p.bg_card_hover),
             color: .Some(p.text_secondary),
             hover_color: .Some(p.text_primary),
-            font: font_body_medium(),
-            radius: 8.0,
-            pad: ui.Insets.xy(10.0, 7.0),
+            font: font_body(),
+            radius: 7.0,
+            pad: ui.Insets.xy(10.0, 0.0),
         }
     }
 }
@@ -210,24 +245,38 @@ pub fn st_text_accent(p: UiPalette, font: ui.Font) -> ui.Style {
 
 pub fn st_btn_primary(p: UiPalette) -> ui.Style {
     ui.Style {
+        bg: .Some(p.contrast_bg),
+        hover_bg: .Some(p.contrast_hover),
+        pressed_bg: .Some(p.contrast_bg),
+        color: .Some(p.contrast_ink),
+        font: font_small_semibold(),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    }
+}
+
+pub fn st_btn_accent(p: UiPalette) -> ui.Style {
+    ui.Style {
         bg: .Some(p.accent),
         hover_bg: .Some(p.accent_hover),
         pressed_bg: .Some(p.accent),
         color: .Some(p.accent_text),
         font: font_small_semibold(),
         radius: 8.0,
-        pad: ui.Insets.xy(14.0, 7.0),
+        pad: ui.Insets.xy(14.0, 6.0),
     }
 }
 
 pub fn st_btn_play_circle(p: UiPalette) -> ui.Style {
     ui.Style {
-        bg: .Some(p.accent),
-        hover_bg: .Some(p.accent_hover),
-        pressed_bg: .Some(p.accent),
-        color: .Some(p.accent_text),
-        font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
+        bg: .Some(p.contrast_bg),
+        hover_bg: .Some(p.contrast_hover),
+        pressed_bg: .Some(p.contrast_bg),
+        color: .Some(p.contrast_ink),
         corners: .Circle,
+        shadow_blur: 8.0,
+        shadow_dy: 2.0,
+        shadow_alpha: if p.is_dark { 0.35 } else { 0.14 },
         pad: ui.Insets.zero(),
     }
 }
@@ -241,21 +290,21 @@ pub fn st_btn_secondary(p: UiPalette) -> ui.Style {
         border: .Some(p.border),
         color: .Some(p.text_primary),
         font: font_small_medium(),
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 6.0),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 5.0),
     }
 }
 
 pub fn st_btn_ghost(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(p.bg_card),
+        hover_bg: .Some(p.bg_card_hover.with_alpha(0.7)),
         pressed_bg: .Some(p.bg_card_hover),
         color: .Some(p.text_secondary),
         hover_color: .Some(p.text_primary),
         font: font_small_medium(),
-        radius: 7.0,
-        pad: ui.Insets.xy(8.0, 5.0),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
     }
 }
 
@@ -266,22 +315,22 @@ pub fn st_btn_icon(p: UiPalette, active: bool) -> ui.Style {
             hover_bg: .Some(p.accent_soft),
             pressed_bg: .Some(p.accent_soft),
             border_w: 1.0,
-            border: .Some(p.accent.with_alpha(0.4)),
+            border: .Some(p.accent.with_alpha(0.35)),
             color: .Some(p.accent),
             font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center),
-            radius: 7.0,
-            pad: ui.Insets.xy(8.0, 5.0),
+            radius: 6.0,
+            pad: ui.Insets.xy(7.0, 4.0),
         }
     } else {
         ui.Style {
             bg: .Some(ui.Color.clear()),
-            hover_bg: .Some(p.bg_card),
+            hover_bg: .Some(p.bg_card_hover.with_alpha(0.7)),
             pressed_bg: .Some(p.bg_card_hover),
             color: .Some(p.text_secondary),
             hover_color: .Some(p.text_primary),
             font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
-            radius: 7.0,
-            pad: ui.Insets.xy(8.0, 5.0),
+            radius: 6.0,
+            pad: ui.Insets.xy(7.0, 4.0),
         }
     }
 }
@@ -296,34 +345,36 @@ pub fn st_btn_danger(p: UiPalette) -> ui.Style {
         color: .Some(p.danger),
         hover_color: .Some(p.accent_text),
         font: font_small_semibold(),
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 6.0),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 5.0),
     }
 }
 
 pub fn st_chip(p: UiPalette, active: bool) -> ui.Style {
     if active {
         ui.Style {
-            bg: .Some(p.accent),
-            hover_bg: .Some(p.accent_hover),
-            pressed_bg: .Some(p.accent),
-            color: .Some(p.accent_text),
-            font: font_small_semibold(),
+            bg: .Some(p.accent_soft),
+            hover_bg: .Some(p.accent_soft),
+            pressed_bg: .Some(p.accent_soft),
+            border_w: 1.0,
+            border: .Some(p.accent),
+            color: .Some(p.accent),
+            font: font_small_medium(),
             corners: .Capsule,
-            pad: ui.Insets.xy(12.0, 5.0),
+            pad: ui.Insets.xy(11.0, 4.0),
         }
     } else {
         ui.Style {
-            bg: .Some(p.bg_card),
+            bg: .Some(p.bg_stage),
             hover_bg: .Some(p.bg_card_hover),
             pressed_bg: .Some(p.bg_card_hover),
             border_w: 1.0,
-            border: .Some(p.border_subtle),
+            border: .Some(p.border),
             color: .Some(p.text_secondary),
             hover_color: .Some(p.text_primary),
-            font: font_small_medium(),
+            font: font_small(),
             corners: .Capsule,
-            pad: ui.Insets.xy(12.0, 5.0),
+            pad: ui.Insets.xy(11.0, 4.0),
         }
     }
 }
@@ -332,11 +383,11 @@ pub fn st_badge(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_card_hover),
         border_w: 1.0,
-        border: .Some(p.border),
+        border: .Some(p.border_subtle),
         color: .Some(p.text_secondary),
         font: font_mono_caption(),
-        corners: .Capsule,
-        pad: ui.Insets.xy(7.0, 2.0),
+        radius: 5.0,
+        pad: ui.Insets.xy(6.0, 2.0),
     }
 }
 
@@ -344,12 +395,49 @@ pub fn st_badge_accent(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.accent_soft),
         border_w: 1.0,
-        border: .Some(p.accent.with_alpha(0.4)),
+        border: .Some(p.accent.with_alpha(0.35)),
         color: .Some(p.accent),
-        font: font_mono_caption(),
-        corners: .Capsule,
+        font: font_caption(),
+        radius: 5.0,
         pad: ui.Insets.xy(7.0, 2.0),
     }
+}
+
+pub fn st_keybind(p: UiPalette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg_card_hover.with_alpha(0.8)),
+        border_w: 1.0,
+        border: .Some(p.border_subtle),
+        color: .Some(p.text_muted),
+        font: font_mono_caption(),
+        radius: 4.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+    }
+}
+
+/// Real pill-boxed badge (Blood `v.text` paints glyphs only; wrapping in `v.row` renders fill/border/radius).
+pub fn draw_badge(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
+    let box_st = v.style(st_badge(p))
+    let txt_st = v.style(st_text_secondary(p, font_mono_caption()))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }, |mut v| {
+        v.text("t", label, txt_st)
+    })
+}
+
+pub fn draw_badge_accent(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
+    let box_st = v.style(st_badge_accent(p))
+    let txt_st = v.style(st_text_accent(p, font_caption()))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }, |mut v| {
+        v.text("t", label, txt_st)
+    })
+}
+
+pub fn draw_keybind(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
+    let box_st = v.style(st_keybind(p))
+    let txt_st = v.style(st_text_muted(p, font_mono_caption()))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }, |mut v| {
+        v.text("t", label, txt_st)
+    })
 }
 
 pub fn st_input(p: UiPalette) -> ui.Style {
@@ -358,7 +446,7 @@ pub fn st_input(p: UiPalette) -> ui.Style {
         hover_bg: .Some(p.bg_card_hover),
         border_w: 1.0,
         border: .Some(p.border),
-        hover_border: .Some(p.accent.with_alpha(0.6)),
+        hover_border: .Some(p.border),
         color: .Some(p.text_primary),
         caret_ink: .Some(p.accent),
         font: font_body(),
@@ -367,18 +455,28 @@ pub fn st_input(p: UiPalette) -> ui.Style {
     }
 }
 
-// --- Player Capsule & Overlays ---
+pub fn st_input_plain(p: UiPalette) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: font_small(),
+        pad: ui.Insets.xy(4.0, 4.0),
+    }
+}
+
+// --- Player Capsule & Overlays (Rune V5 concentric 4pt art + 8pt pad = 12pt radius) ---
 
 pub fn st_player_capsule(p: UiPalette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg_player),
         border_w: 1.0,
-        border: .Some(p.border),
-        radius: 14.0,
-        pad: ui.Insets.xy(12.0, 9.0),
-        shadow_blur: 20.0,
+        border: .Some(p.rim_light),
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        shadow_blur: 22.0,
         shadow_dy: 6.0,
-        shadow_alpha: if p.is_dark { 0.45 } else { 0.16 },
+        shadow_alpha: if p.is_dark { 0.48 } else { 0.16 },
     }
 }
 
@@ -397,9 +495,9 @@ pub fn st_modal_card(p: UiPalette) -> ui.Style {
         border: .Some(p.border),
         radius: 14.0,
         pad: ui.Insets.all(18.0),
-        shadow_blur: 28.0,
-        shadow_dy: 10.0,
-        shadow_alpha: if p.is_dark { 0.55 } else { 0.22 },
+        shadow_blur: 32.0,
+        shadow_dy: 12.0,
+        shadow_alpha: if p.is_dark { 0.6 } else { 0.22 },
         clip_children: true,
     }
 }
@@ -408,23 +506,7 @@ pub fn st_divider(p: UiPalette) -> ui.Style {
     ui.Style { bg: .Some(p.border_subtle) }
 }
 
-// --- Monogram Artwork Fallback ---
-
-pub fn monogram_color(seed: str) -> ui.Color {
-    let h = seed.hash()
-    let idx = h % 8u64
-    let rgb = match idx {
-        0u64 => 0x7c3aedu32,
-        1u64 => 0xe11d48u32,
-        2u64 => 0x0284c7u32,
-        3u64 => 0x059669u32,
-        4u64 => 0xd97706u32,
-        5u64 => 0xdb2777u32,
-        6u64 => 0x4f46e5u32,
-        _ => 0x0d9488u32,
-    }
-    ui.Color.from_rgb(rgb, 1.0)
-}
+// --- Helpers & Artwork (Rune-style dark recessed placeholder with subtle Music Note icon) ---
 
 pub fn monogram_letter(title: str) -> str {
     let n = title.len()
@@ -462,7 +544,20 @@ pub fn draw_cover_art(
     size: f32,
     radius: f32,
     url: Option<str>,
-    title: str,
+    _title: str,
+    s: AppState,
+    p: UiPalette,
+) {
+    draw_cover_art_elevated(mut v, key, size, radius, url, false, s, p)
+}
+
+pub fn draw_cover_art_elevated(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    radius: f32,
+    url: Option<str>,
+    elevated: bool,
     s: AppState,
     p: UiPalette,
 ) {
@@ -470,33 +565,35 @@ pub fn draw_cover_art(
         .Some(u) => s.lookup_artwork(u),
         .None => ui.ImageId.none(),
     }
+    let sh_blur = if elevated { 14.0 } else { 0.0 }
+    let sh_dy = if elevated { 4.0 } else { 0.0 }
+    let sh_alpha = if elevated {
+        if p.is_dark { 0.36 } else { 0.14 }
+    } else {
+        0.0
+    }
     if !img_id.is_none() {
         let st = v.style(ui.Style {
             radius,
             clip_children: true,
             border_w: 1.0,
-            border: .Some(p.border_subtle),
+            border: .Some(p.rim_light),
+            shadow_blur: sh_blur,
+            shadow_dy: sh_dy,
+            shadow_alpha: sh_alpha,
         })
         v.image_styled(key, ui.Size { w: size, h: size }, img_id, st)
     } else {
-        let bg = monogram_color(title)
         let tile_st = v.style(ui.Style {
-            bg: .Some(bg),
+            bg: .Some(p.bg_card),
             radius,
             border_w: 1.0,
-            border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12)),
+            border: .Some(p.border_subtle),
+            shadow_blur: sh_blur,
+            shadow_dy: sh_dy,
+            shadow_alpha: sh_alpha,
         })
-        let font_sz = if size >= 110.0 {
-            38.0
-        } else if size >= 60.0 {
-            24.0
-        } else {
-            16.0
-        }
-        let txt_st = v.style(ui.Style {
-            color: .Some(ui.Color.from_rgb(0xffffffu32, 0.92)),
-            font: ui.Font.aligned(font_sz, ui.FACE_BOLD, .Center),
-        })
+        let icon_sz = clamp_f32(size * 0.34, 14.0, 34.0)
         v.col(
             key,
             ui.Box {
@@ -507,8 +604,12 @@ pub fn draw_cover_art(
                 style: tile_st,
             },
             |mut v| {
-                v.text("glyph", monogram_letter(title), txt_st)
+                draw_icon(mut v, "note", IconKind.Music, icon_sz, p.text_muted.with_alpha(0.55))
             },
         )
     }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
 }

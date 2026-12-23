@@ -258,6 +258,115 @@ priv fn run_desktop() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std
     exit_code
 }
 
+priv fn step_demo_frames(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    mut st: AppState,
+) needs { ui.WindowHost } {
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let _ = r.next(
+            mut st,
+            |s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
+                let spec = ui.app.WindowSpec {
+                    kind: ui.app.WindowKind.Standard {
+                        initial_size: ui.app.Size { w: 1240.0, h: 800.0 },
+                        min: .Some(ui.app.Size { w: 760.0, h: 520.0 }),
+                    },
+                    theme: ui_tokens_theme(s.settings.mode),
+                }
+                sh.window_with(ui.app.MAIN, "Muzak", spec)
+            },
+            |_wid: ui.app.Main, s: AppState, mut v: ui.View<Msg>| { draw_app(s, mut v) },
+            |mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>| { s.update(move msg) },
+        )
+        r.invalidate_all()
+        k += 1u64
+    }
+}
+
+priv fn render_demo_screenshots(out_dir: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
+    let themes = muzak_core.load_themes()
+    let settings = muzak_core.AppSettings {}
+    let auth = Option<muzak_core.AuthCredentials>.Some(muzak_core.AuthCredentials {
+        cookie: "SAPISID=demo",
+        account_name: .Some("Alex Rivera"),
+        account_email: .Some("alex@example.com"),
+    })
+    let state = AppState.init(auth, settings, themes)
+    let tracks: Vec<muzak_core.Track> = [
+        muzak_core.Track { video_id: "d1", title: "Instant Crush (feat. Julian Casablancas)", artist: "Daft Punk", album: .Some("Random Access Memories"), duration_text: .Some("5:37"), duration_secs: .Some(337.0), is_liked: true },
+        muzak_core.Track { video_id: "d2", title: "Midnight City", artist: "M83", album: .Some("Hurry Up, We're Dreaming"), duration_text: .Some("4:03"), duration_secs: .Some(243.0) },
+        muzak_core.Track { video_id: "d3", title: "Let It Happen", artist: "Tame Impala", album: .Some("Currents"), duration_text: .Some("7:46"), duration_secs: .Some(466.0) },
+        muzak_core.Track { video_id: "d4", title: "Redbone", artist: "Childish Gambino", album: .Some("Awaken, My Love!"), duration_text: .Some("5:26"), duration_secs: .Some(326.0) },
+        muzak_core.Track { video_id: "d5", title: "Feather (feat. Cise Starr & Akin)", artist: "Nujabes", album: .Some("Modal Soul"), duration_text: .Some("2:55"), duration_secs: .Some(175.0) },
+        muzak_core.Track { video_id: "d6", title: "Pink + White", artist: "Frank Ocean", album: .Some("Blonde"), duration_text: .Some("3:04"), duration_secs: .Some(184.0) },
+        muzak_core.Track { video_id: "d7", title: "Time (You and I)", artist: "Khruangbin", album: .Some("Mordechai"), duration_text: .Some("5:42"), duration_secs: .Some(342.0) },
+        muzak_core.Track { video_id: "d8", title: "Breathe Deeper", artist: "Tame Impala", album: .Some("The Slow Rush"), duration_text: .Some("6:12"), duration_secs: .Some(372.0) },
+    ]
+    let albums: Vec<muzak_core.BrowseSummary> = [
+        muzak_core.BrowseSummary { browse_id: "a1", title: "Random Access Memories", subtitle: "Album · Daft Punk", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a2", title: "Currents", subtitle: "Album · Tame Impala", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a3", title: "Modal Soul", subtitle: "Album · Nujabes", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a4", title: "Mordechai", subtitle: "Album · Khruangbin", kind: muzak_core.BrowseKind.Album },
+        muzak_core.BrowseSummary { browse_id: "a5", title: "In Rainbows", subtitle: "Album · Radiohead", kind: muzak_core.BrowseKind.Album },
+    ]
+    let qp_items: Vec<muzak_core.ShelfItem> = []
+    let ti: u64 = 0u64
+    while ti < tracks.len() {
+        qp_items.push(muzak_core.ShelfItem.TrackItem { track: tracks[ti].clone() })
+        ti += 1u64
+    }
+    let alb_items: Vec<muzak_core.ShelfItem> = []
+    let ai: u64 = 0u64
+    while ai < albums.len() {
+        alb_items.push(muzak_core.ShelfItem.BrowseItem { summary: albums[ai].clone() })
+        ai += 1u64
+    }
+    state.home_shelves = [
+        muzak_core.HomeShelf { title: "Quick picks", items: qp_items },
+        muzak_core.HomeShelf { title: "Listen again", items: alb_items, is_grid: true },
+    ]
+    state.queue = tracks.clone()
+    state.queue_index = .Some(0u64)
+    state.liked_tracks = [tracks[0u64].clone()]
+    state.library = muzak_core.LibraryData { liked_tracks: tracks.clone(), playlists: albums.clone(), albums: albums.clone() }
+    state.playback = muzak_core.PlaybackSnapshot {
+        status: muzak_core.PlaybackStatus.Playing,
+        video_id: .Some("d1"),
+        position_secs: 142.0,
+        duration_secs: 337.0,
+        volume: 0.78,
+    }
+    state.active_artist = .Some(muzak_core.ArtistPage {
+        browse_id: "UCdaft",
+        name: "Daft Punk",
+        subscribers: "28.4M monthly audience",
+        top_songs: tracks.clone(),
+        albums: albums.clone(),
+    })
+
+    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Retina2x)
+    defer runner.close()
+
+    // 1. Home
+    step_demo_frames(mut runner, mut state)
+    let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| { let _ = sh.screenshot("${out_dir}/home.png") })
+
+    // 2. Artist
+    state.route = ViewRoute.ArtistPage { browse_id: "UCdaft", name: "Daft Punk" }
+    step_demo_frames(mut runner, mut state)
+    let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| { let _ = sh.screenshot("${out_dir}/artist.png") })
+
+    // 3. Equalizer modal over Home
+    state.route = ViewRoute.Home
+    state.settings.eq = muzak_core.eq_preset_values(muzak_core.EqPreset.Electronic)
+    state.modal = ActiveModal.Eq
+    step_demo_frames(mut runner, mut state)
+    let _ = runner.with_window(ui.app.MAIN, |mut sh: ui.Window| { let _ = sh.screenshot("${out_dir}/eq.png") })
+
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { http.Client.Host, muzak_server.UnixSock } {
         let args = std.os.args()
@@ -265,6 +374,12 @@ pub fn main() -> u8 {
         while i < args.len() {
             if args[i] == "--mcp" {
                 return muzak_server.run_mcp()
+            }
+            if args[i] == "--render-demo" && i + 1u64 < args.len() {
+                let out_dir = args[i + 1u64].clone()
+                return provide { ui.WindowHost } {
+                    render_demo_screenshots(out_dir)
+                }
             }
             i += 1u64
         }
