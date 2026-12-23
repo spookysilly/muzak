@@ -8,4 +8,12 @@ Package {
         Dep { name: "image", source: .Blood }
         Dep { name: "jsonrpc", source: .Blood }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["muzak_unix_sock_*"]
+        linux: Link {
+            c_sources: ["csrc/unix_sock_linux.c"]
+            include_dirs: ["csrc"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+        }
+    } }
 }
