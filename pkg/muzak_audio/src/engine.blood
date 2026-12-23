@@ -7,10 +7,108 @@ pub extern service LinuxProc {
     fn close(handle: u64) = "muzak_linux_proc_close";
 }
 
+@derive(Eq)
+pub enum AudioEvent {
+    StateUpdate { snapshot: muzak_core.PlaybackSnapshot },
+    TrackEnded { video_id: str },
+    Error { message: str },
+    CookiesUpdated { cookie: str },
+}
+
 pub struct AudioEngine {
     pub handle: u64 = 0u64,
+    pub snap: muzak_core.PlaybackSnapshot = muzak_core.PlaybackSnapshot {},
 }
 
 pub fn AudioEngine.new() -> AudioEngine {
-    AudioEngine { handle: 0u64 }
+    AudioEngine {}
 }
+
+pub fn AudioEngine.is_running(eng: AudioEngine) -> bool {
+    eng.handle != 0u64
+}
+
+pub fn AudioEngine.snapshot(eng: AudioEngine) -> muzak_core.PlaybackSnapshot {
+    eng.snap.clone()
+}
+
+pub fn AudioEngine.start(
+    mut _eng: AudioEngine,
+    _helper_path: str,
+    _data_dir: str,
+    _guard_js: str,
+    _controller_js: str,
+    _cookie: Option<str>,
+) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.start_default(
+    mut _eng: AudioEngine,
+    _cookie: Option<str>,
+) -> bool needs { LinuxProc, std.sys.Fs, std.sys.Env } {
+    false
+}
+
+pub fn AudioEngine.seed_cookies(mut _eng: AudioEngine, _cookie: str) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.clear_cookies(mut _eng: AudioEngine) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.prewarm(mut _eng: AudioEngine) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.prebuffer(mut _eng: AudioEngine, _video_id: str) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.load_and_play(
+    mut _eng: AudioEngine,
+    _video_id: str,
+    _title: str,
+    _artist: str,
+) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.play(mut _eng: AudioEngine) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.pause(mut _eng: AudioEngine) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.stop(mut _eng: AudioEngine) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.seek(mut _eng: AudioEngine, _position_secs: f64) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.set_volume(mut _eng: AudioEngine, _volume: f64) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.set_muted(mut _eng: AudioEngine, _muted: bool) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.set_eq(mut _eng: AudioEngine, _eq: muzak_core.EqSettings) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.open_login_window(mut _eng: AudioEngine) -> bool needs { LinuxProc } {
+    false
+}
+
+pub fn AudioEngine.poll_events(mut _eng: AudioEngine, _wait_ms: i64) -> Vec<AudioEvent> needs { LinuxProc } {
+    []
+}
+
+pub fn AudioEngine.shutdown(mut _eng: AudioEngine) needs { LinuxProc } {}

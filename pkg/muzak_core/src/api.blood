@@ -1,0 +1,225 @@
+namespace muzak_core;
+
+// Shared contract stubs — core-dev replaces this file with full implementations
+// across paths.blood, auth.blood, eq.blood, settings.blood, theme.blood, history.blood, innertube.blood,
+// preserving all public type names and function signatures below.
+
+pub fn config_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    "/tmp/youtube-rune"
+}
+
+pub fn cache_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    "/tmp/youtube-rune-cache"
+}
+
+pub fn auth_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "/tmp/youtube-rune/auth.json"
+}
+
+pub fn settings_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "/tmp/youtube-rune/settings.json"
+}
+
+pub fn history_db_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "/tmp/youtube-rune/history.db"
+}
+
+pub fn control_sock_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    "/tmp/youtube-rune/control.sock"
+}
+
+pub fn webkit_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    "/tmp/youtube-rune/webkit-linux"
+}
+
+// --- Auth ---
+
+pub fn sha1_hex(_data: [u8]) -> str {
+    ""
+}
+
+pub fn extract_cookie_value(_cookie_header: str, _name: str) -> Option<str> {
+    Option<str>.None
+}
+
+pub fn validate_cookie(_cookie_header: str) -> bool {
+    false
+}
+
+pub fn sapisidhash_header(_cookie_header: str, _origin: str, _timestamp_secs: i64) -> Option<str> {
+    Option<str>.None
+}
+
+pub fn load_auth() -> Option<AuthCredentials> needs { std.sys.Env, std.sys.Fs } {
+    Option<AuthCredentials>.None
+}
+
+pub fn save_auth(_creds: AuthCredentials) needs { std.sys.Env, std.sys.Fs } fails { CoreError } {}
+
+pub fn clear_auth() needs { std.sys.Env, std.sys.Fs } fails { CoreError } {}
+
+// --- EQ ---
+
+pub fn eq_band_freqs() -> Vec<f64> {
+    [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+}
+
+pub fn eq_band_labels() -> Vec<str> {
+    ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
+}
+
+pub fn eq_preset_values(preset: EqPreset) -> EqSettings {
+    EqSettings {
+        enabled: true,
+        preset: preset,
+        preamp_db: 0.0,
+        bands: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+pub fn eq_preset_label(preset: EqPreset) -> str {
+    match preset {
+        .Flat => "Flat",
+        .BassBoost => "Bass Boost",
+        .Electronic => "Electronic",
+        .Vocal => "Vocal",
+        .Acoustic => "Acoustic",
+        .LateNight => "Late Night",
+        .TrebleBoost => "Treble Boost",
+        .Custom => "Custom",
+    }
+}
+
+pub fn all_eq_presets() -> Vec<EqPreset> {
+    [
+        EqPreset.Flat,
+        EqPreset.BassBoost,
+        EqPreset.Electronic,
+        EqPreset.Vocal,
+        EqPreset.Acoustic,
+        EqPreset.LateNight,
+        EqPreset.TrebleBoost,
+    ]
+}
+
+pub fn clamp_eq(eq: EqSettings) -> EqSettings {
+    eq.clone()
+}
+
+// --- Settings ---
+
+pub fn load_settings() -> AppSettings needs { std.sys.Env, std.sys.Fs } {
+    AppSettings {}
+}
+
+pub fn save_settings(_s: AppSettings) needs { std.sys.Env, std.sys.Fs } fails { CoreError } {}
+
+// --- Themes ---
+
+@derive(Copy, Eq)
+pub struct ThemeColors {
+    pub bg_app: u32 = 0x0d0d0fu32,
+    pub bg_stage: u32 = 0x141417u32,
+    pub bg_sidebar: u32 = 0x0f0f12u32,
+    pub bg_card: u32 = 0x1b1b20u32,
+    pub bg_card_hover: u32 = 0x24242bu32,
+    pub bg_player: u32 = 0x18181du32,
+    pub bg_input: u32 = 0x1c1c22u32,
+    pub border: u32 = 0x2a2a33u32,
+    pub border_subtle: u32 = 0x1f1f27u32,
+    pub text_primary: u32 = 0xf4f4f6u32,
+    pub text_secondary: u32 = 0xa1a1aau32,
+    pub text_muted: u32 = 0x71717au32,
+    pub accent: u32 = 0xe11d48u32,
+    pub accent_hover: u32 = 0xf43f5eu32,
+    pub accent_text: u32 = 0xffffffu32,
+    pub danger: u32 = 0xef4444u32,
+    pub success: u32 = 0x22c55eu32,
+}
+
+@derive(Eq)
+pub struct ThemeEntry {
+    pub id: str,
+    pub name: str,
+    pub dark: ThemeColors = ThemeColors {},
+    pub light: ThemeColors = ThemeColors {},
+}
+
+pub fn load_themes() -> Vec<ThemeEntry> needs { std.sys.Fs } {
+    [ThemeEntry { id: "opencode", name: "OpenCode" }]
+}
+
+pub fn resolve_theme(themes: Vec<ThemeEntry>, _theme_id: str, mode: ThemeMode) -> ThemeColors {
+    if themes.len() > 0u64 {
+        match mode {
+            .Dark => themes[0u64].dark,
+            .Light => themes[0u64].light,
+        }
+    } else {
+        ThemeColors {}
+    }
+}
+
+// --- History ---
+
+pub fn record_play(_track: Track) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CoreError } {}
+
+pub fn recent_history(_limit: u64) -> Vec<HistoryEntry> needs { std.sys.Env, std.sys.Fs } fails { CoreError } {
+    []
+}
+
+pub fn clear_history() needs { std.sys.Env, std.sys.Fs } fails { CoreError } {}
+
+// --- InnerTube YTM Client ---
+
+pub struct YtmClient {
+    pub auth: Option<AuthCredentials> = Option<AuthCredentials>.None,
+}
+
+pub fn YtmClient.new(auth: Option<AuthCredentials>) -> YtmClient {
+    YtmClient { auth: auth.clone() }
+}
+
+pub fn YtmClient.fetch_home(_c: YtmClient) -> Vec<HomeShelf> needs { http.Client, std.sys.Clock } fails { CoreError } {
+    []
+}
+
+pub fn YtmClient.search(_c: YtmClient, query: str, _filter: SearchFilter) -> SearchResults needs { http.Client, std.sys.Clock } fails { CoreError } {
+    SearchResults { query: query.clone() }
+}
+
+pub fn YtmClient.fetch_library(_c: YtmClient) -> LibraryData needs { http.Client, std.sys.Clock } fails { CoreError } {
+    LibraryData {}
+}
+
+pub fn YtmClient.fetch_liked_songs(_c: YtmClient) -> Vec<Track> needs { http.Client, std.sys.Clock } fails { CoreError } {
+    []
+}
+
+pub fn YtmClient.fetch_collection(_c: YtmClient, browse_id: str) -> CollectionDetail needs { http.Client, std.sys.Clock } fails { CoreError } {
+    CollectionDetail { browse_id: browse_id.clone(), title: "" }
+}
+
+pub fn YtmClient.fetch_artist(_c: YtmClient, browse_id: str) -> ArtistPage needs { http.Client, std.sys.Clock } fails { CoreError } {
+    ArtistPage { browse_id: browse_id.clone(), name: "" }
+}
+
+pub fn YtmClient.fetch_up_next(_c: YtmClient, _video_id: str, _playlist_id: Option<str>) -> Vec<Track> needs { http.Client, std.sys.Clock } fails { CoreError } {
+    []
+}
+
+pub fn YtmClient.rate_track(_c: YtmClient, _video_id: str, _liked: bool) needs { http.Client, std.sys.Clock } fails { CoreError } {}
+
+pub fn YtmClient.create_playlist(_c: YtmClient, _title: str, _description: str, _privacy: PlaylistPrivacy, _video_ids: Vec<str>) -> str needs { http.Client, std.sys.Clock } fails { CoreError } {
+    ""
+}
+
+pub fn YtmClient.add_to_playlist(_c: YtmClient, _playlist_id: str, _video_id: str) needs { http.Client, std.sys.Clock } fails { CoreError } {}
+
+pub fn YtmClient.remove_from_playlist(_c: YtmClient, _playlist_id: str, _video_id: str, _set_video_id: str) needs { http.Client, std.sys.Clock } fails { CoreError } {}
+
+pub fn YtmClient.delete_playlist(_c: YtmClient, _playlist_id: str) needs { http.Client, std.sys.Clock } fails { CoreError } {}
+
+pub fn YtmClient.fetch_account_info(_c: YtmClient) -> AuthCredentials needs { http.Client, std.sys.Clock } fails { CoreError } {
+    AuthCredentials { cookie: "" }
+}
