@@ -30,6 +30,22 @@ pub const WEB_SAFARI_UA_SUFFIX: &str = "Version/27.2 Safari/605.1.15";
 /// `applicationNameForUserAgent` is `WEB_SAFARI_UA_SUFFIX`.
 pub const WEB_SAFARI_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
 
+/// Canonical Linux WebKitGTK (GNOME Web / Epiphany) desktop identity.
+/// Matches WebKitGTK's authentic native User-Agent and `navigator.platform`
+/// (`Linux aarch64` / `Linux x86_64`) so HTTP headers, JS navigator properties,
+/// and Rust's cookie-bearing InnerTube requests present one consistent Linux
+/// WebKit identity.
+#[cfg(target_arch = "aarch64")]
+pub const WEB_LINUX_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15";
+#[cfg(not(target_arch = "aarch64"))]
+pub const WEB_LINUX_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15";
+
+/// Active desktop WebKit User-Agent for the current target OS.
+#[cfg(target_os = "linux")]
+pub const WEB_CLIENT_USER_AGENT: &str = WEB_LINUX_USER_AGENT;
+#[cfg(not(target_os = "linux"))]
+pub const WEB_CLIENT_USER_AGENT: &str = WEB_SAFARI_USER_AGENT;
+
 /// WEB_REMIX client version used for browse/search and player requests.
 pub const WEB_REMIX_CLIENT_VERSION: &str = "1.20261208.11.00";
 const WEB_REMIX_CLIENT_NAME_ID: &str = "67";
@@ -827,7 +843,7 @@ impl InnerTubeClient {
         headers.insert(ORIGIN, HeaderValue::from_static(YTM_ORIGIN));
         headers.insert(REFERER, HeaderValue::from_static(YTM_REFERER));
         headers.insert("X-Origin", HeaderValue::from_static(YTM_ORIGIN));
-        headers.insert(USER_AGENT, HeaderValue::from_static(WEB_SAFARI_USER_AGENT));
+        headers.insert(USER_AGENT, HeaderValue::from_static(WEB_CLIENT_USER_AGENT));
         headers.insert(
             "X-YouTube-Client-Name",
             HeaderValue::from_static(WEB_REMIX_CLIENT_NAME_ID),
@@ -1116,7 +1132,7 @@ pub(crate) fn select_web_remix_audio_format(
         duration_secs: selected.duration_secs,
         init_range: selected.init_range,
         index_range: selected.index_range,
-        user_agent: WEB_SAFARI_USER_AGENT.to_string(),
+        user_agent: WEB_CLIENT_USER_AGENT.to_string(),
     })
 }
 
@@ -6184,7 +6200,7 @@ mod tests {
         assert_eq!(fmt.bitrate_kbps, Some(256));
         assert_eq!(fmt.content_length, Some(8_123_456));
         assert_eq!(fmt.duration_secs, Some(250.0));
-        assert_eq!(fmt.user_agent, WEB_SAFARI_USER_AGENT);
+        assert_eq!(fmt.user_agent, WEB_CLIENT_USER_AGENT);
 
         let resp_default_sp = json!({
             "playabilityStatus": { "status": "OK" },
@@ -6643,12 +6659,13 @@ mod tests {
     #[test]
     fn innertube_headers_present_one_safari_web_remix_identity() {
         assert!(WEB_SAFARI_USER_AGENT.ends_with(WEB_SAFARI_UA_SUFFIX));
+        assert!(WEB_LINUX_USER_AGENT.ends_with("Safari/605.1.15"));
 
         let client = InnerTubeClient::new(None);
         let headers = client
             .build_headers_with_auth_user(None)
             .expect("headers");
-        assert_eq!(headers[USER_AGENT], WEB_SAFARI_USER_AGENT);
+        assert_eq!(headers[USER_AGENT], WEB_CLIENT_USER_AGENT);
         assert_eq!(headers[ORIGIN], YTM_ORIGIN);
         assert_eq!(headers[REFERER], YTM_REFERER);
         assert_eq!(headers["X-Origin"], YTM_ORIGIN);

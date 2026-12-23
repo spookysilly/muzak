@@ -3399,13 +3399,13 @@ type CalloutAction = (&'static str, fn(&mut AppState));
 
 fn error_action_for_message(err: &str, retry_action: CalloutAction) -> CalloutAction {
     if crate::innertube::is_session_expired_error(err) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit)))]
         {
             ("Sign in via WebKit", |s: &mut AppState| {
                 s.open_webkit_login_window()
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit))))]
         {
             ("Open Accounts", |s: &mut AppState| s.open_accounts_modal())
         }

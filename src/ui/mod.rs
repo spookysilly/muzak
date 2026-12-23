@@ -19,7 +19,6 @@ use rune_kit::{
 };
 
 use crate::models::{AudioQuality, MusicProvider, PlaybackStatus};
-#[cfg(target_os = "macos")]
 use crate::state::AppState;
 use crate::theme::{self, icons, rad, sp};
 
@@ -1012,8 +1011,13 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit)))]
     let youtube_playback_card = {
+        let backend_subtitle = if cfg!(target_os = "macos") {
+            "Plays through Safari's WebKit engine"
+        } else {
+            "Plays through WebKitGTK"
+        };
         let backend_header = row()
             .key("accounts-youtube-playback-header")
             .w_full()
@@ -1032,7 +1036,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
                             .truncate(),
                     )
                     .child(
-                        text("Plays through Safari's WebKit engine")
+                        text(backend_subtitle)
                             .font(k.ty.text_xsmall)
                             .color(k.c.text_muted)
                             .truncate(),
@@ -1116,7 +1120,7 @@ fn accounts_modal(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         .gap(10.0)
         .child(ytm_card)
         .child(spotify_card);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit)))]
     let body = body.child(youtube_playback_card);
     let body = body.child(quality_card);
 

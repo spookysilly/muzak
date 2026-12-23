@@ -4,11 +4,14 @@ use crate::audio::eq::EqSettings;
 use serde::Serialize;
 use serde_json::Value;
 
+pub const HAS_WEBKIT_PLAYER: bool =
+    cfg!(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit)));
+
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char, c_void};
 #[cfg(target_os = "macos")]
 use std::ptr::NonNull;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit)))]
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -369,7 +372,107 @@ pub struct WebKitYtmPlayer {
     inner: Mutex<Option<macos_ffi::MacHandle>>,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", muzak_linux_webkit))]
+mod linux_helper {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin};
+    use std::thread;
+
+    pub(super) const GUARD_SCRIPT: &str = include_str!("webkit_media_session_guard.js");
+    pub(super) const CONTROLLER_SCRIPT: &str = include_str!("webkit_controller.js");
+
+    pub(super) struct CallbackContext {
+        pub(super) active: AtomicBool,
+        pub(super) on_event: Box<dyn Fn(WebKitBridgeEvent) + Send + Sync + 'static>,
+    }
+
+    pub(super) struct LinuxHandle {
+        pub(super) child: Child,
+        pub(super) stdin: ChildStdin,
+        pub(super) cb_ctx: Arc<CallbackContext>,
+    }
+
+    pub(super) fn resolve_helper_path() -> Option<PathBuf> {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let candidate = dir.join("muzak-webkit-helper");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            if let Ok(canon) = std::fs::canonicalize(&exe)
+                && let Some(dir) = canon.parent()
+            {
+                let candidate = dir.join("muzak-webkit-helper");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Some(compiled) = option_env!("MUZAK_WEBKIT_HELPER_PATH") {
+            let candidate = PathBuf::from(compiled);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    pub(super) fn webkit_data_dir() -> PathBuf {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir_name = if crate::app_env::is_dev_mode() {
+            "webkit-linux-dev"
+        } else {
+            "webkit-linux"
+        };
+        home.join(".config").join("youtube-rune").join(dir_name)
+    }
+
+    pub(super) fn send_json(stdin: &mut ChildStdin, payload: &Value) {
+        if let Ok(line) = serde_json::to_string(payload) {
+            let _ = stdin.write_all(line.as_bytes());
+            let _ = stdin.write_all(b"\n");
+            let _ = stdin.flush();
+        }
+    }
+
+    pub(super) fn spawn_reader(stdout: std::process::ChildStdout, cb_ctx: Arc<CallbackContext>) {
+        let _ = thread::Builder::new()
+            .name("muzak-webkit-events".to_string())
+            .spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(raw) = line else {
+                        break;
+                    };
+                    if !cb_ctx.active.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(event) = parse_webkit_bridge_event_json(trimmed)
+                        && cb_ctx.active.load(Ordering::Acquire)
+                    {
+                        (cb_ctx.on_event)(event);
+                    }
+                }
+            });
+    }
+}
+
+#[cfg(all(target_os = "linux", muzak_linux_webkit))]
+pub struct WebKitYtmPlayer {
+    inner: Mutex<Option<linux_helper::LinuxHandle>>,
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit))))]
 pub struct WebKitYtmPlayer;
 
 #[cfg(target_os = "macos")]
@@ -596,7 +699,241 @@ impl WebKitYtmPlayer {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", muzak_linux_webkit))]
+impl WebKitYtmPlayer {
+    pub fn new<F>(on_event: F) -> Result<Self, String>
+    where
+        F: Fn(WebKitBridgeEvent) + Send + Sync + 'static,
+    {
+        let helper_path = linux_helper::resolve_helper_path().ok_or_else(|| {
+            "Linux WebKitGTK helper binary (muzak-webkit-helper) not found".to_string()
+        })?;
+
+        let debug_stderr = std::env::var("MUZAK_WEBKIT_DEBUG")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+        let mut cmd = std::process::Command::new(&helper_path);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(if debug_stderr {
+                std::process::Stdio::inherit()
+            } else {
+                std::process::Stdio::null()
+            });
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("Failed to spawn Linux WebKitGTK helper: {err}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open Linux WebKitGTK helper stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to open Linux WebKitGTK helper stdout".to_string())?;
+
+        let cb_ctx = Arc::new(linux_helper::CallbackContext {
+            active: AtomicBool::new(true),
+            on_event: Box::new(on_event),
+        });
+        linux_helper::spawn_reader(stdout, Arc::clone(&cb_ctx));
+
+        let data_dir = linux_helper::webkit_data_dir();
+        let init_cmd = serde_json::json!({
+            "cmd": "init",
+            "userAgent": crate::innertube::WEB_CLIENT_USER_AGENT,
+            "dataDir": data_dir.to_string_lossy(),
+            "guardScript": linux_helper::GUARD_SCRIPT,
+            "controllerScript": linux_helper::CONTROLLER_SCRIPT,
+        });
+        linux_helper::send_json(&mut stdin, &init_cmd);
+
+        Ok(Self {
+            inner: Mutex::new(Some(linux_helper::LinuxHandle {
+                child,
+                stdin,
+                cb_ctx,
+            })),
+        })
+    }
+
+    fn send_cmd(&self, payload: &Value) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = guard.as_mut() {
+            linux_helper::send_json(&mut handle.stdin, payload);
+        }
+    }
+
+    pub fn seed_cookies(&self, cookie_header: &str, force_overwrite: bool) {
+        let sanitized = if cookie_header.is_empty() {
+            if force_overwrite {
+                return;
+            }
+            String::new()
+        } else if has_invalid_cookie_chars(cookie_header) {
+            let rebuilt = parse_cookie_header(cookie_header)
+                .into_iter()
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if rebuilt.is_empty() && force_overwrite {
+                return;
+            }
+            rebuilt
+        } else {
+            cookie_header.to_string()
+        };
+        self.send_cmd(&serde_json::json!({
+            "cmd": "seedCookies",
+            "cookieHeader": sanitized,
+            "forceOverwrite": force_overwrite,
+        }));
+    }
+
+    pub fn clear_cookies(&self) {
+        self.send_cmd(&serde_json::json!({ "cmd": "clearCookies" }));
+    }
+
+    pub fn load_and_play(
+        &self,
+        generation: u64,
+        video_id: &str,
+        volume: f32,
+        muted: bool,
+        eq: &EqSettings,
+    ) {
+        if video_id.as_bytes().contains(&0) {
+            let cb_ctx = {
+                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.as_ref().map(|h| Arc::clone(&h.cb_ctx))
+            };
+            if let Some(cb_ctx) = cb_ctx
+                && cb_ctx.active.load(Ordering::Acquire)
+            {
+                (cb_ctx.on_event)(WebKitBridgeEvent::Playback(WebKitPlayerEvent {
+                    event_type: WebKitEventType::Error,
+                    generation,
+                    video_id: video_id.trim().to_string(),
+                    status: WebKitPlaybackStatus::Error,
+                    position_secs: 0.0,
+                    duration_secs: 0.0,
+                    codec: None,
+                    bitrate_kbps: None,
+                    error: Some("Invalid video ID (contains NUL byte)".to_string()),
+                }));
+            }
+            return;
+        }
+        let eq_json = serialize_eq_for_webkit(eq);
+        let clamped_vol = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.send_cmd(&serde_json::json!({
+            "cmd": "loadAndPlay",
+            "generation": generation,
+            "videoId": video_id,
+            "volume": clamped_vol,
+            "muted": muted,
+            "eqJson": eq_json,
+        }));
+    }
+
+    pub fn play(&self) {
+        self.send_cmd(&serde_json::json!({ "cmd": "play" }));
+    }
+
+    pub fn pause(&self) {
+        self.send_cmd(&serde_json::json!({ "cmd": "pause" }));
+    }
+
+    pub fn stop(&self) {
+        self.send_cmd(&serde_json::json!({ "cmd": "stop" }));
+    }
+
+    pub fn seek(&self, secs: f64) {
+        let clamped = sanitize_non_negative_secs(secs);
+        self.send_cmd(&serde_json::json!({
+            "cmd": "seek",
+            "seconds": clamped,
+        }));
+    }
+
+    pub fn set_volume(&self, vol: f32) {
+        let clamped = if vol.is_finite() {
+            vol.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.send_cmd(&serde_json::json!({
+            "cmd": "setVolume",
+            "volume": clamped,
+        }));
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.send_cmd(&serde_json::json!({
+            "cmd": "setMuted",
+            "muted": muted,
+        }));
+    }
+
+    pub fn set_eq(&self, eq: &EqSettings) {
+        let eq_json = serialize_eq_for_webkit(eq);
+        self.send_cmd(&serde_json::json!({
+            "cmd": "setEq",
+            "eqJson": eq_json,
+        }));
+    }
+
+    pub fn open_login_window(&self) {
+        self.send_cmd(&serde_json::json!({ "cmd": "openLoginWindow" }));
+    }
+
+    pub fn prewarm(&self) {
+        self.send_cmd(&serde_json::json!({ "cmd": "prewarm" }));
+    }
+
+    pub fn prebuffer(&self, video_id: &str) {
+        let trimmed = video_id.trim();
+        if !is_valid_webkit_video_id(trimmed) {
+            return;
+        }
+        self.send_cmd(&serde_json::json!({
+            "cmd": "prebuffer",
+            "videoId": trimmed,
+        }));
+    }
+
+    pub fn shutdown(&self) {
+        let handle = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.take()
+        };
+        if let Some(mut handle) = handle {
+            handle.cb_ctx.active.store(false, Ordering::Release);
+            linux_helper::send_json(&mut handle.stdin, &serde_json::json!({ "cmd": "shutdown" }));
+            drop(handle.stdin);
+            let _ = std::thread::Builder::new()
+                .name("muzak-webkit-reap".to_string())
+                .spawn(move || {
+                    for _ in 0..20 {
+                        if matches!(handle.child.try_wait(), Ok(Some(_))) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    let _ = handle.child.kill();
+                    let _ = handle.child.wait();
+                });
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit))))]
 impl WebKitYtmPlayer {
     pub fn new<F>(_on_event: F) -> Result<Self, String>
     where

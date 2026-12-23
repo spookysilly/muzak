@@ -19,7 +19,7 @@ const COVER_TARGET_SCALE: f32 = 2.0;
 const MAX_IN_MEMORY_IMAGES: usize = 1200;
 const MAX_FAILURE_ENTRIES: usize = 1024;
 const PROCEDURAL_SIZE: u32 = 256;
-const USER_AGENT: &str = muzak_core::innertube::WEB_SAFARI_USER_AGENT;
+const USER_AGENT: &str = muzak_core::innertube::WEB_CLIENT_USER_AGENT;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 

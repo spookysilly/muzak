@@ -52,7 +52,7 @@ const DEVICE_LOST_RETRY_BACKOFFS: [Duration; 5] = [
     Duration::from_millis(650),
 ];
 const YOUTUBE_UNSUPPORTED: &str =
-    "YouTube Music playback needs the macOS WebKit player and isn't available here.";
+    "YouTube Music playback needs the WebKit player and isn't available in this build.";
 
 /// `known` is the AirPods set recorded when suppression started. A pair not in
 /// it ends suppression; pairs that disconnected are forgotten so reconnecting
@@ -181,9 +181,12 @@ impl AudioEngine {
         std::mem::take(&mut *lock_unpoison(&self.shared.webkit_prebuffer_requests))
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit))),
+        allow(dead_code)
+    )]
     pub fn open_webkit_login_window(&self) {
-        if !cfg!(target_os = "macos")
+        if !webkit_player::HAS_WEBKIT_PLAYER
             || !self.shared.allow_webkit.load(Ordering::Acquire)
             || self.shared.is_shutdown.load(Ordering::Acquire)
         {
@@ -219,7 +222,7 @@ impl AudioEngine {
             *guard = Some(creds.cookie.clone());
         }
         *lock_unpoison(&self.shared.pending_synced_cookies) = None;
-        if cfg!(target_os = "macos")
+        if webkit_player::HAS_WEBKIT_PLAYER
             && self.shared.allow_webkit.load(Ordering::Acquire)
             && !self.shared.is_shutdown.load(Ordering::Acquire)
         {
@@ -246,7 +249,7 @@ impl AudioEngine {
         *lock_unpoison(&self.shared.youtube_cookie) = None;
         *lock_unpoison(&self.shared.last_seeded_webkit_cookie) = None;
         *lock_unpoison(&self.shared.pending_synced_cookies) = None;
-        if cfg!(target_os = "macos")
+        if webkit_player::HAS_WEBKIT_PLAYER
             && self.shared.allow_webkit.load(Ordering::Acquire)
             && !self.shared.is_shutdown.load(Ordering::Acquire)
         {
@@ -398,7 +401,7 @@ impl AudioEngine {
         if self.shared.is_shutdown.load(Ordering::Acquire) {
             return;
         }
-        if cfg!(target_os = "macos")
+        if webkit_player::HAS_WEBKIT_PLAYER
             && self.shared.allow_webkit.load(Ordering::Acquire)
             && let Ok(player) = self.shared.ensure_webkit_player()
         {
@@ -946,7 +949,7 @@ impl EngineShared {
     }
 
     fn is_webkit_preferred(&self) -> bool {
-        cfg!(target_os = "macos")
+        webkit_player::HAS_WEBKIT_PLAYER
     }
 
     fn is_arbitration_suppressed(&self) -> bool {
@@ -2418,15 +2421,18 @@ mod tests {
     }
 
     #[test]
-    fn youtube_always_plays_through_webkit_on_macos() {
+    fn youtube_always_plays_through_webkit_when_supported() {
         let engine = AudioEngine::new();
-        assert_eq!(engine.shared.is_webkit_preferred(), cfg!(target_os = "macos"));
+        assert_eq!(
+            engine.shared.is_webkit_preferred(),
+            webkit_player::HAS_WEBKIT_PLAYER
+        );
         assert!(!engine.shared.should_use_webkit_for_youtube());
 
         engine.set_allow_webkit(true);
         assert_eq!(
             engine.shared.should_use_webkit_for_youtube(),
-            cfg!(target_os = "macos")
+            webkit_player::HAS_WEBKIT_PLAYER
         );
     }
 
@@ -2584,7 +2590,7 @@ mod tests {
         assert!(lock_unpoison(&engine.shared.state).webkit_seek_settle_until.is_none());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", muzak_linux_webkit)))]
     #[test]
     fn webkit_prewarm_head_and_prefetch_respect_priority() {
         let engine = AudioEngine::new();
