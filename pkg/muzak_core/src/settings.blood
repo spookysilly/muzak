@@ -1,0 +1,66 @@
+namespace muzak_core;
+
+priv fn sanitize_settings(s: AppSettings) -> AppSettings {
+    let theme_id = if s.theme_id.trim().is_empty() {
+        "opencode"
+    } else {
+        s.theme_id.trim()
+    }
+    let vol = if s.volume != s.volume {
+        0.85
+    } else if s.volume < 0.0 {
+        0.0
+    } else if s.volume > 1.0 {
+        1.0
+    } else {
+        s.volume
+    }
+    AppSettings {
+        theme_id: theme_id,
+        mode: s.mode,
+        eq: clamp_eq(s.eq),
+        audio_quality: s.audio_quality,
+        volume: vol,
+    }
+}
+
+pub fn load_settings_from(path: str) -> AppSettings needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return sanitize_settings(AppSettings {}) },
+        std.Malformed { .. } => { return sanitize_settings(AppSettings {}) },
+    }
+    let parsed = try { std.json.decode<AppSettings>(raw)? } catch {
+        std.json.Bad { .. } => { return sanitize_settings(AppSettings {}) },
+    }
+    sanitize_settings(parsed)
+}
+
+pub fn save_settings_to(path: str, s: AppSettings) needs { std.sys.Fs } fails { CoreError } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => fail CoreError {
+                message: "Failed to create settings directory: ${kind.message()}",
+            },
+        }
+    }
+    let clean = sanitize_settings(s)
+    let compact = std.json.encode<AppSettings>(clean)
+    let pretty = try { std.json.format_pretty(compact)? } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    let bytes = std.bytes.of_str(pretty)
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail CoreError {
+            message: "Failed to write settings file: ${kind.message()}",
+        },
+    }
+}
+
+pub fn load_settings() -> AppSettings needs { std.sys.Env, std.sys.Fs } {
+    load_settings_from(settings_path())
+}
+
+pub fn save_settings(s: AppSettings) needs { std.sys.Env, std.sys.Fs } fails { CoreError } {
+    save_settings_to(settings_path(), s)?
+}

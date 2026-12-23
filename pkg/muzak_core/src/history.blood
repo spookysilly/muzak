@@ -1,0 +1,145 @@
+namespace muzak_core;
+
+priv const CREATE_HISTORY_SQL: str = "CREATE TABLE IF NOT EXISTS play_history (video_id TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT, duration_secs REAL, thumbnail_url TEXT, played_at_unix INTEGER NOT NULL, play_count INTEGER NOT NULL DEFAULT 1)";
+
+priv fn ensure_history_parent(db_path: str) needs { std.sys.Fs } fails { CoreError } {
+    let parent = try { std.path.parent(db_path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => fail CoreError {
+                message: "Failed to create history directory: ${kind.message()}",
+            },
+        }
+    }
+}
+
+priv fn open_history_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { CoreError } {
+    ensure_history_parent(db_path)?
+    let db = try { bsqlite.Database.open_rw(db_path)? } catch {
+        e => fail CoreError {
+            message: "Failed to open history database: ${bsqlite.error_text(e)}",
+        },
+    }
+    errdefer db.close()
+    let _ = try { db.exec(CREATE_HISTORY_SQL)? } catch {
+        e => fail CoreError {
+            message: "Failed to initialize play_history schema: ${bsqlite.error_text(e)}",
+        },
+    }
+    db
+}
+
+priv fn opt_str_param(val: Option<str>) -> bsqlite.OwnedVal {
+    if val is .Some(s) {
+        bsqlite.OwnedVal.text(s)
+    } else {
+        bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn opt_f64_param(val: Option<f64>) -> bsqlite.OwnedVal {
+    if val is .Some(f) {
+        if f == f {
+            bsqlite.OwnedVal.Real(f)
+        } else {
+            bsqlite.OwnedVal.Null
+        }
+    } else {
+        bsqlite.OwnedVal.Null
+    }
+}
+
+/// Records a track play into the SQLite database at `db_path`, incrementing
+/// `play_count` and updating metadata if the `video_id` already exists.
+pub fn record_play_at(db_path: str, track: Track, played_at_unix: i64) needs { std.sys.Fs } fails { CoreError } {
+    let vid = track.video_id.trim()
+    if vid.is_empty() {
+        return ()
+    }
+    let db = open_history_db(db_path)?
+    defer db.close()
+
+    let sql = "INSERT INTO play_history (video_id, title, artist, album, duration_secs, thumbnail_url, played_at_unix, play_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1) ON CONFLICT(video_id) DO UPDATE SET title = excluded.title, artist = excluded.artist, album = excluded.album, duration_secs = excluded.duration_secs, thumbnail_url = excluded.thumbnail_url, played_at_unix = excluded.played_at_unix, play_count = play_history.play_count + 1"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(vid),
+        bsqlite.OwnedVal.text(track.title),
+        bsqlite.OwnedVal.text(track.artist),
+        opt_str_param(track.album.clone()),
+        opt_f64_param(track.duration_secs),
+        opt_str_param(track.thumbnail_url.clone()),
+        bsqlite.OwnedVal.Int(played_at_unix),
+    ]
+    let _ = try { db.exec_params(sql, params.view_of())? } catch {
+        e => fail CoreError {
+            message: "Failed to record play history: ${bsqlite.error_text(e)}",
+        },
+    }
+}
+
+/// Returns up to `limit` most recently played tracks from `db_path`.
+pub fn recent_history_at(db_path: str, limit: u64) -> Vec<HistoryEntry> needs { std.sys.Fs } fails { CoreError } {
+    if limit == 0u64 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return []
+    }
+    let db = open_history_db(db_path)?
+    defer db.close()
+
+    let sql = "SELECT video_id, title, artist, album, duration_secs, thumbnail_url, played_at_unix, play_count FROM play_history ORDER BY played_at_unix DESC, rowid DESC LIMIT ?1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+    let rows = try { db.query_params(sql, params.view_of())? } catch {
+        e => fail CoreError {
+            message: "Failed to query play history: ${bsqlite.error_text(e)}",
+        },
+    }
+
+    let out: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(rows.len())
+    for i in 0u64..rows.len() {
+        let video_id = if rows.cell(i, 0u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let title = if rows.cell(i, 1u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let artist = if rows.cell(i, 2u64) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let album = if rows.cell(i, 3u64) is .Some(v) { v.as_str() } else { Option<str>.None }
+        let duration_secs = if rows.cell(i, 4u64) is .Some(v) { v.as_f64() } else { Option<f64>.None }
+        let thumbnail_url = if rows.cell(i, 5u64) is .Some(v) { v.as_str() } else { Option<str>.None }
+        let played_at_unix = if rows.cell(i, 6u64) is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+        let play_count = if rows.cell(i, 7u64) is .Some(v) { v.as_i64() ?? 1i64 } else { 1i64 }
+
+        out.push(HistoryEntry {
+            video_id,
+            title,
+            artist,
+            album,
+            duration_secs,
+            thumbnail_url,
+            played_at_unix,
+            play_count,
+        })
+    }
+    out
+}
+
+/// Clears all entries from the play history database at `db_path`.
+pub fn clear_history_at(db_path: str) needs { std.sys.Fs } fails { CoreError } {
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return ()
+    }
+    let db = open_history_db(db_path)?
+    defer db.close()
+    let _ = try { db.exec("DELETE FROM play_history")? } catch {
+        e => fail CoreError {
+            message: "Failed to clear play history: ${bsqlite.error_text(e)}",
+        },
+    }
+}
+
+pub fn record_play(track: Track) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let now_secs = std.time.wall_ns() / 1_000_000_000i64
+    record_play_at(history_db_path(), track, now_secs)?
+}
+
+pub fn recent_history(limit: u64) -> Vec<HistoryEntry> needs { std.sys.Env, std.sys.Fs } fails { CoreError } {
+    recent_history_at(history_db_path(), limit)?
+}
+
+pub fn clear_history() needs { std.sys.Env, std.sys.Fs } fails { CoreError } {
+    clear_history_at(history_db_path())?
+}
