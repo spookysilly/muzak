@@ -1,0 +1,352 @@
+namespace muzak_server;
+
+test "fnv1a 64-bit hash and hex cache key" {
+    assert fnv1a_64("") == 0xcbf29ce484222325u64
+    assert u64_to_hex16(0xcbf29ce484222325u64) == "cbf29ce484222325"
+    assert fnv1a_64("foobar") == 0x85944171f73967e8u64
+    assert artwork_cache_key("foobar") == "85944171f73967e8"
+
+    let k1: str = artwork_cache_key("https://lh3.googleusercontent.com/cover-a=w544-h544")
+    let k2: str = artwork_cache_key("https://lh3.googleusercontent.com/cover-b=w544-h544")
+    assert k1.len() == 16u64
+    assert k2.len() == 16u64
+    assert k1 != k2
+    assert artwork_cache_key("https://lh3.googleusercontent.com/cover-a=w544-h544") == k1
+}
+
+test "png decode into DecodedImage" {
+    let pixels: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 0u8, 128u8,
+    ]
+    let src: image.Image = image.Image { w: 2u32, h: 2u32, pixels }
+    let png_bytes: Vec<u8> = image.png_encode(src)?
+    let decoded: DecodedImage = decode_artwork_bytes(png_bytes.view_of())?
+    assert decoded.width == 2u32
+    assert decoded.height == 2u32
+    assert decoded.rgba.len() == 16u64
+    assert decoded.rgba[0u64] == 255u8
+    assert decoded.rgba[1u64] == 0u8
+    assert decoded.rgba[4u64] == 0u8
+    assert decoded.rgba[5u64] == 255u8
+    assert decoded.rgba[10u64] == 255u8
+    assert decoded.rgba[15u64] == 128u8
+
+    // Invalid payload fails with CoreError
+    let bad: Result<DecodedImage, muzak_core.CoreError> = try decode_artwork_bytes("not an image")
+    assert bad.is_err()
+}
+
+test "fetch_artwork caches to disk and serves subsequent calls from cache" {
+    let pixels: Vec<u8> = [
+        10u8, 20u8, 30u8, 255u8,
+        40u8, 50u8, 60u8, 255u8,
+        70u8, 80u8, 90u8, 255u8,
+        100u8, 110u8, 120u8, 255u8,
+    ]
+    let png_bytes: Vec<u8> = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels })?
+    let url: str = "https://img.example.test/album/cover-1.png"
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let route: http.StubRoute = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: url.clone() },
+            200u16,
+            http.ClientHeaders.new(),
+            move png_bytes,
+        )
+        let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+        let first: DecodedImage = provide { http.Client.Stub(move cfg) } {
+            fetch_artwork(url)?
+        }
+        assert first.width == 2u32
+        assert first.height == 2u32
+        assert first.rgba[0u64] == 10u8
+        assert first.rgba[14u64] == 120u8
+
+        // Verify disk cache file was created
+        let cache_file: str = artwork_cache_path(url)
+        assert std.sys.Fs.exists(cache_file)?
+
+        // Second fetch with empty HTTP stub (no routes) must succeed from disk cache
+        let empty_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        let second: DecodedImage = provide { http.Client.Stub(move empty_cfg) } {
+            fetch_artwork(url)?
+        }
+        assert second.width == 2u32
+        assert second.height == 2u32
+        assert second.rgba[0u64] == 10u8
+        assert second.rgba[14u64] == 120u8
+    }
+}
+
+test "AF_UNIX IPC server and client roundtrip" {
+    let sock_path: str = "/tmp/muzak-ipc-test.sock"
+    provide { UnixSock, std.tasks.PoolTasks } {
+        let server_fd: u64 = start_ipc_server(sock_path)
+        assert server_fd != 0u64
+        defer close_ipc_server(server_fd, sock_path)
+
+        // No client connected yet -> poll times out cleanly
+        let idle: Option<IpcRequest> = poll_ipc_request(server_fd, 5)
+        assert idle.is_none()
+
+        let req_cmd: IpcCommand = IpcCommand {
+            id: "req-1",
+            action: "seek",
+            arg: "test-arg",
+            num: 42.5,
+            flag: true,
+        }
+        let req_json: str = std.json.encode<IpcCommand>(req_cmd)
+
+        let (reply_res, got_action, got_num, got_flag) = scope {
+            let client_task = fork {
+                try send_ipc_command(sock_path, req_json)
+            }
+            let req_opt: Option<IpcRequest> = poll_ipc_request(server_fd, 2000)
+            let act: str = ""
+            let num: f64 = 0.0
+            let flg: bool = false
+            if req_opt is .Some(req) {
+                act = req.cmd.action.clone()
+                num = req.cmd.num
+                flg = req.cmd.flag
+                let status: IpcStatus = IpcStatus {
+                    status: "playing",
+                    video_id: "dQw4w9WgXcQ",
+                    title: "Test Track",
+                    artist: "Test Artist",
+                    position_secs: 42.5,
+                    duration_secs: 212.0,
+                    queue_len: 3u64,
+                }
+                reply_ipc(req.client_fd, std.json.encode<IpcStatus>(status))
+            }
+            let res: Result<str, muzak_core.CoreError> = std.tasks.Task.join_ok(move client_task)
+            (res, act, num, flg)
+        }
+
+        assert got_action == "seek"
+        assert got_num == 42.5
+        assert got_flag
+        assert reply_res.is_ok()
+        let reply_str: str = match move reply_res {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let decoded_status: IpcStatus = std.json.decode<IpcStatus>(reply_str)?
+        assert decoded_status.status == "playing"
+        assert decoded_status.video_id == "dQw4w9WgXcQ"
+        assert decoded_status.title == "Test Track"
+        assert decoded_status.position_secs == 42.5
+        assert decoded_status.queue_len == 3u64
+    }
+}
+
+test "MCP JSON-RPC initialize, notification, ping, tools/list, and error handling" {
+    let sock_path: str = "/tmp/muzak-mcp-nonexistent-test.sock"
+    provide { UnixSock } {
+        // 1. initialize
+        let init_req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+        let init_resp_str: str = handle_mcp_request(init_req, sock_path) ?? ""
+        assert !init_resp_str.is_empty()
+        let init_val: std.json.Value = std.json.Value.parse(init_resp_str)?
+        assert init_val.get("jsonrpc")?.as_str() == Option<str>.Some("2.0")
+        assert init_val.get("id")?.as_i64() == Option<i64>.Some(1)
+        let init_res: std.json.Value = init_val.get("result")?
+        assert init_res.get("protocolVersion")?.as_str() == Option<str>.Some("2024-11-05")
+        let info: std.json.Value = init_res.get("serverInfo")?
+        assert info.get("name")?.as_str() == Option<str>.Some("muzak")
+        assert info.get("version")?.as_str() == Option<str>.Some("0.2.0-blood")
+        assert init_res.get("capabilities")?.get("tools")?.is_object()
+
+        // 2. notifications/initialized -> no response
+        let notif_req: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert handle_mcp_request(notif_req, sock_path).is_none()
+
+        // 3. ping with string id
+        let ping_req: str = "{\"jsonrpc\":\"2.0\",\"id\":\"p-42\",\"method\":\"ping\"}"
+        let ping_resp_str: str = handle_mcp_request(ping_req, sock_path) ?? ""
+        let ping_val: std.json.Value = std.json.Value.parse(ping_resp_str)?
+        assert ping_val.get("id")?.as_str() == Option<str>.Some("p-42")
+        assert ping_val.get("result")?.is_object()
+
+        // 4. tools/list contains all 12 tools
+        let list_req: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+        let list_resp_str: str = handle_mcp_request(list_req, sock_path) ?? ""
+        let list_val: std.json.Value = std.json.Value.parse(list_resp_str)?
+        let tools_val: std.json.Value = list_val.get("result")?.get("tools")?
+        assert tools_val.is_array()
+        assert tools_val.len() == 12u64
+        let expected: Vec<str> = [
+            "get_status",
+            "play_pause",
+            "next_track",
+            "previous_track",
+            "seek",
+            "set_volume",
+            "toggle_mute",
+            "search_tracks",
+            "play_track",
+            "get_queue",
+            "set_eq",
+            "like_track",
+        ]
+        for i in 0u64..expected.len() {
+            let tool_name: Option<str> = tools_val.at(i)?.get("name")?.as_str()
+            assert tool_name == Option<str>.Some(expected[i].clone())
+        }
+
+        // 5. tools/call when desktop app is not running returns friendly MCP error text
+        let call_req: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_status\",\"arguments\":{}}}"
+        let call_resp_str: str = handle_mcp_request(call_req, sock_path) ?? ""
+        let call_val: std.json.Value = std.json.Value.parse(call_resp_str)?
+        let call_res: std.json.Value = call_val.get("result")?
+        assert call_res.get("isError")?.as_bool() == Option<bool>.Some(true)
+        let err_txt: str = call_res.get("content")?.at(0u64)?.get("text")?.as_str() ?? ""
+        assert err_txt.contains("not running")
+
+        // 6. parse error & unknown method
+        let parse_err_str: str = handle_mcp_request("{bad json", sock_path) ?? ""
+        let parse_err_val: std.json.Value = std.json.Value.parse(parse_err_str)?
+        assert parse_err_val.get("error")?.get("code")?.as_i64() == Option<i64>.Some(-32700)
+
+        let unknown_str: str = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"nope/method\"}", sock_path) ?? ""
+        let unknown_val: std.json.Value = std.json.Value.parse(unknown_str)?
+        assert unknown_val.get("error")?.get("code")?.as_i64() == Option<i64>.Some(-32601)
+    }
+}
+
+test "MCP tools/call forwards over live AF_UNIX IPC socket" {
+    let sock_path: str = "/tmp/muzak-mcp-live-test.sock"
+    provide { UnixSock, std.tasks.PoolTasks } {
+        let server_fd: u64 = start_ipc_server(sock_path)
+        assert server_fd != 0u64
+        defer close_ipc_server(server_fd, sock_path)
+
+        let call_req: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"set_volume\",\"arguments\":{\"volume\":0.65}}}"
+
+        let (resp_opt, received_action, received_num) = scope {
+            let mcp_task = fork {
+                handle_mcp_request(call_req, sock_path)
+            }
+            let req_opt: Option<IpcRequest> = poll_ipc_request(server_fd, 2000)
+            let act: str = ""
+            let vol: f64 = 0.0
+            if req_opt is .Some(req) {
+                act = req.cmd.action.clone()
+                vol = req.cmd.num
+                reply_ipc(req.client_fd, "{\"ok\":true,\"volume\":0.65}")
+            }
+            let resp: Option<str> = std.tasks.Task.join_ok(move mcp_task)
+            (resp, act, vol)
+        }
+
+        assert received_action == "volume"
+        assert received_num == 0.65
+        let resp_str: str = resp_opt ?? ""
+        let resp_val: std.json.Value = std.json.Value.parse(resp_str)?
+        assert resp_val.get("id")?.as_i64() == Option<i64>.Some(7)
+        let res: std.json.Value = resp_val.get("result")?
+        assert res.get("isError")?.as_bool() == Option<bool>.Some(false)
+        let txt: str = res.get("content")?.at(0u64)?.get("text")?.as_str() ?? ""
+        assert txt.contains("0.65")
+    }
+}
+
+test "run_mcp stdio loop handles multiple lines and skips notifications" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        UnixSock,
+    } {
+        let l1: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+        let l2: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let l3: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+        std.sys.Stdio.Capture.feed_text("${l1}\n${l2}\n${l3}\n")
+        let code: u8 = run_mcp()
+        assert code == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let lines: Vec<str> = out.trim().lines()
+        assert lines.len() == 2u64
+        let v1: std.json.Value = std.json.Value.parse(lines[0u64])?
+        assert v1.get("id")?.as_i64() == Option<i64>.Some(1)
+        assert v1.get("result")?.get("serverInfo")?.get("name")?.as_str() == Option<str>.Some("muzak")
+        let v2: std.json.Value = std.json.Value.parse(lines[1u64])?
+        assert v2.get("id")?.as_i64() == Option<i64>.Some(2)
+        assert v2.get("result")?.is_object()
+    }
+}
+
+test "jpeg decode and fetch_artwork HTTP 404 error does not cache" {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..64u64 {
+        pixels.push(200u8)
+        pixels.push(100u8)
+        pixels.push(50u8)
+        pixels.push(255u8)
+    }
+    let jpg_bytes: Vec<u8> = image.jpeg_encode(image.Image { w: 8u32, h: 8u32, pixels }, 85u32)?
+    let decoded: DecodedImage = decode_artwork_bytes(jpg_bytes.view_of())?
+    assert decoded.width == 8u32
+    assert decoded.height == 8u32
+    assert decoded.rgba.len() == 256u64
+
+    let url: str = "https://img.example.test/missing-404.jpg"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let route: http.StubRoute = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: url.clone() },
+            404u16,
+            "not found",
+        )
+        let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(move route)
+        let res: Result<DecodedImage, muzak_core.CoreError> = provide { http.Client.Stub(move cfg) } {
+            try fetch_artwork(url)
+        }
+        assert res.is_err()
+        let cache_file: str = artwork_cache_path(url)
+        assert !(std.sys.Fs.exists(cache_file) ?? false)
+    }
+}
+
+test "IPC replaces stale socket and enforces 0600 mode" {
+    let sock_path: str = "/tmp/muzak-ipc-stale-test.sock"
+    provide { UnixSock, std.sys.SystemFs } {
+        let first_fd: u64 = start_ipc_server(sock_path)
+        assert first_fd != 0u64
+        // Close fd via starting a fresh server over the same path (simulates stale socket left on disk)
+        close_ipc_server(first_fd, "")
+        assert std.sys.Fs.exists(sock_path)?
+
+        let second_fd: u64 = start_ipc_server(sock_path)
+        assert second_fd != 0u64
+        defer close_ipc_server(second_fd, sock_path)
+
+        let st: std.sys.Stat = std.sys.Fs.lstat(sock_path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+    }
+}
+
+test "MCP tools validate missing required arguments" {
+    let sock_path: str = "/tmp/muzak-mcp-nonexistent-test.sock"
+    provide { UnixSock } {
+        let missing_seek: str = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{}}}"
+        let r1: std.json.Value = std.json.Value.parse(handle_mcp_request(missing_seek, sock_path) ?? "")?
+        assert r1.get("result")?.get("isError")?.as_bool() == Option<bool>.Some(true)
+
+        let missing_search: str = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tracks\",\"arguments\":{\"query\":\"   \"}}}"
+        let r2: std.json.Value = std.json.Value.parse(handle_mcp_request(missing_search, sock_path) ?? "")?
+        assert r2.get("result")?.get("isError")?.as_bool() == Option<bool>.Some(true)
+
+        let unknown_tool: str = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\",\"arguments\":{}}}"
+        let r3: std.json.Value = std.json.Value.parse(handle_mcp_request(unknown_tool, sock_path) ?? "")?
+        assert r3.get("result")?.get("isError")?.as_bool() == Option<bool>.Some(true)
+    }
+}

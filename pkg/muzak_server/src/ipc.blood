@@ -1,0 +1,119 @@
+namespace muzak_server;
+
+priv const IPC_MAX_LINE_BYTES: u64 = 262_144u64
+
+pub shareable extern service UnixSock {
+    fn server_start(path: [u8]) -> u64 = "muzak_unix_sock_start";
+    fn poll_accept_read(
+        server_handle: u64,
+        wait_ms: i64,
+        mut out_client_handle: u64,
+        mut out_buf: [u8],
+    ) -> i64 = "muzak_unix_sock_poll_accept_read";
+    fn reply_close(client_handle: u64, data: [u8]) -> i64 = "muzak_unix_sock_reply_close";
+    fn close_server(server_handle: u64, path: [u8]) = "muzak_unix_sock_close_server";
+    fn send_cmd(path: [u8], req: [u8], mut out_buf: [u8]) -> i64 = "muzak_unix_sock_send_cmd";
+}
+
+@derive(Eq, std.Json)
+pub struct IpcCommand {
+    pub id: str = "",
+    pub action: str,
+    pub arg: str = "",
+    pub num: f64 = 0.0,
+    pub flag: bool = false,
+}
+
+@derive(Eq, std.Json)
+pub struct IpcStatus {
+    pub status: str = "stopped",
+    pub video_id: str = "",
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+    pub position_secs: f64 = 0.0,
+    pub duration_secs: f64 = 0.0,
+    pub volume: f64 = 0.85,
+    pub muted: bool = false,
+    pub shuffle: bool = false,
+    pub repeat: str = "off",
+    pub queue_len: u64 = 0u64,
+}
+
+pub struct IpcRequest {
+    pub client_fd: u64 = 0u64,
+    pub cmd: IpcCommand,
+}
+
+pub fn start_ipc_server(sock_path: str) -> u64 needs { UnixSock } {
+    UnixSock.server_start(sock_path)
+}
+
+pub fn poll_ipc_request(server_fd: u64, wait_ms: i64) -> Option<IpcRequest> needs { UnixSock } {
+    if server_fd == 0u64 {
+        return Option<IpcRequest>.None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IPC_MAX_LINE_BYTES)
+    buf.resize(IPC_MAX_LINE_BYTES, 0u8)
+    let client_fd: u64 = 0u64
+    let dst: [u8] = buf.slice_mut(0u64, IPC_MAX_LINE_BYTES)
+    let n: i64 = UnixSock.poll_accept_read(server_fd, wait_ms, mut client_fd, mut dst)
+    if n <= 0 || client_fd == 0u64 {
+        return Option<IpcRequest>.None
+    }
+    let line_len: u64 = n.to_u64()
+    buf.truncate(line_len)
+    let cmd_opt: Option<IpcCommand> = try {
+        let line: str = buf.to_str()?
+        let cmd: IpcCommand = std.json.decode<IpcCommand>(line)?
+        Option<IpcCommand>.Some(cmd)
+    } catch {
+        std.Malformed { .. } => Option<IpcCommand>.None,
+        std.json.Bad { .. } => Option<IpcCommand>.None,
+    }
+    match cmd_opt {
+        .Some(cmd) => Option<IpcRequest>.Some(IpcRequest { client_fd, cmd }),
+        .None => {
+            reply_ipc(client_fd, "{\"ok\":false,\"error\":\"invalid IPC command JSON\"}")
+            Option<IpcRequest>.None
+        },
+    }
+}
+
+pub fn reply_ipc(client_fd: u64, json_response: str) needs { UnixSock } {
+    if client_fd == 0u64 {
+        return
+    }
+    let _ = UnixSock.reply_close(client_fd, json_response)
+}
+
+pub fn close_ipc_server(server_fd: u64, sock_path: str) needs { UnixSock } {
+    UnixSock.close_server(server_fd, sock_path)
+}
+
+pub fn send_ipc_command(sock_path: str, json_req: str) -> str needs { UnixSock } fails { muzak_core.CoreError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IPC_MAX_LINE_BYTES)
+    buf.resize(IPC_MAX_LINE_BYTES, 0u8)
+    let dst: [u8] = buf.slice_mut(0u64, IPC_MAX_LINE_BYTES)
+    let n: i64 = UnixSock.send_cmd(sock_path, json_req, mut dst)
+    if n < 0 {
+        let msg: str = if n == -1 {
+            "invalid IPC socket path: $sock_path"
+        } else if n == -2 {
+            "cannot connect to Muzak IPC socket at $sock_path (is the Muzak app running?)"
+        } else if n == -3 {
+            "failed sending IPC command to $sock_path"
+        } else if n == -5 {
+            "IPC response exceeded maximum size (${IPC_MAX_LINE_BYTES} bytes)"
+        } else {
+            "failed reading IPC response from $sock_path"
+        }
+        fail muzak_core.CoreError { message: msg }
+    }
+    buf.truncate(n.to_u64())
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail muzak_core.CoreError { message: "IPC response was not valid UTF-8" },
+    }
+}
